@@ -8,3 +8,4 @@ benchmarks/repos/
 benchmarks/.venvs/
 benchmarks/.runs/
 benchmarks/.kp0_*/
+reharn.toml

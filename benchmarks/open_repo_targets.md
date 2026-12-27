@@ -1,36 +1,45 @@
 # ReHarn Real-World Open-Source Audit & Reconstruction Log
 
-This ledger tracks open-source Python repositories (installed on this host and external CVE benchmarks) scanned and/or reconstructed with **ReHarn `0.4.1`** (`Map-to-Env` + `Zone + pytest/unittest`).
+This ledger tracks open-source Python repositories (installed on this host and external CVE benchmarks) scanned and/or reconstructed with **ReHarn `0.4.2`** (`Map-to-Env` + `Zone + pytest/unittest`).
 
+- **Host Scan Baseline (`py_static`)**: `55` installed Python distributions in `100 - 25,000` LOC (`1` `kp4_pass`, `54` remaining). Below is the prioritized subset most relevant to Zhiyi/ReHarn work (Python packaging supply chain, sandbox/runner/codegen, CLI & env boundaries, HTTP transport).
 - **Scale 1**: `100 - 3,000` Python LOC (fast end-to-end verification & localized security backbones)
 - **Scale 2**: `3,001 - 25,000` Python LOC (surgical reconstruction: `preserve` ~90%+ untouched, `reconstruct` security core)
 
 ---
 
-## Queue — Installed Host Packages (Latest Versions Scanned by `py_static` Map-to-Env)
+## Queue — Installed Host Packages (Prioritized from 55 Scanned by `py_static` Map-to-Env)
 
 ### Scale 1 (`100 - 3,000` LOC)
 
-| # | Package | Host Ver | LOC | Files | Max CC | Meta Imports | Meta Builtins | Env (Static/Dyn) | Load Events | Status | Result / Notes |
-|---|---|---|---:|---:|---:|---:|---:|---|---:|---|---|
-| 1 | `wheel` | 0.48.0 | 2,621 | 15 | 26 | 21 | 12 | 1 / 2 | 7 | `pending` | `.whl` archive pack/unpack surface |
-| 2 | `argcomplete` | 3.7.2 | 2,191 | 15 | 74 | 21 | 9 | 16 / 4 | 7 | `kp4_pass` | Surgical 4-unit reconstruction (`check_module`, `shell_integration`, `check_console_script`, `activate_global`; 11/11 preserve identical); 124 blind + 149 subtests PASS, 79 upstream tests OK, Claude Opus KP1c & KP4 `VERDICT: PASS` |
-| 3 | `nanobind` | 3.1.0 | 1,837 | 4 | 48 | 10 | 3 | 1 / 0 | 8 | `pending` | C++ binding build helper |
-| 4 | `shtab` | 1.12.1 | 1,754 | 4 | 40 | 6 | 0 | 0 / 0 | 5 | `pending` | Shell completion generator |
-| 5 | `tldr` | 3.4.4 | 843 | 1 | 34 | 7 | 0 | 21 / 1 | 7 | `pending` | Single-file CLI (network + local cache + 22 env reads) |
-| 6 | `jaraco.context` | 6.1.3.dev0 | ~500 | - | - | - | - | - | - | `pending` | Latest (`tarball()` post-CVE-2026-23949 check) |
+| # | Package | Host Ver | LOC | Files | Max CC | Meta Imports | Meta Builtins | Env (Static/Dyn) | Load Events | Priority Track | Status | Result / Notes |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|---|---|---|
+| 1 | `wheel` | 0.48.0 (`main@f5ccd6d`) | 2,641 | 15 | 26 | 30 | 12 | 1 / 2 | 7 | Supply Chain | `kp4_pass` | Surgical 4-unit reconstruction (`wheelfile`, `unpack`, `pack`, `tags`; 11/11 preserve identical); 147 blind PASS, 75 upstream pytest PASS, Claude Opus KP1c & KP4 `VERDICT: PASS` |
+| 2 | `argcomplete` | 3.7.2 | 2,191 | 15 | 74 | 21 | 9 | 16 / 4 | 7 | CLI / Shell | `kp4_pass` | Surgical 4-unit reconstruction (`check_module`, `shell_integration`, `check_console_script`, `activate_global`; 11/11 preserve identical); 124 blind + 149 subtests PASS, 79 upstream tests OK, Claude Opus KP1c & KP4 `VERDICT: PASS` |
+| 3 | `fastjsonschema` | 2.21.2 | 1,829 | 10 | 13 | 4 | 2 | 0 / 0 | 0 | Sandbox / Codegen | `pending` | Dynamic JSON Schema -> Python codegen + `exec` boundary |
+| 4 | `shtab` | 1.12.1 | 1,754 | 4 | 40 | 7 | 0 | 0 / 0 | 5 | CLI / Shell | `pending` | Shell completion generator |
+| 5 | `userpath` | 1.9.2 | 541 | 7 | 9 | 14 | 2 | 3 / 1 | 2 | CLI / Env | `pending` | User shell `PATH` / rcfile writer |
+| 6 | `tldr` | 3.4.4 | 843 | 1 | 34 | 10 | 0 | 21 / 1 | 7 | CLI / Env | `pending` | Single-file CLI (network + local cache + 22 env reads) |
+| 7 | `jaraco.context` | 6.1.3.dev0 | 422 | 1 | 4 | 9 | 0 | 0 / 0 | 7 | Supply Chain | `pending` | Latest (`tarball()` post-CVE-2026-23949 check) |
+| 8 | `nanobind` | 3.1.0 | 1,837 | 4 | 48 | 11 | 3 | 1 / 0 | 8 | Build / Binding | `pending` | C++ binding build helper (lower priority) |
 
 ### Scale 2 (`3,001 - 25,000` LOC)
 
-| # | Package | Host Ver | LOC | Files | Max CC | Meta Imports | Meta Builtins | Env (Static/Dyn) | Load Events | Status | Result / Notes |
-|---|---|---|---:|---:|---:|---:|---:|---|---:|---|---|
-| 7 | `pipx` | 1.15.0 | 8,672 | 38 | 20 | 94 | 8 | 12 / 5 | 74 | `pending` | Heavy `os`/`subprocess`/`shutil` CLI installer |
-| 8 | `Jinja2` | 3.1.6 | 14,425 | 25 | 43 | 14 | 13 | 0 / 0 | 71 | `pending` | Template compiler + `sandbox.py` (`eval`/`exec`/`compile`) |
-| 9 | `click` | 8.5.0 | 12,674 | 17 | 33 | 52 | 6 | 12 / 13 | 43 | `pending` | CLI framework (13 dynamic env reads) |
-| 10 | `eventlet` | 0.41.2 | 19,495 | 93 | 54 | 64 | 29 | 4 / 1 | 138 | `pending` | Heavy monkey-patching & load side effects |
-| 11 | `lit` | 23.1.3.dev0 | 9,756 | 33 | 83 | 63 | 22 | 19 / 5 | 15 | `pending` | LLVM test runner (`max_cc=83`, subprocess heavy) |
-| 12 | `curl_cffi` | 0.16.3 | 11,462 | 28 | 115 | 26 | 10 | 8 / 1 | 17 | `pending` | HTTP client (`max_cc=115`) |
-| 13 | `urllib3` | 2.8.0 | 12,299 | 36 | - | - | - | - | - | `pending` | Core HTTP pool & redirect/chunk parser |
+| # | Package | Host Ver | LOC | Files | Max CC | Meta Imports | Meta Builtins | Env (Static/Dyn) | Load Events | Priority Track | Status | Result / Notes |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|---|---|---|
+| 9 | `pipx` | 1.15.0 | 8,672 | 38 | 20 | 303 | 8 | 12 / 5 | 74 | Supply Chain | `pending` | Heavy `os`/`subprocess`/`shutil` CLI installer & venv isolation |
+| 10 | `lit` | 23.1.3.dev0 | 9,756 | 33 | 83 | 142 | 22 | 19 / 5 | 15 | Sandbox / Runner | `pending` | LLVM test runner (`max_cc=83`, subprocess + env heavy) |
+| 11 | `Jinja2` | 3.1.6 | 14,425 | 25 | 43 | 46 | 13 | 0 / 0 | 71 | Sandbox / Codegen | `pending` | Template compiler + `sandbox.py` (`eval`/`exec`/`compile`) |
+| 12 | `click` | 8.5.0 | 12,674 | 17 | 33 | 87 | 6 | 12 / 13 | 43 | CLI / Env | `pending` | CLI framework (13 dynamic env reads) |
+| 13 | `requests` | 2.34.2 | 6,385 | 19 | 23 | 60 | 1 | 3 / 6 | 24 | HTTP Transport | `pending` | Core HTTP client (proxy env + redirect/auth header boundary) |
+| 14 | `urllib3` | 2.8.0 | 12,299 | 36 | 37 | 66 | 2 | 1 / 1 | 43 | HTTP Transport | `pending` | Core HTTP pool & redirect/chunk parser |
+| 15 | `PyYAML` | 6.0.3 | 5,923 | 18 | 46 | 8 | 2 | 0 / 0 | 60 | Sandbox / Parser | `pending` | Deserialization loader boundary (`SafeLoader` vs `FullLoader`) |
+| 16 | `pyxdg` | 0.28 | 4,393 | 13 | 58 | 42 | 12 | 11 / 1 | 23 | CLI / Env | `pending` | Linux `XDG_*` path/config boundary (`max_cc=58`) |
+| 17 | `platformdirs` | 4.13.5 | 3,649 | 12 | 8 | 41 | 0 | 8 / 6 | 3 | CLI / Env | `pending` | Cross-platform config/cache path & env boundary |
+| 18 | `packaging` | 26.3 | 12,715 | 22 | 48 | 25 | 4 | 0 / 0 | 29 | Supply Chain | `pending` | Version/marker/tag parser core |
+| 19 | `poetry-core` | 2.5.0 | 12,110 | 77 | 36 | 435 | 0 | 2 / 0 | 26 | Supply Chain | `pending` | PEP 517 sdist/wheel build backend |
+| 20 | `curl_cffi` | 0.16.3 | 11,462 | 28 | 115 | 49 | 10 | 8 / 1 | 17 | HTTP Transport | `pending` | HTTP client (`max_cc=115`, CFFI heavy) |
+| 21 | `eventlet` | 0.41.2 | 19,495 | 93 | 54 | 359 | 29 | 4 / 1 | 138 | Concurrency | `pending` | Heavy monkey-patching & load side effects (lower priority) |
 
 ---
 
@@ -45,6 +54,31 @@ This ledger tracks open-source Python repositories (installed on this host and e
 ---
 
 ## Run Records
+
+### Record #1 — `pypa/wheel` (latest `main` @ `f5ccd6d`, Scale 1)
+- **Date**: 2026-12-28
+- **Target**: `https://github.com/pypa/wheel` (shallow clone `f5ccd6d`, read-only `legacy_root` `git status` clean)
+- **Map-to-Env (`py_static`) & Live Probe**:
+  - `15` package `.py` files under `src/wheel/` (`2,641` LOC), `79` spots (`55 HIT / 24 DARK`), `51` public exports, `1` CLI script (`wheel = wheel._commands:main`), `7` load events, `3` env signals (`MACOSX_DEPLOYMENT_TARGET` + 2 dynamic `*`; legacy `import os.path` hid `SOURCE_DATE_EPOCH`).
+  - Upstream `pytest` (`75 passed in 0.60s`, zero PTY issues).
+- **ReHarn Real-World Findings Discovered**:
+  1. `reharn scan` sets `PYTHONPATH=<repo_root>` without checking `src/` layout (`src/wheel`), causing `SCAN_TESTS_FAILED` (rc=2) on `src/`-layout repos.
+  2. `py_static` env tracking only recognizes explicit `import os` (legacy `import os.path` hid `SOURCE_DATE_EPOCH` until reconstructed).
+- **Surgical Reconstruction & KP1–KP4 Sign-Off (`kp4_pass`)**:
+  - **H1 Cut Plan**: `11` `preserve` files (byte-for-byte SHA-256 identical, including read-only `info.py` and legacy `macosx_libfile.py`) / `4` `reconstruct` units (`wheelfile`, `unpack`, `pack`, `tags`).
+  - **H2 Human Decisions (from Claude Opus KP1c `BLOCK` -> re-audit `VERDICT: PASS`)**:
+    - B2 Option 1: Explicit PEP 427 SHA-256+ allowlist (`sha256/384/512`, `sha3_256/384/512`, `blake2b/s`) rejecting `sha224`/`ripemd160`/`shake_*` cleanly with `WheelError`.
+    - B3 Option A: Pre-extraction full member hash verification in `unpack` (zero partial files written on tampered wheels).
+  - **Artifacts**: `benchmarks/wheel_reconstruction_map.md` (KP1a Neon), `benchmarks/wheel_structure_map.md` (KP1b + Claude Opus KP1c `VERDICT: PASS`), `benchmarks/patches/wheel_f5ccd6d_kp4.diff`.
+  - **KP2a/KP2b (Neon -> Claude Sonnet Cold Audit)**: All 4 units passed after real security/gate catches (`unpack` POSIX backslash symlink bypass + `Duplicate name` warning, `wheelfile` `open()` CC=7 + trailing `\n` base64, `pack` pre-mutation `WHEEL_INFO_RE` check, `tags` CPython truncated ZIP64 fixture).
+  - **KP3 (Blind Gemini Helium) + KP4 Deterministic Gates**:
+    - `wheelfile`: `spots=22`, `cc=6/6`, `nest=3/3`, `lines=24/25`, `0` parse/env/load findings.
+    - `unpack`: `spots=6`, `cc=4/6`, `nest=3/3`, `lines=13/25`, `0` parse/env/load findings.
+    - `pack`: `spots=17`, `cc=5/6`, `nest=2/3`, `lines=23/25`, `0` parse/env/load findings.
+    - `tags`: `spots=12`, `cc=5/6`, `nest=2/3`, `lines=21/25`, `0` parse/env/load findings.
+    - `preserve_verified=True` (11/11 identical), `exports` (51/51) & `cli_scripts` 100% exact match (`env_keys` now explicitly surfaces `SOURCE_DATE_EPOCH`).
+    - **Tests**: 4 blind suites **`147 passed`** (`0.32s`); upstream `wheel` pytest suite **`75 passed`** (`0.51s`).
+  - **KP4 Overall Audit (Claude Opus read-only diff audit)**: **`VERDICT: PASS`** (`0` blocking findings).
 
 ### Record #2 — `kislyuk/argcomplete` (latest `main`, host ver `3.7.2`, Scale 1)
 - **Date**: 2026-12-27

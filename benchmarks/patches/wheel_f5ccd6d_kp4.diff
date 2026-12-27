@@ -1,0 +1,1174 @@
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/_commands/pack.py /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/_commands/pack.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/_commands/pack.py	2026-12-28 01:34:37.871024782 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/_commands/pack.py	2026-12-28 02:11:53.176506017 +0800
+@@ -1,127 +1,146 @@
+ from __future__ import annotations
+ 
++import email.message
+ import email.policy
+-import os.path
++import os
+ import re
+ from email.generator import BytesGenerator
+ from email.parser import BytesParser
++from typing import NamedTuple
+ 
+ from packaging.version import InvalidVersion, Version
+ 
+-from ..wheelfile import WheelError, WheelFile
++from ..wheelfile import WHEEL_INFO_RE, WheelError, WheelFile
+ 
+ DIST_INFO_RE = re.compile(r"^(?P<namever>(?P<name>.+?)-(?P<ver>\d.*?))\.dist-info$")
+ 
+ 
+-def pack(
+-    directory: str,
+-    dest_dir: str,
+-    build_number: str | None,
+-    local_version: str | None = None,
+-) -> None:
+-    """Repack a previously unpacked wheel directory into a new wheel file.
++class _PackPlan(NamedTuple):
++    dist_info_dir: str
++    new_dist_info_dir: str
++    new_version: str | None
++    metadata: email.message.Message | None
++    wheel_info: email.message.Message
++    existing_build: str | None
++    effective_build: str | None
++    wheel_path: str
+ 
+-    The .dist-info/WHEEL file must contain one or more tags so that the target
+-    wheel file name can be determined.
+ 
+-    :param directory: The unpacked wheel directory
+-    :param dest_dir: Destination directory (defaults to the current directory)
+-    :param build_number: Build tag to use in the wheel name
+-    :param local_version: Local version identifier to add or replace
+-    """
+-    # Find the .dist-info directory
++def _has_unsafe_path_chars(value: str) -> bool:
++    return "/" in value or "\\" in value or ".." in value
++
++
++def _reject_symlink(path: str, label: str) -> None:
++    if os.path.islink(path):
++        raise WheelError(f"Refusing to follow symlink for {label}: {path}")
++
++
++def _is_dist_info_entry(directory: str, fn: str) -> bool:
++    if not DIST_INFO_RE.match(fn):
++        return False
++    full = os.path.join(directory, fn)
++    return os.path.isdir(full) or os.path.islink(full)
++
++
++def _find_dist_info(directory: str) -> tuple[str, str, str]:
+     dist_info_dirs = [
+-        fn
+-        for fn in os.listdir(directory)
+-        if os.path.isdir(os.path.join(directory, fn)) and DIST_INFO_RE.match(fn)
++        fn for fn in os.listdir(directory) if _is_dist_info_entry(directory, fn)
+     ]
+     if len(dist_info_dirs) > 1:
+         raise WheelError(f"Multiple .dist-info directories found in {directory}")
+-    elif not dist_info_dirs:
++    if not dist_info_dirs:
+         raise WheelError(f"No .dist-info directories found in {directory}")
+-
+-    # Determine the target wheel filename
+     dist_info_dir = dist_info_dirs[0]
++    _reject_symlink(os.path.join(directory, dist_info_dir), dist_info_dir)
+     match = DIST_INFO_RE.match(dist_info_dir)
+-    name_version = match.group("namever")
+-    name = match.group("name")
+-    version = match.group("ver")
+-
+-    # Update the local version identifier if requested
+-    if local_version is not None:
+-        base_version = version.split("+", 1)[0]
+-        new_version = (
+-            base_version if local_version == "" else f"{base_version}+{local_version}"
+-        )
+-        try:
+-            Version(new_version)
+-        except InvalidVersion as e:
+-            raise WheelError(f"Invalid version {new_version!r}: {e}") from None
+-
+-        if "-" in new_version:
+-            raise WheelError(
+-                f"Invalid local version identifier {local_version!r}: "
+-                "wheel filenames cannot contain '-' in the version; "
+-                "use '_' instead of '-'"
+-            )
++    assert match is not None
++    return dist_info_dir, match.group("name"), match.group("ver")
+ 
+-        new_namever = f"{name}-{new_version}"
+-        new_dist_info_dir = f"{new_namever}.dist-info"
+-        os.rename(
+-            os.path.join(directory, dist_info_dir),
+-            os.path.join(directory, new_dist_info_dir),
++
++def _read_email_file(path: str, missing_msg: str) -> email.message.Message:
++    _reject_symlink(path, os.path.basename(path))
++    try:
++        with open(path, "rb") as f:
++            return BytesParser(policy=email.policy.compat32).parse(f)
++    except FileNotFoundError:
++        raise WheelError(missing_msg) from None
++
++
++def _write_email_file(path: str, message: email.message.Message) -> None:
++    with open(path, "wb") as f:
++        BytesGenerator(f, maxheaderlen=0).flatten(message)
++
++
++def _resolve_local_version(version: str, local_version: str) -> str:
++    if _has_unsafe_path_chars(local_version):
++        raise WheelError(f"Invalid local version identifier {local_version!r}")
++    base_version = version.split("+", 1)[0]
++    new_version = base_version
++    if local_version != "":
++        new_version = f"{base_version}+{local_version}"
++    try:
++        Version(new_version)
++    except InvalidVersion as e:
++        raise WheelError(f"Invalid version {new_version!r}: {e}") from None
++    if "-" in new_version:
++        raise WheelError(
++            f"Invalid local version identifier {local_version!r}: "
++            "wheel filenames cannot contain '-' in the version; "
++            "use '_' instead of '-'"
+         )
+-        dist_info_dir = new_dist_info_dir
+-        name_version = new_namever
++    return new_version
+ 
+-        # Update the Version field in .dist-info/METADATA
+-        metadata_path = os.path.join(directory, dist_info_dir, "METADATA")
+-        try:
+-            with open(metadata_path, "rb") as f:
+-                metadata = BytesParser(policy=email.policy.compat32).parse(f)
+-        except FileNotFoundError:
+-            raise WheelError(f"Missing {dist_info_dir}/METADATA file") from None
+-
+-        del metadata["Version"]
+-        metadata["Version"] = new_version
+-        with open(metadata_path, "wb") as f:
+-            BytesGenerator(f, maxheaderlen=0).flatten(metadata)
+ 
+-    # Read the tags and the existing build number from .dist-info/WHEEL
++def _prepare_local_version(
++    directory: str,
++    dist_info_dir: str,
++    name: str,
++    version: str,
++    local_version: str | None,
++) -> tuple[str, str | None, email.message.Message | None]:
++    metadata_path = os.path.join(directory, dist_info_dir, "METADATA")
++    _reject_symlink(metadata_path, f"{dist_info_dir}/METADATA")
++    if local_version is None:
++        return dist_info_dir, None, None
++    new_version = _resolve_local_version(version, local_version)
++    metadata = _read_email_file(metadata_path, f"Missing {dist_info_dir}/METADATA file")
++    new_dist_info_dir = f"{name}-{new_version}.dist-info"
++    return new_dist_info_dir, new_version, metadata
++
++
++def _read_wheel_info(
++    directory: str, dist_info_dir: str
++) -> tuple[email.message.Message, list[str], str | None]:
+     wheel_file_path = os.path.join(directory, dist_info_dir, "WHEEL")
+-    with open(wheel_file_path, "rb") as f:
+-        info = BytesParser(policy=email.policy.compat32).parse(f)
+-        tags: list[str] = info.get_all("Tag", [])
+-        existing_build_number = info.get("Build")
+-
+-        if not tags:
+-            raise WheelError(
+-                f"No tags present in {dist_info_dir}/WHEEL; cannot determine target "
+-                f"wheel filename"
+-            )
+-
+-    # Set the wheel file name and add/replace/remove the Build tag in .dist-info/WHEEL
+-    build_number = build_number if build_number is not None else existing_build_number
+-    if build_number is not None:
+-        del info["Build"]
+-        if build_number:
+-            info["Build"] = build_number
+-            name_version += "-" + build_number
+-
+-        if build_number != existing_build_number:
+-            with open(wheel_file_path, "wb") as f:
+-                BytesGenerator(f, maxheaderlen=0).flatten(info)
+-
+-    # Reassemble the tags for the wheel file
+-    tagline = compute_tagline(tags)
++    info = _read_email_file(wheel_file_path, f"Missing {dist_info_dir}/WHEEL file")
++    tags: list[str] = info.get_all("Tag", [])
++    existing_build: str | None = info.get("Build")
++    if not tags:
++        raise WheelError(
++            f"No tags present in {dist_info_dir}/WHEEL; cannot determine target "
++            f"wheel filename"
++        )
++    return info, tags, existing_build
+ 
+-    # Repack the wheel
+-    wheel_path = os.path.join(dest_dir, f"{name_version}-{tagline}.whl")
+-    with WheelFile(wheel_path, "w") as wf:
+-        print(f"Repacking wheel as {wheel_path}...", end="", flush=True)
+-        wf.write_files(directory)
+ 
+-    print("OK")
++def _resolve_build_number(
++    build_number: str | None, existing_build: str | None
++) -> str | None:
++    effective = build_number
++    if effective is None:
++        effective = existing_build
++    if effective and _has_unsafe_path_chars(effective):
++        raise WheelError(f"Invalid build number {effective!r}")
++    return effective
++
++
++def _parse_tag(tag: str) -> tuple[str, str, str]:
++    if _has_unsafe_path_chars(tag):
++        raise WheelError(f"Invalid tag {tag!r}")
++    parts = tag.split("-")
++    if len(parts) != 3 or not all(parts):
++        raise WheelError(f"Invalid tag {tag!r}: expected 3 hyphen-separated parts")
++    return parts[0], parts[1], parts[2]
+ 
+ 
+ def compute_tagline(tags: list[str]) -> str:
+@@ -130,7 +149,102 @@
+     :param tags: A list of tags
+     :return: A tagline
+     """
+-    impls = sorted({tag.split("-")[0] for tag in tags})
+-    abivers = sorted({tag.split("-")[1] for tag in tags})
+-    platforms = sorted({tag.split("-")[2] for tag in tags})
+-    return "-".join([".".join(impls), ".".join(abivers), ".".join(platforms)])
++    if not tags:
++        raise WheelError("Cannot compute tagline from empty tag list")
++    impls: set[str] = set()
++    abivers: set[str] = set()
++    platforms: set[str] = set()
++    for tag in tags:
++        impl, abi, plat = _parse_tag(tag)
++        impls.add(impl)
++        abivers.add(abi)
++        platforms.add(plat)
++    return "-".join(
++        [".".join(sorted(impls)), ".".join(sorted(abivers)), ".".join(sorted(platforms))]
++    )
++
++
++def _validate_wheel_path(dest_dir: str, wheel_filename: str) -> str:
++    if _has_unsafe_path_chars(wheel_filename):
++        raise WheelError(f"Bad wheel filename {wheel_filename!r}")
++    if WHEEL_INFO_RE.match(wheel_filename) is None:
++        raise WheelError(f"Bad wheel filename {wheel_filename!r}")
++    wheel_path = os.path.join(dest_dir, wheel_filename)
++    if os.path.realpath(os.path.dirname(wheel_path)) != os.path.realpath(dest_dir):
++        raise WheelError(
++            f"Output wheel path escapes destination directory: {wheel_path}"
++        )
++    _reject_symlink(wheel_path, wheel_filename)
++    return wheel_path
++
++
++def _build_pack_plan(
++    directory: str,
++    dest_dir: str,
++    build_number: str | None,
++    local_version: str | None,
++) -> _PackPlan:
++    dist_info_dir, name, version = _find_dist_info(directory)
++    new_dist_info_dir, new_version, metadata = _prepare_local_version(
++        directory, dist_info_dir, name, version, local_version
++    )
++    info, tags, existing_build = _read_wheel_info(directory, dist_info_dir)
++    effective_build = _resolve_build_number(build_number, existing_build)
++    name_ver = new_dist_info_dir[: -len(".dist-info")]
++    if effective_build:
++        name_ver = f"{name_ver}-{effective_build}"
++    tagline = compute_tagline(tags)
++    wheel_path = _validate_wheel_path(dest_dir, f"{name_ver}-{tagline}.whl")
++    return _PackPlan(
++        dist_info_dir, new_dist_info_dir, new_version, metadata,
++        info, existing_build, effective_build, wheel_path,
++    )
++
++
++def _apply_local_version(directory: str, plan: _PackPlan) -> None:
++    if plan.new_version is None or plan.metadata is None:
++        return
++    if plan.new_dist_info_dir != plan.dist_info_dir:
++        os.rename(
++            os.path.join(directory, plan.dist_info_dir),
++            os.path.join(directory, plan.new_dist_info_dir),
++        )
++    del plan.metadata["Version"]
++    plan.metadata["Version"] = plan.new_version
++    metadata_path = os.path.join(directory, plan.new_dist_info_dir, "METADATA")
++    _write_email_file(metadata_path, plan.metadata)
++
++
++def _apply_build_number(directory: str, plan: _PackPlan) -> None:
++    if plan.effective_build is None or plan.effective_build == plan.existing_build:
++        return
++    del plan.wheel_info["Build"]
++    if plan.effective_build:
++        plan.wheel_info["Build"] = plan.effective_build
++    wheel_file_path = os.path.join(directory, plan.new_dist_info_dir, "WHEEL")
++    _write_email_file(wheel_file_path, plan.wheel_info)
++
++
++def pack(
++    directory: str,
++    dest_dir: str,
++    build_number: str | None,
++    local_version: str | None = None,
++) -> None:
++    """Repack a previously unpacked wheel directory into a new wheel file.
++
++    The .dist-info/WHEEL file must contain one or more tags so that the target
++    wheel file name can be determined.
++
++    :param directory: The unpacked wheel directory
++    :param dest_dir: Destination directory (defaults to the current directory)
++    :param build_number: Build tag to use in the wheel name
++    :param local_version: Local version identifier to add or replace
++    """
++    plan = _build_pack_plan(directory, dest_dir, build_number, local_version)
++    _apply_local_version(directory, plan)
++    _apply_build_number(directory, plan)
++    with WheelFile(plan.wheel_path, "w") as wf:
++        print(f"Repacking wheel as {plan.wheel_path}...", end="", flush=True)
++        wf.write_files(directory)
++    print("OK")
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/_commands/tags.py /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/_commands/tags.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/_commands/tags.py	2026-12-28 01:34:37.871024782 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/_commands/tags.py	2026-12-28 02:11:53.178336784 +0800
+@@ -5,161 +5,230 @@
+ import os
+ import struct
+ from collections.abc import Iterable
++from email.message import Message
+ from email.parser import BytesParser
++from typing import NamedTuple
+ 
+-from ..wheelfile import WheelFile
++from ..wheelfile import WheelError, WheelFile
+ 
+ # Header ID of the ZIP64 extended information extra field.
+ _ZIP64_EXTRA_ID = 0x0001
+ 
+ 
++class _WheelMeta(NamedTuple):
++    filename: str
++    dist_info_path: str
++    info: Message
++    namever: str
++    build: str | None
++    pyver: list[str]
++    abi: list[str]
++    plat: list[str]
++
++
+ def _compute_tags(original_tags: Iterable[str], new_tags: str | None) -> set[str]:
+-    """Add or replace tags. Supports dot-separated tags"""
++    """Add or replace tags. Supports dot-separated tags."""
+     if new_tags is None:
+         return set(original_tags)
+-
+     if new_tags.startswith("+"):
+         return {*original_tags, *new_tags[1:].split(".")}
+-
+     if new_tags.startswith("-"):
+         return set(original_tags) - set(new_tags[1:].split("."))
+-
+     return set(new_tags.split("."))
+ 
+ 
+ def _strip_zip64_extra(extra: bytes) -> bytes:
+-    """Drop the ZIP64 extra field copied from a central-directory entry.
+-
+-    The ZIP64 field encodes the local-header offset, which is meaningful only
+-    in the central directory. Keeping it in a local header produces an invalid
+-    archive; removing it lets zipfile regenerate a correct field when needed.
+-    """
++    """Drop the ZIP64 extra field copied from a central-directory entry."""
+     kept: list[bytes] = []
+     while len(extra) >= 4:
+         field_id, field_size = struct.unpack("<HH", extra[:4])
+         field_end = 4 + field_size
++        if field_end > len(extra):
++            break
+         if field_id != _ZIP64_EXTRA_ID:
+             kept.append(extra[:field_end])
+-
+         extra = extra[field_end:]
+-
+     kept.append(extra)
+     return b"".join(kept)
+ 
+ 
+-def tags(
+-    wheel: str,
+-    python_tags: str | None = None,
+-    abi_tags: str | None = None,
+-    platform_tags: str | None = None,
+-    build_tag: str | None = None,
+-    remove: bool = False,
+-) -> str:
+-    """Change the tags on a wheel file.
+-
+-    The tags are left unchanged if they are not specified. To specify "none",
+-    use ["none"]. To append to the previous tags, a tag should start with a
+-    "+".  If a tag starts with "-", it will be removed from existing tags.
+-    Processing is done left to right.
+-
+-    :param wheel: The paths to the wheels
+-    :param python_tags: The Python tags to set
+-    :param abi_tags: The ABI tags to set
+-    :param platform_tags: The platform tags to set
+-    :param build_tag: The build tag to set
+-    :param remove: Remove the original wheel
+-    """
+-    with WheelFile(wheel, "r") as f:
+-        assert f.filename, f"{f.filename} must be available"
+-
+-        wheel_info = f.read(f.dist_info_path + "/WHEEL")
++def _read_wheel_meta(wheel: str) -> _WheelMeta:
++    """Read filename parts and WHEEL metadata from an archive."""
++    with WheelFile(wheel, "r") as wf:
++        assert wf.filename, f"{wf.filename} must be available"
++        wheel_info = wf.read(wf.dist_info_path + "/WHEEL")
+         info = BytesParser(policy=email.policy.compat32).parsebytes(wheel_info)
+-
+-        original_wheel_name = os.path.basename(f.filename)
+-        namever = f.parsed_filename.group("namever")
+-        build = f.parsed_filename.group("build")
+-        original_python_tags = f.parsed_filename.group("pyver").split(".")
+-        original_abi_tags = f.parsed_filename.group("abi").split(".")
+-        original_plat_tags = f.parsed_filename.group("plat").split(".")
+-
+-    tags: list[str] = info.get_all("Tag", [])
+-    existing_build_tag = info.get("Build")
+-
+-    impls = {tag.split("-")[0] for tag in tags}
+-    abivers = {tag.split("-")[1] for tag in tags}
+-    platforms = {tag.split("-")[2] for tag in tags}
+-
+-    if impls != set(original_python_tags):
+-        msg = f"Wheel internal tags {impls!r} != filename tags {original_python_tags!r}"
+-        raise AssertionError(msg)
+-
+-    if abivers != set(original_abi_tags):
+-        msg = f"Wheel internal tags {abivers!r} != filename tags {original_abi_tags!r}"
+-        raise AssertionError(msg)
+-
+-    if platforms != set(original_plat_tags):
+-        msg = (
+-            f"Wheel internal tags {platforms!r} != filename tags {original_plat_tags!r}"
++        parsed = wf.parsed_filename
++        return _WheelMeta(
++            filename=wf.filename,
++            dist_info_path=wf.dist_info_path,
++            info=info,
++            namever=parsed.group("namever"),
++            build=parsed.group("build"),
++            pyver=parsed.group("pyver").split("."),
++            abi=parsed.group("abi").split("."),
++            plat=parsed.group("plat").split("."),
+         )
+-        raise AssertionError(msg)
+ 
+-    if existing_build_tag != build:
++
++def _parse_wheel_tags(raw_tags: list[str]) -> tuple[set[str], set[str], set[str]]:
++    """Parse and validate 3-part WHEEL Tag header entries."""
++    impls: set[str] = set()
++    abivers: set[str] = set()
++    platforms: set[str] = set()
++    for tag in raw_tags:
++        parts = tag.split("-")
++        if len(parts) != 3:
++            raise WheelError(f"Invalid WHEEL Tag entry: {tag!r}")
++        impls.add(parts[0])
++        abivers.add(parts[1])
++        platforms.add(parts[2])
++    return impls, abivers, platforms
++
++
++def _validate_wheel_consistency(meta: _WheelMeta) -> None:
++    """Verify wheel filename tags and build number match WHEEL metadata."""
++    raw_tags: list[str] = meta.info.get_all("Tag", [])
++    impls, abivers, platforms = _parse_wheel_tags(raw_tags)
++    checks = (
++        (impls, meta.pyver),
++        (abivers, meta.abi),
++        (platforms, meta.plat),
++    )
++    for internal, expected in checks:
++        if internal != set(expected):
++            msg = f"Wheel internal tags {internal!r} != filename tags {expected!r}"
++            raise AssertionError(msg)
++    existing_build = meta.info.get("Build")
++    if existing_build != meta.build:
+         msg = (
+-            f"Incorrect filename '{build}' "
+-            f"& *.dist-info/WHEEL '{existing_build_tag}' build numbers"
++            f"Incorrect filename '{meta.build}' "
++            f"& *.dist-info/WHEEL '{existing_build}' build numbers"
+         )
+         raise AssertionError(msg)
+ 
+-    # Start changing as needed
+-    if build_tag is not None:
+-        build = build_tag
+ 
+-    final_python_tags = sorted(_compute_tags(original_python_tags, python_tags))
+-    final_abi_tags = sorted(_compute_tags(original_abi_tags, abi_tags))
+-    final_plat_tags = sorted(_compute_tags(original_plat_tags, platform_tags))
+-
+-    final_tags = [
+-        namever,
+-        ".".join(final_python_tags),
+-        ".".join(final_abi_tags),
+-        ".".join(final_plat_tags),
+-    ]
++def _build_final_wheel_name(
++    namever: str,
++    build: str | None,
++    pyver: list[str],
++    abi: list[str],
++    plat: list[str],
++) -> str:
++    """Format the output wheel basename from resolved tags."""
++    parts = [namever, ".".join(pyver), ".".join(abi), ".".join(plat)]
+     if build:
+-        final_tags.insert(1, build)
+-
+-    final_wheel_name = "-".join(final_tags) + ".whl"
++        parts.insert(1, build)
++    return "-".join(parts) + ".whl"
+ 
+-    if original_wheel_name != final_wheel_name:
+-        del info["Tag"], info["Build"]
+-        for a, b, c in itertools.product(
+-            final_python_tags, final_abi_tags, final_plat_tags
+-        ):
+-            info["Tag"] = f"{a}-{b}-{c}"
+-        if build:
+-            info["Build"] = build
+ 
+-        original_wheel_path = os.path.join(
+-            os.path.dirname(f.filename), original_wheel_name
++def _validate_output_path(original_wheel_path: str, final_wheel_name: str) -> str:
++    """Ensure the output wheel filename stays within the original parent dir."""
++    if any(token in final_wheel_name for token in ("/", "\\", "..")):
++        raise WheelError(f"Invalid output wheel filename: {final_wheel_name!r}")
++    parent_dir = os.path.dirname(original_wheel_path)
++    final_wheel_path = os.path.join(parent_dir, final_wheel_name)
++    if os.path.realpath(os.path.dirname(final_wheel_path)) != os.path.realpath(
++        parent_dir
++    ):
++        raise WheelError(
++            f"Output wheel escapes parent directory: {final_wheel_name!r}"
+         )
+-        final_wheel_path = os.path.join(os.path.dirname(f.filename), final_wheel_name)
++    return final_wheel_path
++
++
++def _update_wheel_info(
++    info: Message,
++    pyver: list[str],
++    abi: list[str],
++    plat: list[str],
++    build: str | None,
++) -> bytes:
++    """Rewrite Tag and Build headers on a parsed WHEEL message."""
++    del info["Tag"], info["Build"]
++    for py, ab, pl in itertools.product(pyver, abi, plat):
++        info["Tag"] = f"{py}-{ab}-{pl}"
++    if build:
++        info["Build"] = build
++    return info.as_bytes()
+ 
++
++def _copy_wheel_entries(
++    fin: WheelFile, fout: WheelFile, dist_info_path: str, wheel_bytes: bytes
++) -> None:
++    """Copy non-directory entries with stripped ZIP64 extra fields."""
++    fout.comment = fin.comment
++    wheel_path = dist_info_path + "/WHEEL"
++    for item in fin.infolist():
++        if item.is_dir():
++            continue
++        item.extra = _strip_zip64_extra(item.extra)
++        if item.filename == fin.record_path:
++            continue
++        if item.filename == wheel_path:
++            fout.writestr(item, wheel_bytes)
++        else:
++            fout.writestr(item, fin.read(item))
++
++
++def _write_retagged_wheel(
++    original_wheel_path: str,
++    final_wheel_path: str,
++    dist_info_path: str,
++    wheel_bytes: bytes,
++) -> None:
++    """Write the retagged wheel and remove partial output on failure."""
++    created = False
++    try:
+         with (
+             WheelFile(original_wheel_path, "r") as fin,
+             WheelFile(final_wheel_path, "w") as fout,
+         ):
+-            fout.comment = fin.comment  # preserve the comment
+-            for item in fin.infolist():
+-                if item.is_dir():
+-                    continue
+-                item.extra = _strip_zip64_extra(item.extra)
+-                if item.filename == f.dist_info_path + "/RECORD":
+-                    continue
+-                if item.filename == f.dist_info_path + "/WHEEL":
+-                    fout.writestr(item, info.as_bytes())
+-                else:
+-                    fout.writestr(item, fin.read(item))
++            created = True
++            _copy_wheel_entries(fin, fout, dist_info_path, wheel_bytes)
++    except BaseException:
++        if created and os.path.exists(final_wheel_path):
++            os.remove(final_wheel_path)
++        raise
++
++
++def _retag_wheel_file(
++    meta: _WheelMeta,
++    final_name: str,
++    final_py: list[str],
++    final_abi: list[str],
++    final_plat: list[str],
++    build: str | None,
++    remove: bool,
++) -> None:
++    """Validate destination, write retagged wheel, and optionally remove source."""
++    original_name = os.path.basename(meta.filename)
++    original_path = os.path.join(os.path.dirname(meta.filename), original_name)
++    final_path = _validate_output_path(original_path, final_name)
++    wheel_bytes = _update_wheel_info(meta.info, final_py, final_abi, final_plat, build)
++    _write_retagged_wheel(original_path, final_path, meta.dist_info_path, wheel_bytes)
++    if remove:
++        os.remove(original_path)
+ 
+-        if remove:
+-            os.remove(original_wheel_path)
+ 
+-    return final_wheel_name
++def tags(
++    wheel: str,
++    python_tags: str | None = None,
++    abi_tags: str | None = None,
++    platform_tags: str | None = None,
++    build_tag: str | None = None,
++    remove: bool = False,
++) -> str:
++    """Change the tags on a wheel file and return the new filename."""
++    meta = _read_wheel_meta(wheel)
++    _validate_wheel_consistency(meta)
++    build = meta.build
++    if build_tag is not None:
++        build = build_tag
++    final_py = sorted(_compute_tags(meta.pyver, python_tags))
++    final_abi = sorted(_compute_tags(meta.abi, abi_tags))
++    final_plat = sorted(_compute_tags(meta.plat, platform_tags))
++    final_name = _build_final_wheel_name(meta.namever, build, final_py, final_abi, final_plat)
++    if os.path.basename(meta.filename) != final_name:
++        _retag_wheel_file(meta, final_name, final_py, final_abi, final_plat, build, remove)
++    return final_name
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/_commands/unpack.py /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/_commands/unpack.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/_commands/unpack.py	2026-12-28 01:34:37.871024782 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/_commands/unpack.py	2026-12-28 02:11:53.180229840 +0800
+@@ -1,34 +1,69 @@
+ from __future__ import annotations
+ 
+ from pathlib import Path
++from zipfile import ZipInfo
+ 
+-from ..wheelfile import WheelFile
++from ..wheelfile import WheelError, WheelFile
+ 
++_VERIFY_CHUNK_SIZE = 65536
+ 
+-def unpack(path: str, dest: str = ".") -> None:
+-    """Unpack a wheel.
+ 
+-    Wheel content will be unpacked to {dest}/{name}-{ver}, where {name}
+-    is the package name and {ver} its version.
++def _verify_members(wf: WheelFile) -> None:
++    for zinfo in wf.filelist:
++        if zinfo.is_dir():
++            continue
++        with wf.open(zinfo) as stream:
++            while stream.read(_VERIFY_CHUNK_SIZE):
++                pass
++
++
++def _member_parts(filename: str) -> tuple[str, ...]:
++    parsed = Path(filename)
++    skip = {parsed.anchor, "", ".", ".."}
++    parts: list[str] = []
++    for part in parsed.parts:
++        if part not in skip:
++            parts.append(part)
++    return tuple(parts)
++
++
++def _check_member_symlinks(destination: Path, filename: str) -> None:
++    current = destination
++    for part in _member_parts(filename):
++        current = current / part
++        if current.is_symlink():
++            raise WheelError(f"Refusing to unpack through symlink: {current}")
++
++
++def _validate_destination_tree(destination: Path, members: list[ZipInfo]) -> None:
++    if destination.is_symlink():
++        raise WheelError(f"Refusing to unpack into symlink: {destination}")
++    for zinfo in members:
++        _check_member_symlinks(destination, zinfo.filename)
++
++
++def _apply_permissions(target_path: Path, unpack_root: Path, zinfo: ZipInfo) -> None:
++    if target_path.is_symlink():
++        raise WheelError(f"Refusing to chmod symlink: {target_path}")
++    resolved = target_path.resolve()
++    if resolved == unpack_root:
++        return
++    if not resolved.is_relative_to(unpack_root):
++        raise WheelError(f"Refusing to chmod outside unpack root: {target_path}")
++    permissions = (zinfo.external_attr >> 16) & 0o777
++    target_path.chmod(permissions)
++
+ 
+-    :param path: The path to the wheel.
+-    :param dest: Destination directory (default to current directory).
+-    """
++def unpack(path: str, dest: str = ".") -> None:
++    """Unpack a wheel archive to {dest}/{name}-{ver}."""
+     with WheelFile(path) as wf:
+-        namever = wf.parsed_filename.group("namever")
+-        destination = Path(dest) / namever
++        _verify_members(wf)
++        destination = Path(dest) / wf.parsed_filename.group("namever")
++        _validate_destination_tree(destination, wf.filelist)
+         unpack_root = destination.resolve()
+         print(f"Unpacking to: {destination}...", end="", flush=True)
+         for zinfo in wf.filelist:
+             target_path = Path(wf.extract(zinfo, destination))
+-            if target_path.resolve() == unpack_root:
+-                # Security: don't change the permissions of the unpack root
+-                continue
+-
+-            # Set permissions to the same values as they were set in the archive
+-            # We have to do this manually due to
+-            # https://github.com/python/cpython/issues/59999
+-            permissions = zinfo.external_attr >> 16 & 0o777
+-            target_path.chmod(permissions)
++            _apply_permissions(target_path, unpack_root, zinfo)
+ 
+     print("OK")
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/wheelfile.py /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/wheelfile.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/wheel/src/wheel/wheelfile.py	2026-12-28 01:34:37.871024782 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/wheel/target_wheel/src/wheel/wheelfile.py	2026-12-28 02:11:53.181633503 +0800
+@@ -3,10 +3,11 @@
+ __all__ = ["WHEEL_INFO_RE", "WheelError", "WheelFile"]
+ 
+ import base64
++import binascii
+ import csv
+ import hashlib
+ import logging
+-import os.path
++import os
+ import re
+ import stat
+ import time
+@@ -18,22 +19,35 @@
+     from _typeshed import SizedBuffer, StrPath
+ 
+ 
+-# Non-greedy matching of an optional build number may be too clever (more
+-# invalid wheel filenames will match). Separate regex for .dist-info?
+ WHEEL_INFO_RE = re.compile(
+     r"""^(?P<namever>(?P<name>[^\s-]+?)-(?P<ver>[^\s-]+?))(-(?P<build>\d[^\s-]*))?
+      -(?P<pyver>[^\s-]+?)-(?P<abi>[^\s-]+?)-(?P<plat>\S+)\.whl$""",
+     re.VERBOSE,
+ )
+ MINIMUM_TIMESTAMP = 315532800  # 1980-01-01 00:00:00 UTC
+-
+-log = logging.getLogger("wheel")
++_MAXIMUM_TIMESTAMP = 4354819199  # 2107-12-31 23:59:59 UTC
++_WEAK_HASH_ALGORITHMS = {"md5", "sha1"}
++_ALLOWED_HASH_ALGORITHMS = {
++    "sha256",
++    "sha384",
++    "sha512",
++    "sha3_256",
++    "sha3_384",
++    "sha3_512",
++    "blake2b",
++    "blake2s",
++}
++_B64_URLSAFE_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+ 
+ 
+ class WheelError(Exception):
+     pass
+ 
+ 
++def _get_logger() -> logging.Logger:
++    return logging.getLogger("wheel")
++
++
+ def urlsafe_b64encode(data: bytes) -> bytes:
+     """urlsafe_b64encode without padding"""
+     return base64.urlsafe_b64encode(data).rstrip(b"=")
+@@ -45,14 +59,90 @@
+     return base64.urlsafe_b64decode(data + pad)
+ 
+ 
++def _parse_source_date_epoch(raw: str) -> int:
++    try:
++        ts = int(raw)
++    except ValueError:
++        raise WheelError(f"Invalid SOURCE_DATE_EPOCH: {raw!r}") from None
++    if ts > _MAXIMUM_TIMESTAMP:
++        raise WheelError(f"SOURCE_DATE_EPOCH out of ZIP range: {ts}")
++    return max(ts, MINIMUM_TIMESTAMP)
++
++
+ def get_zipinfo_datetime(
+     timestamp: float | None = None,
+ ) -> tuple[int, int, int, int, int]:
+-    # Some applications need reproducible .whl files, but they can't do this without
+-    # forcing the timestamp of the individual ZipInfo objects. See issue #143.
+-    timestamp = int(os.environ.get("SOURCE_DATE_EPOCH", timestamp or time.time()))
+-    timestamp = max(timestamp, MINIMUM_TIMESTAMP)
+-    return time.gmtime(timestamp)[0:6]
++    """Return a reproducible ZipInfo date_time tuple."""
++    env_epoch = os.environ.get("SOURCE_DATE_EPOCH")
++    if env_epoch is not None:
++        ts = _parse_source_date_epoch(env_epoch)
++    else:
++        ts = max(int(timestamp or time.time()), MINIMUM_TIMESTAMP)
++    return time.gmtime(ts)[0:6]
++
++
++def _entry_name(name_or_info: str | ZipInfo) -> str:
++    if isinstance(name_or_info, ZipInfo):
++        return name_or_info.filename
++    return name_or_info
++
++
++def _is_member_read(mode: str, ef_name: str) -> bool:
++    return mode == "r" and not ef_name.endswith("/")
++
++
++def _validate_hash_algorithm(algorithm: str) -> str:
++    alg_lower = algorithm.lower()
++    if alg_lower in _WEAK_HASH_ALGORITHMS:
++        raise WheelError(
++            f"Weak hash algorithm ({algorithm}) is not permitted by PEP 427"
++        )
++    if alg_lower not in _ALLOWED_HASH_ALGORITHMS:
++        raise WheelError(f"Unsupported hash algorithm: {algorithm}")
++    return alg_lower
++
++
++def _decode_record_digest(digest_str: str) -> bytes:
++    try:
++        raw_digest = digest_str.encode("ascii")
++    except UnicodeEncodeError:
++        raise WheelError(f"Non-ASCII digest in RECORD: {digest_str!r}") from None
++    if _B64_URLSAFE_RE.fullmatch(digest_str) is None or len(digest_str) % 4 == 1:
++        raise WheelError(f"Invalid base64 digest in RECORD: {digest_str!r}")
++    try:
++        return urlsafe_b64decode(raw_digest)
++    except (ValueError, binascii.Error):
++        raise WheelError(f"Invalid base64 digest in RECORD: {digest_str!r}") from None
++
++
++def _parse_record_row(line: list[str]) -> tuple[str, str, bytes] | None:
++    if len(line) != 3:
++        raise WheelError(f"Malformed RECORD row: {line!r}")
++    path, hash_sum, _size = line
++    if not hash_sum:
++        return None
++    parts = hash_sum.split("=")
++    if len(parts) != 2:
++        raise WheelError(f"Malformed hash entry: {hash_sum!r}")
++    algorithm, digest_str = parts
++    alg_lower = _validate_hash_algorithm(algorithm)
++    return path, alg_lower, _decode_record_digest(digest_str)
++
++
++def _attach_hash_check(
++    ef: IO[bytes], ef_name: str, algorithm: str, expected_hash: bytes
++) -> None:
++    running_hash = hashlib.new(algorithm)
++    update_crc_orig = ef._update_crc  # type: ignore[attr-defined]
++
++    def _update_crc(newdata: bytes) -> None:
++        eof = ef._eof  # type: ignore[attr-defined]
++        update_crc_orig(newdata)
++        running_hash.update(newdata)
++        if eof and running_hash.digest() != expected_hash:
++            raise WheelError(f"Hash mismatch for file '{ef_name}'")
++
++    ef._update_crc = _update_crc  # type: ignore[attr-defined]
+ 
+ 
+ class WheelFile(ZipFile):
+@@ -67,69 +157,58 @@
+         file: StrPath,
+         mode: Literal["r", "w", "x", "a"] = "r",
+         compression: int = ZIP_DEFLATED,
+-    ):
++    ) -> None:
+         basename = os.path.basename(file)
+         self.parsed_filename = WHEEL_INFO_RE.match(basename)
+         if not basename.endswith(".whl") or self.parsed_filename is None:
+             raise WheelError(f"Bad wheel filename {basename!r}")
+ 
+         ZipFile.__init__(self, file, mode, compression=compression, allowZip64=True)
+-
+-        self.dist_info_path = "{}.dist-info".format(
+-            self.parsed_filename.group("namever")
+-        )
++        self.dist_info_path = f"{self.parsed_filename.group('namever')}.dist-info"
+         self.record_path = self.dist_info_path + "/RECORD"
+-        self._file_hashes: dict[str, tuple[None, None] | tuple[int, bytes]] = {}
+-        self._file_sizes = {}
++        self._file_hashes: dict[str, tuple[str | None, bytes | str | None]] = {}
++        self._file_sizes: dict[str, int] = {}
+         if mode == "r":
+-            # The .dist-info directory inside the wheel may use normalized
+-            # (lowercase) naming even when the filename does not. Resolve the
+-            # actual path case-insensitively.
+-            if self.record_path not in self.namelist():
+-                lowered = self.dist_info_path.lower() + "/record"
+-                for name in self.namelist():
+-                    if name.lower() == lowered:
+-                        self.dist_info_path = name.rsplit("/RECORD", 1)[0]
+-                        self.record_path = name
+-                        break
+-
+-            # Ignore RECORD and any embedded wheel signatures
+-            self._file_hashes[self.record_path] = None, None
+-            self._file_hashes[self.record_path + ".jws"] = None, None
+-            self._file_hashes[self.record_path + ".p7s"] = None, None
+-
+-            # Fill in the expected hashes by reading them from RECORD
+-            try:
+-                record = self.open(self.record_path)
+-            except KeyError:
+-                raise WheelError(f"Missing {self.record_path} file") from None
++            self._load_record()
+ 
++    def _resolve_record_path(self) -> None:
++        names = self.namelist()
++        if self.record_path in names:
++            return
++        lowered = self.dist_info_path.lower() + "/record"
++        for name in names:
++            if name.lower() == lowered:
++                self.dist_info_path = name.rsplit("/", 1)[0]
++                self.record_path = name
++                return
++
++    def _load_record(self) -> None:
++        self._resolve_record_path()
++        self._file_hashes[self.record_path] = (None, None)
++        self._file_hashes[self.record_path + ".jws"] = (None, None)
++        self._file_hashes[self.record_path + ".p7s"] = (None, None)
++        try:
++            record = self.open(self.record_path)
++        except KeyError:
++            ZipFile.close(self)
++            raise WheelError(f"Missing {self.record_path} file") from None
++        try:
+             with record:
+-                for line in csv.reader(
+-                    TextIOWrapper(record, newline="", encoding="utf-8")
+-                ):
+-                    path, hash_sum, _size = line
+-                    if not hash_sum:
+-                        continue
+-
+-                    algorithm, hash_sum = hash_sum.split("=")
+-                    try:
+-                        hashlib.new(algorithm)
+-                    except ValueError:
+-                        raise WheelError(
+-                            f"Unsupported hash algorithm: {algorithm}"
+-                        ) from None
+-
+-                    if algorithm.lower() in {"md5", "sha1"}:
+-                        raise WheelError(
+-                            f"Weak hash algorithm ({algorithm}) is not permitted by "
+-                            f"PEP 427"
+-                        )
+-
+-                    self._file_hashes[path] = (
+-                        algorithm,
+-                        urlsafe_b64decode(hash_sum.encode("ascii")),
+-                    )
++                self._read_record_rows(record)
++        except WheelError:
++            ZipFile.close(self)
++            raise
++
++    def _read_record_rows(self, record: IO[bytes]) -> None:
++        try:
++            wrapper = TextIOWrapper(record, newline="", encoding="utf-8")
++            for line in csv.reader(wrapper):
++                parsed = _parse_record_row(line)
++                if parsed is not None:
++                    path, algorithm, digest = parsed
++                    self._file_hashes[path] = (algorithm, digest)
++        except (UnicodeDecodeError, csv.Error) as exc:
++            raise WheelError(f"Malformed {self.record_path}: {exc}") from None
+ 
+     def open(
+         self,
+@@ -137,52 +216,38 @@
+         mode: Literal["r", "w"] = "r",
+         pwd: bytes | None = None,
+     ) -> IO[bytes]:
+-        def _update_crc(newdata: bytes) -> None:
+-            eof = ef._eof
+-            update_crc_orig(newdata)
+-            running_hash.update(newdata)
+-            if eof and running_hash.digest() != expected_hash:
+-                raise WheelError(f"Hash mismatch for file '{ef_name}'")
+-
+-        ef_name = (
+-            name_or_info.filename if isinstance(name_or_info, ZipInfo) else name_or_info
+-        )
+-        if (
+-            mode == "r"
+-            and not ef_name.endswith("/")
+-            and ef_name not in self._file_hashes
+-        ):
++        ef_name = _entry_name(name_or_info)
++        is_read = _is_member_read(mode, ef_name)
++        if is_read and ef_name not in self._file_hashes:
+             raise WheelError(f"No hash found for file '{ef_name}'")
+-
+         ef = ZipFile.open(self, name_or_info, mode, pwd)
+-        if mode == "r" and not ef_name.endswith("/"):
++        if is_read:
+             algorithm, expected_hash = self._file_hashes[ef_name]
+-            if expected_hash is not None:
+-                # Monkey patch the _update_crc method to also check for the hash from
+-                # RECORD
+-                running_hash = hashlib.new(algorithm)
+-                update_crc_orig, ef._update_crc = ef._update_crc, _update_crc
+-
++            if isinstance(algorithm, str) and isinstance(expected_hash, bytes):
++                _attach_hash_check(ef, ef_name, algorithm, expected_hash)
+         return ef
+ 
++    def _add_walk_file(
++        self, root: str, name: str, base_dir: str, deferred: list[tuple[str, str]]
++    ) -> None:
++        path = os.path.normpath(os.path.join(root, name))
++        if not os.path.isfile(path):
++            return
++        arcname = os.path.relpath(path, base_dir).replace(os.path.sep, "/")
++        if arcname == self.record_path:
++            return
++        if root.endswith(".dist-info"):
++            deferred.append((path, arcname))
++            return
++        self.write(path, arcname)
++
+     def write_files(self, base_dir: str) -> None:
+-        log.info("creating %r and adding %r to it", self.filename, base_dir)
++        _get_logger().info("creating %r and adding %r to it", self.filename, base_dir)
+         deferred: list[tuple[str, str]] = []
+         for root, dirnames, filenames in os.walk(base_dir):
+-            # Sort the directory names so that `os.walk` will walk them in a
+-            # defined order on the next iteration.
+             dirnames.sort()
+             for name in sorted(filenames):
+-                path = os.path.normpath(os.path.join(root, name))
+-                if os.path.isfile(path):
+-                    arcname = os.path.relpath(path, base_dir).replace(os.path.sep, "/")
+-                    if arcname == self.record_path:
+-                        pass
+-                    elif root.endswith(".dist-info"):
+-                        deferred.append((path, arcname))
+-                    else:
+-                        self.write(path, arcname)
+-
++                self._add_walk_file(root, name, base_dir, deferred)
+         deferred.sort()
+         for path, arcname in deferred:
+             self.write(path, arcname)
+@@ -196,7 +261,6 @@
+         with open(filename, "rb") as f:
+             st = os.fstat(f.fileno())
+             data = f.read()
+-
+         zinfo = ZipInfo(
+             arcname or filename, date_time=get_zipinfo_datetime(st.st_mtime)
+         )
+@@ -216,17 +280,11 @@
+             )
+             zinfo_or_arcname.compress_type = self.compression
+             zinfo_or_arcname.external_attr = (0o664 | stat.S_IFREG) << 16
+-
+         if isinstance(data, str):
+             data = data.encode("utf-8")
+-
+         ZipFile.writestr(self, zinfo_or_arcname, data, compress_type)
+-        fname = (
+-            zinfo_or_arcname.filename
+-            if isinstance(zinfo_or_arcname, ZipInfo)
+-            else zinfo_or_arcname
+-        )
+-        log.info("adding %r", fname)
++        fname = zinfo_or_arcname.filename
++        _get_logger().info("adding %r", fname)
+         if fname != self.record_path:
+             hash_ = self._default_algorithm(data)
+             self._file_hashes[fname] = (
+@@ -236,17 +294,15 @@
+             self._file_sizes[fname] = len(data)
+ 
+     def close(self) -> None:
+-        # Write RECORD
+         if self.fp is not None and self.mode == "w" and self._file_hashes:
+             data = StringIO()
+             writer = csv.writer(data, delimiter=",", quotechar='"', lineterminator="\n")
+             writer.writerows(
+                 (
+-                    (fname, algorithm + "=" + hash_, self._file_sizes[fname])
++                    (fname, f"{algorithm}={hash_}", self._file_sizes[fname])
+                     for fname, (algorithm, hash_) in self._file_hashes.items()
+                 )
+             )
+             writer.writerow((format(self.record_path), "", ""))
+             self.writestr(self.record_path, data.getvalue())
+-
+         ZipFile.close(self)
