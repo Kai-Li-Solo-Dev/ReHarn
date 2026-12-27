@@ -2,6 +2,8 @@
 
 ## `unit_preamble`
 ```python
+from __future__ import annotations
+
 import hmac
 import json
 import secrets
@@ -14,37 +16,50 @@ from reharn.core.ir_core import (
 )
 ```
 
+## Public Signatures
+```python
+def discover_legacy_tests(repo_files: tuple[str, ...]) -> tuple[str, ...]: ...
+def build_zone_pytest_invocation(repo_root: str, test_paths: tuple[str, ...], spot_table: SpotTable, cut_modules: tuple[str, ...], probe_nonce: str, target_venv: str | None) -> tuple[tuple[str, ...], bytes]: ...
+def parse_verified_fd_trace(fd_bytes: bytes, expected_nonce: str, exit_code: int) -> ProbeTrace: ...
+def build_publish_gate_steps(target_root: str, surface_tests_dir: str, wheelhouse_dir: str | None, target_venv: str | None, target_policy: TargetPolicy) -> tuple[tuple[str, ...], ...]: ...
+```
+
 ## Policy & Coding Constraints
 - Pure stdlib only (`hmac`, `json`, `secrets`). Zero filesystem or subprocess I/O inside `py_zone_probe.py` itself.
+- `allowed_env = []`, `allowed_meta_imports = []`, strict load purity (only immutable module constants and string literals at import time).
 - Zero `ast.IfExp` anywhere in `py_zone_probe.py`.
 - Every function in `py_zone_probe.py` MUST satisfy `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
-- Public signatures MUST match `structure_map.md` `[unit.py_zone_probe]` verbatim.
+- All 4 public signatures MUST match `structure_map.md` `[unit.py_zone_probe]` verbatim (`100% KEEP_COMPAT`).
 - Callers generating a `probe_nonce` MUST use CSPRNG `secrets.token_hex(16)`. If `build_zone_pytest_invocation` receives an empty or whitespace-only `probe_nonce`, generate one via `secrets.token_hex(16)`.
 
 ## Module Constants & Helper Decomposition
 
 To keep every function under `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`, decompose into small single-purpose helpers and module-level constant strings:
 
-- `_EXCLUDED_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist", ".reharn"})`
-- `_EXCLUDED_NAMES = frozenset({"conftest.py", "__init__.py"})`
-- `_VALID_FAULT_ORIGINS = frozenset({"none", "unit_under_test", "blind_test_bug", "environment_error"})`
-- `_DEFAULT_WHEEL_DIR = "/tmp/reharn_wheels"`
+- `_EXCLUDED_DIRS: frozenset[str] = frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist", ".reharn", ".tox", ".nox", ".pytest_cache", "node_modules"})`
+- `_EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "__init__.py"})`
+- `_VALID_FAULT_ORIGINS: frozenset[str] = frozenset({"none", "unit_under_test", "blind_test_bug", "environment_error"})`
 - `_ZONE_RUNNER_SCRIPT: str` — inline Python runner script executed in-process by `build_zone_pytest_invocation`.
 - `_SURFACE_TEST_STEP_SCRIPT: str` — inline Python script for KP4 publish gate Step 1 (`pytest` if importable else `unittest discover`).
 - `_WHEEL_SMOKE_STEP_SCRIPT: str` — inline Python script for KP4 publish gate Step 3 (isolated `.whl` unpack + top-level module import check).
 
 Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines <= 15`, zero `ast.IfExp`):
-- `_select_python_bin(target_venv: str | None) -> str`
-- `_resolve_nonce(probe_nonce: str) -> str`
 - `_has_excluded_dir(parts: list[str]) -> bool`
 - `_is_test_filename(name: str) -> bool`
-- `_env_error_trace(exit_code: int, category: str) -> ProbeTrace`
+- `_select_python_bin(target_venv: str | None) -> str`
+- `_resolve_nonce(probe_nonce: str) -> str`
+- `_env_error_trace(expected_nonce: str, exit_code: int, category: str) -> ProbeTrace`
 - `_decode_fd_json(fd_bytes: bytes) -> dict[str, object] | None`
 - `_parse_non_neg_int(value: object) -> int`
+- `_parse_exit_code(value: object, fallback: int) -> int`
 - `_parse_str_tuple(value: object) -> tuple[str, ...]`
 - `_parse_chain_entry(item: object) -> ExecutionChain | None`
 - `_parse_chains(value: object) -> tuple[ExecutionChain, ...]`
 - `_parse_fault_origin(value: object) -> str`
+- `_build_verified_trace(actual_nonce: str, data: dict[str, object], exit_code: int) -> ProbeTrace`
+- `_has_valid_nonce(expected_nonce: str) -> bool`
+- `_verify_nonce(actual_nonce: object, expected_nonce: str) -> str | None`
+- `_resolve_wheel_out(target_root: str, wheelhouse_dir: str | None) -> str`
 - `_build_wheel_step(python_bin: str, target_root: str, wheelhouse_dir: str | None) -> tuple[str, ...]`
 
 ## Public Function Specifications
@@ -52,7 +67,8 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
 ### 1. `discover_legacy_tests(repo_files: tuple[str, ...]) -> tuple[str, ...]`
 - Match ONLY real Python test files without misclassifying non-test helper `.py` files inside `tests/`:
   - Normalize path separators (`path.replace("\\", "/")`) and split into segments `parts`.
-  - Exclude any path where any directory segment (`parts[:-1]`) is in `_EXCLUDED_DIRS` (`".git"`, `".venv"`, `"venv"`, `"__pycache__"`, `"build"`, `"dist"`, `".reharn"`).
+  - Exclude any path where any directory segment (`parts[:-1]`) is in `_EXCLUDED_DIRS`:
+    `".git"`, `".venv"`, `"venv"`, `"__pycache__"`, `"build"`, `"dist"`, `".reharn"`, `".tox"`, `".nox"`, `".pytest_cache"`, `"node_modules"`.
   - Inspect `name = parts[-1]`:
     - Must end with `".py"`.
     - Must NOT be in `_EXCLUDED_NAMES` (`"conftest.py"`, `"__init__.py"`).
@@ -68,9 +84,9 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
   - If `not probe_nonce.strip()`: generate CSPRNG nonce via `secrets.token_hex(16)`.
   - Otherwise: use `probe_nonce` verbatim.
 - **Command `argv`**:
-  - `(python_bin, "-I", "-c", _ZONE_RUNNER_SCRIPT)` (`-I` isolates from user site-packages and host `PYTHONPATH` while preserving `target_venv` site-packages).
+  - `(python_bin, "-I", "-B", "-c", _ZONE_RUNNER_SCRIPT)` (`-I` isolates from user site-packages and host `PYTHONPATH` while preserving `target_venv` site-packages; `-B` prevents writing `.pyc` files).
 - **`stdin_bytes`**:
-  - UTF-8 encoded JSON object with keys:
+  - UTF-8 encoded JSON object (`sort_keys=True`) with keys:
     - `"repo_root"`: `repo_root`
     - `"test_paths"`: `list(test_paths)`
     - `"spots"`: `[[sid, fpath, line, sym] for sid, fpath, line, sym in spot_table.spots]`
@@ -81,34 +97,39 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
   2. **`src/` layout `sys.path` setup**:
      - Resolve `abs_root = os.path.abspath(repo_root)`.
      - Insert `abs_root` at `sys.path[0]` if not present.
-     - Compute `src_dir = os.path.join(abs_root, "src")`; if `os.path.isdir(src_dir)`, insert `src_dir` at `sys.path[0]` (so `<repo_root>/src` has highest priority, followed by `<repo_root>`).
-  3. **Ordered `ExecutionChain` tracer (`sys.settrace`)**:
+     - Compute `src_dir = os.path.join(abs_root, "src")`; if `os.path.isdir(src_dir)`, move/insert `src_dir` at `sys.path[0]` (so `<repo_root>/src` has highest priority, followed by `<repo_root>`).
+  3. **Duplicate test basename detection & conditional `--import-mode=importlib` + sibling helper `sys.path` preservation (B4 / H8 / KP1c)**:
+     - Resolve `test_paths` relative to `abs_root` (keep absolute paths as-is) into `resolved_paths`.
+     - Check whether duplicate test basenames exist among `resolved_paths` (e.g., `_has_duplicate_basenames(resolved_paths)` compares `os.path.basename(p.replace("\\", "/").rstrip("/"))` across entries and returns `True` iff any basename occurs more than once).
+     - **ONLY when duplicate test basenames exist (`use_importlib = True`)**:
+       - Collect the unique parent directories of `resolved_paths` (for each path `p`: `os.path.abspath(p)` if `os.path.isdir(p)` else `os.path.abspath(os.path.dirname(p) or abs_root)`), preserving order.
+       - Append each unique parent directory to `sys.path` if not already present (appending preserves `src_dir` and `abs_root` priority while ensuring sibling helper imports such as `import helpers` never regress under `--import-mode=importlib`).
+       - Pass `"--import-mode=importlib"` in `pytest.main(...)` args.
+     - **When all test basenames are unique (`use_importlib = False`)**:
+       - Do NOT pass `"--import-mode=importlib"` to `pytest.main(...)`.
+  4. **Ordered `ExecutionChain` tracer (`sys.settrace` + `threading.settrace`, B4 / H8)**:
+     - Import `threading` inside `_ZONE_RUNNER_SCRIPT`.
      - Index `spots` by `(normalized_rel_path, symbol_name)` (also matching stripping a leading `"src/"` prefix if `spot` path omits `"src/"`).
-     - Install a global `sys.settrace` callback on `"call"` events (returning `None` so non-call events add zero overhead):
-       - Resolve `frame.f_code.co_filename` relative to `abs_root` (normalized with `/`).
-       - If `(rel_path, func_name)` (or `(rel_path_without_src, func_name)`) matches a `spot_id`, record `spot_id` in `hit_spots` and append it to the active test entrypoint's ordered spot list (`caller -> callee` order, avoiding consecutive duplicates while preserving call sequence).
-       - Always uninstall `sys.settrace(None)` in a `finally:` block.
-  4. **`MOCK_CUT` guard (`unittest.mock.patch` & `patch.object`)**:
+     - Guard shared trace state (`hit_seen`, `hit_spots`, `chain_map`, `chain_order`) with a `threading.Lock()` so concurrent worker threads never drop hits or duplicate spot IDs.
+     - Install BOTH `sys.settrace(tracer)` AND `threading.settrace(tracer)` before executing tests so worker-thread calls are traced and never falsely marked `DARK`.
+     - Always uninstall BOTH `sys.settrace(None)` AND `threading.settrace(None)` in a `finally:` block.
+  5. **`MOCK_CUT` guard (`unittest.mock.patch` & `patch.object`)**:
      - Wrap `unittest.mock.patch` and `unittest.mock.patch.object` (preserving `.dict`, `.multiple`, `.stopall`, `.TEST_PREFIX` attributes on `unittest.mock.patch`).
      - Set `internal_mock = True` **strictly** when the patched target string or object module equals a module in `cut_modules` or starts with `<cut_mod>.`.
      - Patching stdlib or external modules NOT in `cut_modules` MUST NOT set `internal_mock = True`.
-  5. **Real in-process `pytest` execution + clean `unittest` fallback**:
-     - Resolve `test_paths` relative to `abs_root` (keep absolute paths as-is). If `test_paths` is empty, skip execution and report `cases_passed=0, cases_failed=0, exit_code=0, fault_origin="none"`.
+  6. **Real in-process `pytest` execution + clean `unittest` fallback**:
+     - If `resolved_paths` is empty, skip execution and report `cases_passed=0, cases_failed=0, exit_code=0, fault_origin="none"`.
      - Attempt `import pytest`:
        - **When `pytest` is importable**:
-         - Register a lightweight in-process pytest plugin implementing:
-           - `pytest_runtest_logstart(self, nodeid, location)` (updates current entrypoint name for chain collection),
-           - `pytest_runtest_logreport(self, report)` (increments `passed` on `report.when == "call"` and `report.passed`; increments `failed` on `report.when == "call"` and `report.failed`; increments `errors` on `report.when in ("setup", "teardown")` and `report.failed`; appends opaque category names),
-           - `pytest_collectreport(self, report)` (increments `errors` and appends `"collection_error"` when `report.failed`).
-         - Invoke `pytest.main(["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts=", *resolved_paths], plugins=[plugin])`.
-         - Aggregate `cases_passed = plugin.passed`, `cases_failed = plugin.failed + plugin.errors`.
-         - Classify `fault_origin`: `"none"` when `exit_code == 0 and cases_failed == 0`, `"blind_test_bug"` on collection/test-file syntax errors, `"unit_under_test"` on test failures, `"environment_error"` on internal pytest/runner errors.
+         - Register a lightweight in-process pytest plugin implementing `pytest_runtest_logstart`, `pytest_runtest_logreport`, and `pytest_collectreport`.
+         - Base args: `["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]`.
+         - If `use_importlib` is `True`, append `"--import-mode=importlib"` before `resolved_paths`.
+         - Invoke `pytest.main(args + resolved_paths, plugins=[plugin])`.
+         - Aggregate `cases_passed = plugin.passed`, `cases_failed = plugin.failed + plugin.errors + plugin.collect_errors`.
+         - Classify `fault_origin`: `"none"` when `rc == 0 and failed == 0`, `"environment_error"` on `rc in (3, 4)` or `rc == 5`, `"blind_test_bug"` on `collect_errors > 0`, `"unit_under_test"` on `plugin.failed > 0 or plugin.errors > 0`, else `"environment_error"`.
        - **When `pytest` raises `ImportError` (not installed)**:
-         - Fall back cleanly to stdlib `unittest`:
-           - Load each path in `resolved_paths` using `unittest.TestLoader().discover(...)` (for a file `p`, discover with `start_dir=os.path.dirname(p), pattern=os.path.basename(p)`; for a dir, `start_dir=p`).
-           - Run with a custom `unittest.TestResult` subclass (updating current entrypoint on `startTest(test)` for chain collection) via `unittest.TextTestRunner(stream=io.StringIO(), verbosity=0)`.
-           - Collect `cases_passed`, `cases_failed = len(failures) + len(errors)`, opaque `failure_categories`, `exit_code` (`0` if successful else `1`), and `fault_origin` (`"none"` or `"unit_under_test"` / `"blind_test_bug"`).
-  6. **Guaranteed FD-3 nonce-verified JSON emission**:
+         - Fall back cleanly to stdlib `unittest` (`unittest.TestLoader().discover(...)` + custom `unittest.TestResult` subclass updating `current_ep[0]` on `startTest(test)`).
+  7. **Guaranteed FD-3 nonce-verified JSON emission**:
      - Always emit a single UTF-8 JSON object to file descriptor `3` (`os.write(3, ...)` in a loop until all bytes are written) inside a `finally:` block, even on unexpected exceptions (`fault_origin="environment_error"`, `exit_code=1`).
      - JSON keys (strictly opaque — NEVER raw test source or assertion text):
        `nonce`, `exit_code`, `cases_passed`, `cases_failed`, `failure_categories`, `fault_origin`, `chains` (list of `{"chain_id", "entrypoint", "ordered_spots"}`), `hit_spots` (list of spot IDs), `internal_mock` (bool).
@@ -116,11 +137,11 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
 - Return `(argv, stdin_bytes)`.
 
 ### 3. `parse_verified_fd_trace(fd_bytes: bytes, expected_nonce: str, exit_code: int) -> ProbeTrace`
-- **Fail-closed validation** — any of the following returns `_env_error_trace(exit_code, category)` with `fault_origin="environment_error"`, `cases_passed=0`, `cases_failed=0`, `chains=()`, `hit_spots=()`, `internal_mock=False` (NEVER falling back to `exit_code == 0`):
-  1. `not fd_bytes` (missing or empty FD-3 payload).
-  2. `not expected_nonce or not expected_nonce.strip()`.
-  3. Invalid UTF-8, invalid JSON, or decoded root is not a `dict`.
-  4. `nonce` key missing, not a `str`, or constant-time digest mismatch: encode both `actual_nonce` and `expected_nonce` via `.encode("utf-8", "surrogatepass")` before calling `hmac.compare_digest(...)` (so non-ASCII strings NEVER raise `TypeError`).
+- **Fail-closed validation** — any of the following returns `_env_error_trace(expected_nonce, exit_code, category)` with `fault_origin="environment_error"`, `cases_passed=0`, `cases_failed=0`, `chains=()`, `hit_spots=()`, `internal_mock=False` (NEVER falling back to `exit_code == 0`):
+  1. `not fd_bytes` (`"missing_fd_trace"`).
+  2. `not expected_nonce or not expected_nonce.strip()` (`"missing_nonce"`).
+  3. Invalid UTF-8, invalid JSON, or decoded root is not a `dict` (`"malformed_fd_trace"`).
+  4. `nonce` key missing, not a `str`, or constant-time digest mismatch (`"nonce_mismatch"`): encode both `actual_nonce` and `expected_nonce` via `.encode("utf-8", "surrogatepass")` before calling `hmac.compare_digest(...)` (so non-ASCII strings NEVER raise `TypeError`).
 - **Verified payload parsing**:
   - `cases_passed`: non-negative `int` (reject `bool`; invalid values become `0`).
   - `cases_failed`: non-negative `int` (reject `bool`; invalid values become `0`).
@@ -129,29 +150,21 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
   - `chains`: `tuple[ExecutionChain, ...]` where each valid dict entry has `chain_id: str`, `entrypoint: str`, `ordered_spots: tuple[str, ...]`.
   - `hit_spots`: `tuple[str, ...]`.
   - `internal_mock`: `True` iff `data.get("internal_mock") is True`, else `False`.
-  - `resolved_exit`: `data["exit_code"]` if `isinstance(data.get("exit_code"), int) and not isinstance(data.get("exit_code"), bool)` else `exit_code`.
+  - `exit_code`: `data["exit_code"]` if `isinstance(data.get("exit_code"), int) and not isinstance(data.get("exit_code"), bool)` else `exit_code`.
   - Return `ProbeTrace(...)`.
 
 ### 4. `build_publish_gate_steps(target_root: str, surface_tests_dir: str, wheelhouse_dir: str | None, target_venv: str | None, target_policy: TargetPolicy) -> tuple[tuple[str, ...], ...]`
 - Select `python_bin = _select_python_bin(target_venv)`.
-- Resolve `wheel_out = wheelhouse_dir` if `wheelhouse_dir` is non-empty, else `_DEFAULT_WHEEL_DIR` (`"/tmp/reharn_wheels"`).
+- Resolve `wheel_out = wheelhouse_dir.strip()` if `wheelhouse_dir` is non-empty, else `".reharn_wheels"`.
 - Return an ordered 3-step `tuple[tuple[str, ...], ...]`:
   1. **Step 1 — Surface tests replay (`pytest` if available, else `unittest discover`)**:
      - Command: `(python_bin, "-c", _SURFACE_TEST_STEP_SCRIPT, target_root, surface_tests_dir)`.
-     - Runtime behavior:
-       - Prepends `target_root` and (if present) `<target_root>/src` onto `sys.path`.
-       - Tries `import pytest`: if importable, runs `pytest.main(["-q", "-p", "no:cacheprovider", surface_tests_dir])` and exits with its return code.
-       - On `ImportError`, falls back to `unittest.defaultTestLoader.discover(start_dir=surface_tests_dir)` run via `unittest.TextTestRunner(verbosity=1)` and exits `0` on success, `1` on failure.
-  2. **Step 2 — Clean wheel build via `pip wheel --no-deps`**:
+     - Prepends `target_root` and (if present) `<target_root>/src` onto `sys.path`; runs `pytest.main(["-q", "-p", "no:cacheprovider", tests_dir])` if importable, else `unittest.defaultTestLoader.discover(start_dir=tests_dir)`.
+  2. **Step 2 — Clean wheel build via `pip wheel --no-deps --no-build-isolation`**:
      - If `wheelhouse_dir` is provided (non-empty):
-       `(python_bin, "-m", "pip", "wheel", "--no-deps", "--no-index", "--find-links", wheelhouse_dir, "--wheel-dir", wheel_out, target_root)`
+       `(python_bin, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "--no-index", "--find-links", wheel_out, "--wheel-dir", wheel_out, target_root)`
      - Else:
-       `(python_bin, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheel_out, target_root)`
+       `(python_bin, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "--wheel-dir", wheel_out, target_root)`
   3. **Step 3 — Real isolated wheel smoke check**:
      - Command: `(python_bin, "-I", "-c", _WHEEL_SMOKE_STEP_SCRIPT, wheel_out, target_policy.lang)`.
-     - Runtime behavior (NOT merely printing Python version):
-       - Verifies `wheel_out` exists and contains at least one `.whl` artifact (exits non-zero if missing or empty).
-       - Selects the newest `.whl` file and extracts it safely via `zipfile.ZipFile` into a fresh `tempfile.TemporaryDirectory()` (rejecting unsafe path traversal entries).
-       - Discovers top-level importable module/package names from `*.dist-info/top_level.txt` if present, otherwise from top-level packages (directories containing `__init__.py`, excluding `*.dist-info`/`*.data`/`__pycache__`) and top-level `.py` modules in the unpacked wheel.
-       - Fails non-zero if no importable module is discovered.
-       - With `-I` isolation (so `target_root` source is NOT on `sys.path`), prepends ONLY the temporary unpacked wheel directory to `sys.path`, imports every discovered top-level module via `importlib.import_module`, and exits `0` only if all imports succeed cleanly.
+     - Verifies `wheel_out` exists and contains at least one `.whl` artifact, safely extracts the newest wheel into a `tempfile.TemporaryDirectory()` (rejecting path traversal), discovers top-level modules from `*.dist-info/top_level.txt` or top-level packages/modules, and imports each under `-I` isolation.

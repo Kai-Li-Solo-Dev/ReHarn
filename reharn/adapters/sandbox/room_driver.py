@@ -4,6 +4,7 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 
 from reharn.core.ir_core import (
     ALLOWED_API_KEY_ENVS,
@@ -18,6 +19,20 @@ from reharn.core.ir_core import (
 
 MINIMAL_PATH = "/usr/bin:/bin"
 
+_BWRAP_SYS_DIRS: tuple[str, ...] = (
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/etc/alternatives",
+)
+
+_BWRAP_ONLINE_PATHS: tuple[str, ...] = (
+    "/etc/resolv.conf",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+)
+
 
 def _is_forbidden_api_key(key: str) -> bool:
     if key in ALLOWED_API_KEY_ENVS:
@@ -27,15 +42,29 @@ def _is_forbidden_api_key(key: str) -> bool:
     return False
 
 
+def _snapshot_non_secret_host_env() -> dict[str, str | None]:
+    return {
+        "PATH": os.environ.get("PATH"),
+        "LANG": os.environ.get("LANG"),
+        "LC_ALL": os.environ.get("LC_ALL"),
+        "TZ": os.environ.get("TZ"),
+        "SOURCE_DATE_EPOCH": os.environ.get("SOURCE_DATE_EPOCH"),
+        "PYTHONUTF8": os.environ.get("PYTHONUTF8"),
+        "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE"),
+        "PYTHONPATH": os.environ.get("PYTHONPATH"),
+        "TERM": os.environ.get("TERM"),
+    }
+
+
 def _build_scrubbed_env(manifest: RoomManifest) -> dict[str, str]:
     child_env: dict[str, str] = {"PATH": MINIMAL_PATH}
+    host_env = _snapshot_non_secret_host_env()
     for key in manifest.allowed_env:
         if _is_forbidden_api_key(key):
             raise ValueError(f"forbidden API key env in RoomManifest.allowed_env: {key}")
-        if key == "PATH":
-            child_env["PATH"] = os.environ.get("PATH", MINIMAL_PATH)
-        elif key in os.environ:
-            child_env[key] = os.environ[key]
+        val = host_env.get(key)
+        if val is not None:
+            child_env[key] = val
     return child_env
 
 
@@ -43,15 +72,6 @@ def _bwrap_mount_args(mount: SupplyMount) -> tuple[str, ...]:
     if mount.read_only:
         return ("--ro-bind", mount.source_path, mount.target_path)
     return ("--bind", mount.source_path, mount.target_path)
-
-
-_BWRAP_SYS_DIRS: tuple[str, ...] = (
-    "/usr",
-    "/lib",
-    "/lib64",
-    "/bin",
-    "/etc/alternatives",
-)
 
 
 def _bwrap_sys_binds() -> list[str]:
@@ -62,7 +82,19 @@ def _bwrap_sys_binds() -> list[str]:
     return args
 
 
+def _bwrap_online_binds() -> list[str]:
+    args: list[str] = ["--share-net"]
+    for net_path in _BWRAP_ONLINE_PATHS:
+        if os.path.exists(net_path):
+            args.extend(("--ro-bind", net_path, net_path))
+    return args
+
+
 def _wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...]:
+    if manifest.network_mode not in ("offline", "online"):
+        raise ValueError(
+            f"bwrap driver does not support network_mode={manifest.network_mode!r}; use 'offline' or 'online'"
+        )
     cmd: list[str] = [
         "bwrap", "--unshare-all", "--die-with-parent",
         "--proc", "/proc", "--dev", "/dev",
@@ -70,7 +102,7 @@ def _wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...
     ]
     cmd.extend(_bwrap_sys_binds())
     if manifest.network_mode == "online":
-        cmd.append("--share-net")
+        cmd.extend(_bwrap_online_binds())
     for mount in manifest.mounts:
         cmd.extend(_bwrap_mount_args(mount))
     cmd.extend(("--bind", manifest.work_dir, manifest.work_dir, "--chdir", manifest.work_dir))
@@ -80,6 +112,10 @@ def _wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...
 
 
 def _seatbelt_profile(manifest: RoomManifest) -> str:
+    if manifest.network_mode not in ("offline", "online"):
+        raise ValueError(
+            f"seatbelt driver does not support network_mode={manifest.network_mode!r}; use 'offline' or 'online'"
+        )
     rules: list[str] = [
         "(version 1)",
         "(deny default)",
@@ -115,8 +151,7 @@ def _wrap_driver_argv(
     raise ValueError(f"unknown room driver: {manifest.driver_name}")
 
 
-def _drain_fd(read_fd: int) -> bytes:
-    chunks: list[bytes] = []
+def _drain_fd_into(read_fd: int, chunks: list[bytes]) -> None:
     try:
         while True:
             data = os.read(read_fd, 65536)
@@ -125,7 +160,17 @@ def _drain_fd(read_fd: int) -> bytes:
             chunks.append(data)
     finally:
         os.close(read_fd)
-    return b"".join(chunks)
+
+
+def _start_fd3_reader(read_fd: int) -> tuple[threading.Thread, list[bytes]]:
+    chunks: list[bytes] = []
+    thread = threading.Thread(
+        target=_drain_fd_into,
+        args=(read_fd, chunks),
+        daemon=True,
+    )
+    thread.start()
+    return (thread, chunks)
 
 
 def _dup_fd_quiet(fd_num: int) -> int | None:
@@ -210,16 +255,20 @@ def _finish_proc(
     timeout_sec: int,
     read_fd: int | None,
 ) -> tuple[int, bytes, bytes, bytes]:
+    reader: threading.Thread | None = None
+    fd3_chunks: list[bytes] = []
+    if read_fd is not None:
+        reader, fd3_chunks = _start_fd3_reader(read_fd)
     try:
         out_bytes, err_bytes = proc.communicate(input=stdin_bytes, timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        if read_fd is not None:
-            os.close(read_fd)
-        return _run_timeout_cleanup(proc)
-    fd3_bytes = b""
-    if read_fd is not None:
-        fd3_bytes = _drain_fd(read_fd)
-    return (proc.returncode, out_bytes, err_bytes, fd3_bytes)
+        timeout_res = _run_timeout_cleanup(proc)
+        if reader is not None:
+            reader.join(timeout=2.0)
+        return timeout_res
+    if reader is not None:
+        reader.join(timeout=5.0)
+    return (proc.returncode, out_bytes, err_bytes, b"".join(fd3_chunks))
 
 
 def _missing_driver_envelope(driver_name: str, binary: str) -> FactEnvelope:

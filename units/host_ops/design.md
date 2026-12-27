@@ -6,22 +6,22 @@
 - **Order**: `22`
 - **File**: `reharn/units/host_ops.py`
 - **Zone**: `unit` (Zero-LLM Host-Agent Plumbing)
-- **Cut Scope**: `reconstruct`
+- **Cut Scope**: `adapt`
 - **Depends On**:
-  - `reharn.core.ir_core` (`FactEnvelope`, `Finding`, `RoleSpec`, `UncheckedItem`, `seal_envelope`)
+  - `reharn.core.ir_core` (`BLOCKING_SEVERITIES`, `FactEnvelope`, `Finding`, `RoleSpec`, `UncheckedItem`, `seal_envelope`)
   - `reharn.core.ports_core` (`SandboxDriver`)
   - `reharn.core.role_contract_core` (`build_role_packet_contract`)
   - `reharn.core.map_core` (`parse_structure_map`)
   - `reharn.core.pipeline_core` (`resolve_workspace_layout`, `format_cli_receipt`)
   - `reharn.adapters.registry` (`get_sandbox_driver`)
-  - `reharn.units.repo_io` (`write_atomic_text`)
+  - `reharn.units.repo_io` (`read_repo_file_bounded`, `write_atomic_text`)
   - `reharn.units.trust_store_io` (`resolve_trust_root`)
 - **Forbidden Imports (Hard Isolation)**:
   - MUST NEVER import `model_gateway`, `room_runner`, `local_gates`, `stage_baseline_map`, `stage_unit_verify`, `cli`, or any adapter module directly (`reharn.adapters.sandbox.*`, `reharn.adapters.lang.*`). All sandbox access MUST go through `reharn.adapters.registry.get_sandbox_driver`.
 - **Allowed Env**: `["PATH"]`
   - **Static Env Discipline**: NEVER reference bare `os.environ`, `os.environ[...]`, or `if "PATH" in os.environ:`. If `PATH` is read, use ONLY `os.environ.get("PATH", "")`.
 - **Allowed Meta Imports**: `["os", "pathlib", "shutil", "subprocess", "sys"]`
-  - **No `open` / No `tempfile`**: Builtin `open(...)` and `tempfile` are NOT in `allowed_meta_imports`. Use `pathlib.Path(p).read_text(encoding="utf-8")` for read-only file reads, `repo_io.write_atomic_text(path, content)` for atomic writes, and `os.access(..., os.W_OK)` for writability checks.
+  - **No `open` / No `tempfile`**: Builtin `open(...)` and `tempfile` are NOT in `allowed_meta_imports`. Use `repo_io.read_repo_file_bounded(...)` for bounded repo/map text reads, `repo_io.write_atomic_text(path, content)` for atomic writes, and `os.access(..., os.W_OK)` for writability checks.
 - **Target Policy / TCB Limits**:
   - Pure Python stdlib (`stdlib_only = true`, `allowed_third_party = []`)
   - `max_cc = 6` per function
@@ -61,7 +61,11 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 
 ### 3.1 C2: `run_role_packet(role_alias, legacy_root, opts)`
 
-**Purpose**: Deterministically assemble the read-only artifact packet for a zero-history Host-Agent role (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp3`, `kp4`) while strictly enforcing the blindness wall.
+**Purpose**: Deterministically assemble the read-only artifact packet for a zero-history Host-Agent role (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp3`, `kp4`) while strictly enforcing the blindness wall and legacy-root path confinement (M5).
+
+**Bounded-Read Constants (Module-Level Literals)**:
+- `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024` (4 MiB) — upper bound for reading `structure_map.md` via `repo_io.read_repo_file_bounded`.
+- `_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024` (4 MiB) — upper bound for bounded denylist/readability verification of legacy unit files via `repo_io.read_repo_file_bounded`.
 
 **Supported Options**:
 - `run-dir`: Optional explicit run directory override (containing `structure_map.md`, `surface_baseline.json`, `decisions.json`, `metadata/kp4.diff`, and `units/<unit_id>/`).
@@ -91,24 +95,31 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
        - `decisions`: `<repo_dir>/decisions.json`
        - `kp4_diff`: `<repo_dir>/metadata/kp4.diff`
      - Apply `--map` override to `structure_map` if provided.
-3. **Candidate File Discovery & Symlink Resolution**:
-   - Collect existing repo-level files as `(artifact_key, os.path.realpath(path))` tuples:
-     - `structure_map.md`, `surface_baseline.json`, `decisions.json`, `metadata/kp4.diff` (only if the file exists on disk).
-     - Also check `<repo_dir>/decisions.json.bak` or similar only if present — wait: repo-level discovery is an explicit allowlist of known artifact paths (`structure_map.md`, `surface_baseline.json`, `decisions.json`, `metadata/kp4.diff`), so backup files like `decisions.json.bak` are never added to candidates at all!
-   - When `unit_id` is set:
-     - If `structure_map.md` exists, parse it with `map_core.parse_structure_map(pathlib.Path(map_path).read_text(encoding="utf-8"))` (ignoring parse errors gracefully) to find the `UnitContract` matching `unit_id`; if `os.path.isfile(os.path.join(legacy_root, unit.file))`, add `(unit.file, os.path.realpath(legacy_file))`.
-     - **Strict `kp3` unit-dir allowlist**:
-       - When `role_alias == "kp3"`, ONLY inspect `<unit_dir>/design.md` (NEVER scan arbitrary files, hidden swap files like `.test_blind.py.swp`, backup files, symlinks like `notes.txt -> test_blind.py`, or `__pycache__` in `unit_dir`).
-       - For non-`kp3` unit-scoped roles (`kp2a`, `kp2b`), inspect ONLY the explicit unit artifacts `<unit_dir>/design.md` and `<unit_dir>/test_blind.py` (when present on disk).
+3. **Candidate File Discovery, Bounded Reads & Path Confinement (M5)**:
+   - **Repo-level artifact selection**:
+     - For `kp3` (`code_builder`, `role_alias.strip().lower() == "kp3"`): ONLY include `("structure_map.md", os.path.realpath(paths["structure_map"]))` if present on disk. Explicitly OMIT `metadata/kp4.diff`, `surface_baseline.json`, and `decisions.json` from `kp3` candidate read-only files.
+     - For all other roles (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp4`): collect existing files from the explicit allowlist `structure_map.md`, `surface_baseline.json`, `decisions.json`, `metadata/kp4.diff` as `(artifact_key, os.path.realpath(path))` tuples (so backup files like `decisions.json.bak` are never added).
+   - **Unit legacy file confinement (`_find_unit_legacy_file`, M5)**:
+     - When `unit_id` is set and `structure_map.md` exists:
+       - Read `structure_map.md` via `repo_io.read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)` (with `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024`, where `map_real = os.path.realpath(map_path)`, `map_dir = os.path.dirname(map_real)`, `map_name = os.path.basename(map_real)`), catching read/parse errors gracefully and returning `None`.
+       - Parse with `map_core.parse_structure_map(map_text)` and locate the `UnitContract` matching `unit_id`.
+       - Validate `unit.file` via `_resolve_safe_legacy_file(legacy_root, unit.file) -> str`:
+         1. Reject empty strings, `"\x00"`, leading `"/"`, `os.path.isabs(...)`, or any `".."` component in `unit.file.replace("\\", "/").split("/")` (return `""`).
+         2. Resolve `root_real = os.path.realpath(legacy_root)` and `candidate = os.path.realpath(os.path.join(root_real, norm))`.
+         3. Verify `os.path.commonpath([root_real, candidate]) == root_real`, `candidate != root_real`, and `os.path.isfile(candidate)` (rejecting any `..` traversal or symlink escape outside `legacy_root`; return `""` on violation).
+         4. Call `repo_io.read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)` (with `_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024`) inside `try ... except (ValueError, PermissionError, OSError, UnicodeDecodeError): return ""` to enforce repo denylist checks (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `.git/**`, `.reharn/**`, `**/test_blind.py`, `**/decisions.json`) on both the relative path and resolved symlink target and ensure bounded UTF-8 readability.
+         5. On success return `candidate`; if `_resolve_safe_legacy_file` returns `""`, `_find_unit_legacy_file` fails closed by returning `None` (the violating file is never added to `candidates`).
+   - **Strict `kp3` unit-dir allowlist**:
+     - When `role_alias.strip().lower() == "kp3"`, ONLY inspect `<unit_dir>/design.md` (NEVER scan arbitrary files, hidden swap files like `.test_blind.py.swp`, backup files, symlinks like `notes.txt -> test_blind.py`, or `__pycache__` in `unit_dir`).
+     - For non-`kp3` unit-scoped roles (`kp2a`, `kp2b`), inspect ONLY the explicit unit artifacts `<unit_dir>/design.md` and `<unit_dir>/test_blind.py` (when present on disk).
    - **Mandatory `os.path.realpath` Resolution**:
      - Every candidate file path MUST be resolved via `real_path = os.path.realpath(candidate_path)` BEFORE passing `(artifact_key, real_path)` into `role_contract_core.build_role_packet_contract`.
-     - If `real_path`'s basename is physically denied (e.g. a symlink `design.md -> test_blind.py` or `notes.txt -> test_blind.py`), pass/check the resolved basename so `build_role_packet_contract` and the physical filter catch and strip it.
 4. **Contract Delegation & Physical Blindness Wall**:
    - Delegate strictly to `role_contract_core.build_role_packet_contract(role_alias, unit_id, candidate_files)` returning `(role_spec, allowed_files, stripped_keys)`.
    - If `build_role_packet_contract` raises `ValueError`, fail closed with:
      `Finding(code="PACKET_CONTRACT_ERROR", severity="BLOCKING", unit_id="host_ops", pointer=role_alias, message=str(exc), suggestion="verify role alias (kp1a/kp1c/kp2a/kp2b/kp3/kp4) and --unit requirement")`
-   - Apply defense-in-depth physical filtering on `allowed_files` checking BOTH `key` basename and `os.path.basename(os.path.realpath(path))`:
-     - When `role_spec.role == "code_builder"` (`kp3`): physically strip any entry whose key basename or realpath basename contains `"test_blind"` (covering `test_blind.py`, `.test_blind.py.swp`, `test_blind.py.bak`, `test_blind.py~`, `test_blind.pyc`, `test_blind.cpython-*.pyc`, and symlinks targeting any of them).
+   - Apply defense-in-depth physical filtering on `allowed_files` checking BOTH `key` basename and `os.path.basename(os.path.realpath(path))` using a loop/helper over denied token tuples (so `_is_physically_denied` stays well within `CC <= 6`):
+     - `_KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")`: when `role_spec.role == "code_builder"` (`kp3`), physically strip any entry matching any token in `_KP3_DENIED_TOKENS` (covering `test_blind.py`, `.test_blind.py.swp`, `test_blind.py.bak`, `test_blind.py~`, `test_blind.pyc`, `test_blind.cpython-*.pyc`, `kp4.diff`, `surface_baseline.json`, and symlinks targeting any of them).
      - When `role_spec.role in ("code_builder", "cold_auditor", "overall_auditor")` (`kp1c`, `kp2b`, `kp3`, `kp4`): physically strip any entry whose key basename or realpath basename contains `"decisions.json"` (covering `decisions.json`, `decisions.json.bak`, `.decisions.json.swp`, and symlinks targeting any of them).
    - The filesystem path of any stripped file MUST NEVER appear in `read_only_files` or anywhere in the emitted receipt.
 5. **Receipt & Envelope**:
@@ -180,7 +191,7 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 
 ### 3.3 C6: `run_host_init(opts)`
 
-**Purpose**: Emit or atomically write a clean host-only `reharn.toml` configuration template without duplicating any `TargetPolicy` keys.
+**Purpose**: Emit or atomically write a clean host-only `reharn.toml` configuration template without duplicating any `TargetPolicy` keys, with complete 5-role cross-family API endpoints (M5).
 
 **Supported Options**:
 - `mode`: `"host_agent"` (default) or `"api"`.
@@ -196,9 +207,14 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
    - `host_agent` template includes:
      - `[harness]` with `mode = "host_agent"`, `room_driver = "bwrap"`, `network_mode = "offline"`, `max_audit_attempts = 3`, `max_unit_roundtrips = 3`, `max_seam_roundtrips = 2`, `max_room_steps = 20`, `http_timeout_sec = 60`
      - `[host_agent]` with `zero_history = true`, `cross_model_audit = true`
-   - `api` template includes:
+   - `api` template (`_API_TEMPLATE`, M5) includes:
      - `[harness]` with `mode = "api"`, `room_driver = "bwrap"`, `network_mode = "offline"`, `max_audit_attempts = 3`, `max_unit_roundtrips = 3`, `max_seam_roundtrips = 2`, `max_room_steps = 20`, `http_timeout_sec = 60`
-     - `[[harness.endpoints]]` entries (matching `room_core.parse_harness_config` & `reharn.toml.example`) with keys `role`, `family`, `endpoint`, `model`, and `api_key_env` (using ONLY allowed env names `REHARN_BUILDER_API_KEY` / `REHARN_AUDITOR_API_KEY`, with distinct builder vs auditor families, e.g. `code_builder` + `overall_auditor` / `cold_auditor`).
+     - All 5 AI role `[[harness.endpoints]]` entries with cross-family diversity and allowed env names (`REHARN_BUILDER_API_KEY` / `REHARN_AUDITOR_API_KEY`):
+       1. `role = "restructure_agent"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
+       2. `role = "architect"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
+       3. `role = "code_builder"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
+       4. `role = "overall_auditor"`, `family = "anthropic"`, `endpoint = "https://api.anthropic.com/v1/messages"`, `model = "claude-sonnet-4-20250514"`, `api_key_env = "REHARN_AUDITOR_API_KEY"`
+       5. `role = "cold_auditor"`, `family = "anthropic"`, `endpoint = "https://api.anthropic.com/v1/messages"`, `model = "claude-sonnet-4-20250514"`, `api_key_env = "REHARN_AUDITOR_API_KEY"`
 3. Output handling:
    - If `output` is provided:
      - If `os.path.exists(output)`: fail closed with:
@@ -216,22 +232,33 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 
 ## 4. Decomposition Plan (Keeping Every Function `CC <= 6`, `nesting <= 3`, `lines <= 25`)
 
+- Constants: `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024`, `_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024`, `_KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")`, `_DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")`.
+- `_make_finding(code, severity, pointer, message, suggestion) -> Finding`: build standard `host_ops` `Finding`.
 - `_opt_get(opts, name) -> str | None`: normalize `k.lstrip("-")`, return value or `None`.
 - `_opt_bool(opts, name) -> bool`: parse boolean option value.
-- `_is_blocking(findings) -> bool`: check if any finding has `severity == "BLOCKING"`.
+- `_is_blocking(findings) -> bool`: check if any finding has severity in `BLOCKING_SEVERITIES`.
 - `_validate_unit_id(unit_id) -> Finding | None`: reject `/`, `\`, `..`, `\x00`, leading `.`, or blank strings.
 - `_derive_repo_artifacts(repo_dir) -> dict[str, str]`: derive `surface_baseline` (`metadata/surface_baseline.json` fallback `surface_baseline.json`), `decisions` (`decisions.json`), and `kp4_diff` (`metadata/kp4.diff`) from `repo_dir`.
 - `_resolve_packet_paths(legacy_root, unit_id, opts) -> dict[str, str]`: resolve `--run-dir` vs canonical `trust_store_io.resolve_trust_root` + `pipeline_core.resolve_workspace_layout` + `--map`.
-- `_find_unit_legacy_file(legacy_root, map_path, unit_id) -> tuple[str, str] | None`: read `structure_map.md` via `pathlib.Path.read_text`, parse via `map_core.parse_structure_map`, return `(unit.file, os.path.realpath(abs_path))` if present.
+- `_is_safe_rel_file(rel_file) -> str`: normalize separators and reject empty, `\x00`, absolute paths, or `..` segments; return normalized relative path or `""`.
+- `_resolve_safe_legacy_file(legacy_root, rel_file) -> str`: enforce `os.path.realpath(legacy_root)` containment (`commonpath`), `isfile`, and `repo_io.read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)` denylist/bounded-read validation; return resolved realpath or `""`.
+- `_read_map_bounded(map_path) -> str`: read `structure_map.md` via `repo_io.read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)`; return `""` on missing/error.
+- `_find_unit_legacy_file(legacy_root, map_path, unit_id) -> tuple[str, str] | None`: read map via `_read_map_bounded`, parse via `map_core.parse_structure_map`, validate `unit.file` via `_resolve_safe_legacy_file`, and return `(unit.file, safe_real)` or `None`.
 - `_collect_unit_candidates(role_alias, unit_dir) -> list[tuple[str, str]]`: strict allowlist — ONLY `design.md` for `kp3`; `design.md` + `test_blind.py` for `kp2a`/`kp2b` — always resolved via `os.path.realpath`.
+- `_collect_repo_candidates(role_alias, paths) -> list[tuple[str, str]]`: for `kp3`, collect only `structure_map.md` (omitting `kp4.diff`, `surface_baseline.json`, and `decisions.json`); for other roles, collect existing `_REPO_ARTIFACT_KEYS`.
 - `_collect_packet_candidates(role_alias, legacy_root, unit_id, paths) -> tuple[tuple[str, str], ...]`: assemble existing `(key, real_path)` pairs.
-- `_is_physically_denied(role, key, path) -> bool`: defense-in-depth check on both `key` basename and `os.path.basename(os.path.realpath(path))` for `"test_blind"` on `code_builder` and `"decisions.json"` on `code_builder`/`cold_auditor`/`overall_auditor`.
+- `_base_has_token(key, path, token) -> bool`: check basename of `key` and `os.path.realpath(path)` for `token`.
+- `_has_any_token(key, path, tokens) -> bool`: iterate over `tokens` calling `_base_has_token` (keeps `_is_physically_denied` at `CC <= 6`).
+- `_is_physically_denied(role, key, path) -> bool`: defense-in-depth check delegating to `_has_any_token(key, path, _KP3_DENIED_TOKENS)` for `code_builder` and `_base_has_token(key, path, "decisions.json")` for `_DECISIONS_DENIED_ROLES`.
 - `_filter_physical_files(role, files) -> tuple[tuple[str, str], ...]`: strip physically denied files.
 - `_check_bwrap_driver() -> tuple[str, list[Finding]]`: probe `bwrap` via `adapter_registry.get_sandbox_driver`.
 - `_check_dev_pts() -> tuple[str, list[Finding]]`: check `/dev/pts`.
+- `_locate_venv_python(venv_path) -> str | None`: locate `<venv>/bin/python` or `<venv>/bin/python3`.
 - `_check_target_venv(venv_path) -> tuple[str, list[Finding]]`: check `<venv>/bin/python`, `realpath`, and `.local/share/uv/`.
 - `_nearest_existing_dir(path) -> str`: walk up parent dirs until existing.
 - `_check_trust_root_writable(legacy_root) -> tuple[str, list[Finding]]`: resolve trust root and check `os.access(..., os.W_OK)`.
-- `_check_legacy_git_clean(legacy_root) -> tuple[str, list[Finding]]`: run `git -C <legacy_root> status --porcelain` with `TimeoutExpired` / `FileNotFoundError` / `OSError` handling.
+- `_run_git_status(legacy_root) -> tuple[str, list[Finding]]`: run read-only `git --no-optional-locks -c core.fsmonitor=false -C <legacy_root> status --porcelain`.
+- `_check_legacy_git_clean(legacy_root) -> tuple[str, list[Finding]]`: check legacy directory and delegate to `_run_git_status`.
 - `_render_init_template(mode) -> str`: return static host-only TOML template for `host_agent` or `api`.
+- `_handle_init_output(mode, output, template) -> tuple[bool, tuple[tuple[str, str], ...], tuple[Finding, ...], str]`: handle dry-run vs fail-closed atomic write.
 - Public entrypoints: `run_role_packet`, `run_host_doctor`, `run_host_init`.

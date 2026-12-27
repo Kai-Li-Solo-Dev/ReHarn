@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shlex
@@ -156,6 +157,19 @@ def _build_paths_dict(
     }
 
 
+def _safe_snapshot(root_dir: str) -> tuple[ir_core.RepoSnapshot | None, Finding | None]:
+    try:
+        return (repo_io.read_repo_snapshot(root_dir, None), None)
+    except (ValueError, OSError) as exc:
+        err = _blocking_finding(
+            "SNAPSHOT_READ_FAILED",
+            root_dir,
+            str(exc),
+            "Fix unreadable or invalid source files in repository",
+        )
+        return (None, err)
+
+
 def _is_inside(parent: str, child: str) -> bool:
     try:
         p_real = os.path.realpath(parent)
@@ -209,6 +223,26 @@ def _strip_pycache_safe(overlay_dir: str, legacy_root: str) -> tuple[int, Findin
     return (removed, None)
 
 
+def _check_overlay_completeness(
+    units: tuple[UnitContract, ...],
+    overlay_dir: str,
+) -> tuple[Finding, ...]:
+    findings: list[Finding] = []
+    for unit in units:
+        if unit.cut_scope not in _ACTIVE_SCOPES:
+            continue
+        if not os.path.isfile(os.path.join(overlay_dir, unit.file)):
+            findings.append(
+                _blocking_finding(
+                    "MISSING_OVERLAY_UNIT",
+                    unit.file,
+                    f"Active cut unit '{unit.unit_id}' missing from overlay: {unit.file}",
+                    "Build and place all adapt/reconstruct unit files in overlay_dir",
+                )
+            )
+    return tuple(findings)
+
+
 def _read_text_file(path: str) -> str:
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         return handle.read()
@@ -218,6 +252,44 @@ def _filter_py_files(files: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str
     return tuple((rel, text) for rel, text in files if rel.endswith(".py"))
 
 
+def _is_test_py_path(rel_path: str) -> bool:
+    parts = rel_path.replace("\\", "/").split("/")
+    if "tests" in parts[:-1] or "test" in parts[:-1]:
+        return True
+    name = parts[-1]
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _filter_non_test_py_files(
+    files: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (rel, text) for rel, text in files if rel.endswith(".py") and not _is_test_py_path(rel)
+    )
+
+
+def _format_top_fn_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = ""
+    if isinstance(node, ast.AsyncFunctionDef):
+        prefix = "async "
+    ret = ""
+    if node.returns is not None:
+        ret = f" -> {ast.unparse(node.returns)}"
+    return f"{prefix}def {node.name}({ast.unparse(node.args)}){ret}:"
+
+
+def _extract_top_level_sigs(source: str) -> tuple[str, ...]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return ()
+    sigs_by_name: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            sigs_by_name[node.name] = _format_top_fn_sig(node)
+    return tuple(sigs_by_name.values())
+
+
 def _find_pyproject_text(files: tuple[tuple[str, str], ...]) -> str:
     for rel, text in files:
         if rel == "pyproject.toml":
@@ -225,12 +297,28 @@ def _find_pyproject_text(files: tuple[tuple[str, str], ...]) -> str:
     return ""
 
 
-def _copy_ignore(_dirpath: str, names: list[str]) -> set[str]:
-    return {name for name in names if name in _SKIP_COPY_DIRS}
+def _is_dangling_symlink(dirpath: str, name: str) -> bool:
+    full = os.path.join(dirpath, name)
+    return os.path.islink(full) and not os.path.exists(full)
+
+
+def _copy_ignore(dirpath: str, names: list[str]) -> set[str]:
+    ignored: set[str] = set()
+    for name in names:
+        if name in _SKIP_COPY_DIRS or _is_dangling_symlink(dirpath, name):
+            ignored.add(name)
+    return ignored
 
 
 def _copy_tree_isolated(src_root: str, dst_root: str) -> None:
-    shutil.copytree(src_root, dst_root, symlinks=False, ignore=_copy_ignore, dirs_exist_ok=True)
+    shutil.copytree(
+        src_root,
+        dst_root,
+        symlinks=False,
+        ignore=_copy_ignore,
+        ignore_dangling_symlinks=True,
+        dirs_exist_ok=True,
+    )
 
 
 def _hash_applied_files(target_dir: str, rel_files: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
@@ -242,11 +330,31 @@ def _hash_applied_files(target_dir: str, rel_files: tuple[str, ...]) -> tuple[tu
     return tuple(sorted(pairs))
 
 
-def _build_py_env(pythonpath: str) -> dict[str, str]:
+def _append_unique(entries: list[str], item: str) -> None:
+    if item and item not in entries:
+        entries.append(item)
+
+
+def _build_path_value(python_exe: str) -> str:
+    entries: list[str] = []
+    if python_exe:
+        _append_unique(entries, os.path.dirname(os.path.abspath(python_exe)))
+        _append_unique(entries, os.path.dirname(os.path.realpath(python_exe)))
+    for part in _DEFAULT_PATH.split(os.pathsep):
+        _append_unique(entries, part)
+    return os.pathsep.join(entries)
+
+
+def _build_py_env(pythonpath: str, python_exe: str = "") -> dict[str, str]:
+    root = os.path.realpath(pythonpath)
+    src_dir = os.path.join(root, "src")
+    py_path = root
+    if os.path.isdir(src_dir):
+        py_path = f"{src_dir}{os.pathsep}{root}"
     return {
-        "PYTHONPATH": os.path.realpath(pythonpath),
+        "PYTHONPATH": py_path,
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PATH": _DEFAULT_PATH,
+        "PATH": _build_path_value(python_exe),
     }
 
 
@@ -269,7 +377,7 @@ def _exec_subprocess(cmd: list[str], cwd: str, env: dict[str, str]) -> tuple[int
 def _normalize_test_rc(rc: int, stdout: str, stderr: str) -> int:
     if rc == 5:
         return 5
-    if "Ran 0 tests" in stderr or "Ran 0 tests" in stdout:
+    if rc == 0 and ("Ran 0 tests" in stderr or "Ran 0 tests" in stdout):
         return 5
     return rc
 
@@ -288,7 +396,7 @@ def _run_unittest_file(
 
 
 def _run_blind_test_file(python_exe: str, work_dir: str, test_file: str) -> tuple[int, int, int]:
-    env = _build_py_env(work_dir)
+    env = _build_py_env(work_dir, python_exe)
     cmd = [
         python_exe,
         "-B",
@@ -315,12 +423,14 @@ def _build_baseline_json(
     py_file_count: int,
     symbols: tuple[str, ...],
     env_signal_count: int,
+    file_hashes: tuple[tuple[str, str], ...] = (),
 ) -> str:
     core_obj = {
         "lang": lang_id,
         "py_file_count": py_file_count,
         "symbols": list(symbols),
         "env_signal_count": env_signal_count,
+        "file_hashes": dict(sorted(file_hashes)),
     }
     raw = json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     core_obj["baseline_fp"] = ir_core.compute_fingerprint(raw)
@@ -365,6 +475,35 @@ def _rewrite_test_cmd(test_cmd: str, python_exe: str) -> list[str]:
     return tokens
 
 
+def _build_unittest_cmd(python_exe: str, work_dir: str, rel_path: str) -> list[str]:
+    full_path = os.path.join(work_dir, rel_path)
+    if os.path.isdir(full_path):
+        return [python_exe, "-B", "-m", "unittest", "discover", "-s", full_path]
+    test_dir = os.path.dirname(os.path.realpath(full_path))
+    pattern = os.path.basename(full_path)
+    return [python_exe, "-B", "-m", "unittest", "discover", "-s", test_dir, "-p", pattern]
+
+
+def _run_scan_unittest_paths(
+    python_exe: str,
+    work_dir: str,
+    selected: tuple[str, ...],
+    env: dict[str, str],
+) -> int:
+    any_ran = False
+    for path in selected:
+        cmd = _build_unittest_cmd(python_exe, work_dir, path)
+        rc, out, err = _exec_subprocess(cmd, work_dir, env)
+        rc = _normalize_test_rc(rc, out, err)
+        if rc not in (0, 5):
+            return rc
+        if rc == 0:
+            any_ran = True
+    if any_ran:
+        return 0
+    return 5
+
+
 def _run_scan_test_paths(
     python_exe: str,
     work_dir: str,
@@ -372,7 +511,7 @@ def _run_scan_test_paths(
 ) -> int:
     if not selected:
         return 0
-    env = _build_py_env(work_dir)
+    env = _build_py_env(work_dir, python_exe)
     cmd = [
         python_exe,
         "-B",
@@ -386,8 +525,7 @@ def _run_scan_test_paths(
     ]
     rc, out, err = _exec_subprocess(cmd, work_dir, env)
     if "No module named pytest" in err:
-        cmd = [python_exe, "-B", "-m", "unittest", "discover", "-s", work_dir]
-        rc, out, err = _exec_subprocess(cmd, work_dir, env)
+        return _run_scan_unittest_paths(python_exe, work_dir, selected, env)
     return _normalize_test_rc(rc, out, err)
 
 
@@ -435,7 +573,7 @@ def _dispatch_scan_exec(
 ) -> int:
     if test_cmd:
         cmd = _rewrite_test_cmd(test_cmd, python_exe)
-        rc, out, err = _exec_subprocess(cmd, tmp_dir, _build_py_env(tmp_dir))
+        rc, out, err = _exec_subprocess(cmd, tmp_dir, _build_py_env(tmp_dir, python_exe))
         return _normalize_test_rc(rc, out, err)
     selected = tuple(p for p in _split_csv(test_paths_raw) if p not in excluded)
     return _run_scan_test_paths(python_exe, tmp_dir, selected)
@@ -455,6 +593,20 @@ def run_local_scan(
     return _execute_local_scan(legacy_root, lang or "python", opts, as_json)
 
 
+def _scan_details(
+    lang_id: str,
+    code_count: int,
+    env_count: int,
+    opts: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    return (
+        ("lang", lang_id),
+        ("py_file_count", str(code_count)),
+        ("env_signal_count", str(env_count)),
+        ("pty_skipped", _get_opt(opts, "exclude_tests")),
+    )
+
+
 def _execute_local_scan(
     legacy_root: str,
     lang_id: str,
@@ -462,20 +614,19 @@ def _execute_local_scan(
     as_json: bool,
 ) -> tuple[FactEnvelope, str]:
     paths = _resolve_paths(legacy_root, opts)
+    snapshot, snap_err = _safe_snapshot(legacy_root)
+    if snap_err is not None:
+        return _fail_receipt("scan", "local_gates.scan", snap_err, as_json)
     adapter = adapter_registry.get_language_adapter(lang_id)
-    snapshot = repo_io.read_repo_snapshot(legacy_root, None)
     code_files = _filter_py_files(snapshot.files)
     _, _, _, unchecked = adapter.observe_legacy(code_files)
     inv = adapter.extract_public_surface(code_files, _find_pyproject_text(snapshot.files))
     env_signals = adapter.extract_static_env(code_files, ())
-    baseline_json = _build_baseline_json(lang_id, len(code_files), inv.exports, len(env_signals))
-    findings = _collect_scan_findings(paths, legacy_root, baseline_json, opts)
-    details = (
-        ("lang", lang_id),
-        ("py_file_count", str(len(code_files))),
-        ("env_signal_count", str(len(env_signals))),
-        ("pty_skipped", _get_opt(opts, "exclude_tests")),
+    baseline_json = _build_baseline_json(
+        lang_id, len(code_files), inv.exports, len(env_signals), snapshot.file_hashes
     )
+    findings = _collect_scan_findings(paths, legacy_root, baseline_json, opts)
+    details = _scan_details(lang_id, len(code_files), len(env_signals), opts)
     return _seal_and_format("scan", "local_gates.scan", details, unchecked, findings, as_json)
 
 
@@ -688,23 +839,66 @@ def _execute_kp3_units(
     return _seal_and_format("gate", "local_gates.gate.kp3", details, (), tuple(findings), as_json)
 
 
-def _check_kp4_surface(
+def _check_kp4_surface_snaps(
     adapter: object,
-    legacy_root: str,
-    target_root: str,
+    leg_snap: ir_core.RepoSnapshot,
+    tgt_snap: ir_core.RepoSnapshot,
     cut_plan: RepoCutPlan,
     surfaces: tuple[object, ...],
 ) -> tuple[Finding, ...]:
-    leg_snap = repo_io.read_repo_snapshot(legacy_root, None)
-    tgt_snap = repo_io.read_repo_snapshot(target_root, None)
     leg_inv = adapter.extract_public_surface(
-        _filter_py_files(leg_snap.files), _find_pyproject_text(leg_snap.files)
+        _filter_non_test_py_files(leg_snap.files), _find_pyproject_text(leg_snap.files)
     )
     tgt_inv = adapter.extract_public_surface(
-        _filter_py_files(tgt_snap.files), _find_pyproject_text(tgt_snap.files)
+        _filter_non_test_py_files(tgt_snap.files), _find_pyproject_text(tgt_snap.files)
     )
     diff = map_to_env_core.compute_public_surface_diff(leg_inv, tgt_inv)
     return map_to_env_core.verify_public_surface_diff(diff, cut_plan, surfaces)
+
+
+def _check_kp4_handoffs(
+    adapter: object,
+    units: tuple[UnitContract, ...],
+    target_files: tuple[tuple[str, str], ...],
+) -> tuple[Finding, ...]:
+    file_map = dict(target_files)
+    all_irs: list[object] = []
+    for unit in units:
+        src = file_map.get(unit.file)
+        if src is None:
+            continue
+        top_sigs = _extract_top_level_sigs(src)
+        all_irs.extend(adapter.extract_signature_ir(unit.unit_id, top_sigs))
+    return map_core.check_cross_unit_handoffs(units, tuple(all_irs))
+
+
+def _check_kp4_structural(
+    adapter: object,
+    leg_snap: ir_core.RepoSnapshot,
+    tgt_snap: ir_core.RepoSnapshot,
+    parsed: tuple,
+) -> tuple[Finding, ...]:
+    _, tier_policy, cut_plan, surfaces, units = parsed
+    findings: list[Finding] = []
+    findings.extend(map_core.validate_unit_dag(tier_policy, units))
+    link_graph = adapter.extract_links(_filter_py_files(tgt_snap.files))
+    findings.extend(map_to_env_core.verify_registered_files_and_signatures(units, link_graph))
+    findings.extend(_check_kp4_handoffs(adapter, units, tgt_snap.files))
+    findings.extend(_check_kp4_surface_snaps(adapter, leg_snap, tgt_snap, cut_plan, surfaces))
+    return tuple(findings)
+
+
+def _kp4_snapshot_pair(
+    legacy_root: str,
+    target_root: str,
+) -> tuple[ir_core.RepoSnapshot | None, ir_core.RepoSnapshot | None, tuple[Finding, ...]]:
+    leg_snap, leg_err = _safe_snapshot(legacy_root)
+    if leg_err is not None:
+        return (None, None, (leg_err,))
+    tgt_snap, tgt_err = _safe_snapshot(target_root)
+    if tgt_err is not None:
+        return (leg_snap, None, (tgt_err,))
+    return (leg_snap, tgt_snap, ())
 
 
 def _run_kp4_unit_checks(
@@ -737,7 +931,7 @@ def _execute_kp4_in_target(
     paths: dict[str, str],
     as_json: bool,
 ) -> tuple[FactEnvelope, str]:
-    policy, _, cut_plan, surfaces, units = parsed
+    _, _, cut_plan, _, _ = parsed
     try:
         patch_res = repo_io.apply_overlay_as_patch(
             legacy_root, paths["overlay_dir"], target_root, cut_plan
@@ -773,16 +967,17 @@ def _evaluate_kp4_target(
     paths: dict[str, str],
     as_json: bool,
 ) -> tuple[FactEnvelope, str]:
-    policy, _, cut_plan, surfaces, units = parsed
+    policy, _, _, _, units = parsed
     findings: list[Finding] = []
     if not patch_res.preserve_verified:
-        findings.append(
-            _blocking_finding(
-                "PRESERVE_HASH_MISMATCH", target_root, "preserve hash mismatch", "Restore preserved files"
-            )
-        )
+        findings.append(_blocking_finding("PRESERVE_HASH_MISMATCH", target_root, "preserve hash mismatch", "Restore preserved files"))
+    leg_snap, tgt_snap, snap_findings = _kp4_snapshot_pair(legacy_root, target_root)
+    if snap_findings:
+        findings.extend(snap_findings)
+        details = _kp4_details(patch_res.preserve_verified, 0, 0)
+        return _seal_and_format("gate", "local_gates.gate.kp4", details, (), tuple(findings), as_json)
     adapter = adapter_registry.get_language_adapter(policy.lang or "python")
-    findings.extend(_check_kp4_surface(adapter, legacy_root, target_root, cut_plan, surfaces))
+    findings.extend(_check_kp4_structural(adapter, leg_snap, tgt_snap, parsed))
     u_findings, passed, failed = _run_kp4_unit_checks(adapter, units, policy, target_root, paths)
     findings.extend(u_findings)
     details = _kp4_details(patch_res.preserve_verified, passed, failed)
@@ -820,6 +1015,9 @@ def _gate_kp4(
     parsed, map_err = _load_parsed_map(paths["map_path"])
     if map_err is not None:
         return _fail_receipt("gate", "local_gates.gate.kp4", map_err, as_json)
+    missing = _check_overlay_completeness(parsed[4], paths["overlay_dir"])
+    if missing:
+        return _seal_and_format("gate", "local_gates.gate.kp4", (("stage", "kp4"),), (), missing, as_json)
     return _run_kp4_with_target(legacy_root, paths["target_repo"], parsed, paths, as_json)
 
 
@@ -868,6 +1066,42 @@ def _validate_export_paths(
     return None
 
 
+def _read_baseline_fp(bpath: str) -> str:
+    try:
+        data = json.loads(_read_text_file(bpath))
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    fp = data.get("baseline_fp", "")
+    if isinstance(fp, str) and fp:
+        return fp
+    return ""
+
+
+def _resolve_export_baseline_fp(paths: dict[str, str]) -> str:
+    bpath = os.path.join(paths["metadata_dir"], "surface_baseline.json")
+    if os.path.isfile(bpath):
+        fp = _read_baseline_fp(bpath)
+        if fp:
+            return fp
+    return ir_core.compute_fingerprint(_read_text_file(paths["map_path"]).encode("utf-8"))
+
+
+def _export_details(
+    diff_path: str,
+    manifest_path: str,
+    count: int,
+    preserve_ok: bool,
+) -> tuple[tuple[str, str], ...]:
+    return (
+        ("diff_path", diff_path),
+        ("manifest_path", manifest_path),
+        ("applied_count", str(count)),
+        ("preserve_verified", _bool_str(preserve_ok)),
+    )
+
+
 def _export_into_target(
     legacy_root: str,
     target_dir: str,
@@ -905,7 +1139,7 @@ def run_export_patch(
     parsed, map_err = _load_parsed_map(paths["map_path"])
     if map_err is not None:
         return _fail_receipt("export-patch", "local_gates.export_patch", map_err, as_json)
-    return _execute_export_patch(legacy_root, parsed[2], paths, opts, as_json)
+    return _execute_export_patch(legacy_root, parsed[2], parsed[4], paths, opts, as_json)
 
 
 def _run_export_with_target(
@@ -931,6 +1165,7 @@ def _run_export_with_target(
 def _execute_export_patch(
     legacy_root: str,
     cut_plan: RepoCutPlan,
+    units: tuple[UnitContract, ...],
     paths: dict[str, str],
     opts: tuple[tuple[str, str], ...],
     as_json: bool,
@@ -942,16 +1177,14 @@ def _execute_export_patch(
     path_err = _validate_export_paths(diff_path, manifest_path, paths["overlay_dir"], legacy_root)
     if path_err is not None:
         return _fail_receipt("export-patch", "local_gates.export_patch", path_err, as_json)
-    baseline_fp = ir_core.compute_fingerprint(_read_text_file(paths["map_path"]).encode("utf-8"))
+    missing = _check_overlay_completeness(units, paths["overlay_dir"])
+    if missing:
+        return _seal_and_format("export-patch", "local_gates.export_patch", (), (), missing, as_json)
+    baseline_fp = _resolve_export_baseline_fp(paths)
     findings, count, preserve_ok = _run_export_with_target(
         legacy_root, cut_plan, baseline_fp, diff_path, manifest_path, paths
     )
-    details = (
-        ("diff_path", diff_path),
-        ("manifest_path", manifest_path),
-        ("applied_count", str(count)),
-        ("preserve_verified", _bool_str(preserve_ok)),
-    )
+    details = _export_details(diff_path, manifest_path, count, preserve_ok)
     return _seal_and_format("export-patch", "local_gates.export_patch", details, (), findings, as_json)
 
 

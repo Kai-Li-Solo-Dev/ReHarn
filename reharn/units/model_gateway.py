@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,6 +14,11 @@ from reharn.core.role_contract_core import (
 )
 
 _LOCAL_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
+_ALLOWED_API_KEY_ENVS: tuple[str, ...] = (
+    "REHARN_BUILDER_API_KEY",
+    "REHARN_AUDITOR_API_KEY",
+    "REHARN_API_KEY",
+)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -39,7 +45,55 @@ def _validate_endpoint_url(url: str) -> None:
     raise ValueError(f"disallowed endpoint url: {url}")
 
 
-def _lookup_api_key(api_key_env: str) -> str:
+def _resolve_keys_dir() -> str | None:
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    if xdg and os.path.isabs(xdg):
+        return os.path.join(xdg, "reharn", "keys")
+    home = os.environ.get("HOME", "")
+    if home and os.path.isabs(home):
+        return os.path.join(home, ".local", "state", "reharn", "keys")
+    return None
+
+
+def _validate_key_value(raw_text: str) -> str:
+    value = raw_text.strip()
+    for ch in value:
+        code = ord(ch)
+        if code < 32 or code == 127:
+            raise ValueError("key file contains invalid control characters")
+    return value
+
+
+def _verify_keys_dir(keys_dir: str) -> None:
+    try:
+        dir_st = os.lstat(keys_dir)
+    except OSError as exc:
+        raise ValueError("key store directory inaccessible") from exc
+    if stat.S_ISLNK(dir_st.st_mode):
+        raise ValueError("key store dir symlink disallowed")
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise ValueError("key store path is not a directory")
+    if (stat.S_IMODE(dir_st.st_mode) & 0o077) != 0:
+        raise ValueError("key store dir permissions must be 0o700 or stricter")
+
+
+def _read_custody_key(keys_dir: str, key_path: str, file_st: os.stat_result) -> str:
+    _verify_keys_dir(keys_dir)
+    if stat.S_ISLNK(file_st.st_mode):
+        raise ValueError("key file symlink disallowed")
+    if not stat.S_ISREG(file_st.st_mode):
+        raise ValueError("key file must be a regular file")
+    if (stat.S_IMODE(file_st.st_mode) & 0o177) != 0:
+        raise ValueError("key file permissions must be 0o600 or stricter")
+    try:
+        with open(key_path, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+    except OSError as exc:
+        raise ValueError("key file unreadable") from exc
+    return _validate_key_value(raw_text)
+
+
+def _lookup_static_env(api_key_env: str) -> str:
     if api_key_env == "REHARN_BUILDER_API_KEY":
         return os.environ.get("REHARN_BUILDER_API_KEY", "")
     if api_key_env == "REHARN_AUDITOR_API_KEY":
@@ -47,6 +101,24 @@ def _lookup_api_key(api_key_env: str) -> str:
     if api_key_env == "REHARN_API_KEY":
         return os.environ.get("REHARN_API_KEY", "")
     raise ValueError("api_key_env not in static allowlist")
+
+
+def _lookup_api_key(api_key_env: str) -> str:
+    if api_key_env not in _ALLOWED_API_KEY_ENVS:
+        raise ValueError("api_key_env not in static allowlist")
+    keys_dir = _resolve_keys_dir()
+    if keys_dir is None:
+        return _lookup_static_env(api_key_env)
+    if os.path.islink(keys_dir):
+        raise ValueError("key store dir symlink disallowed")
+    key_path = os.path.join(keys_dir, api_key_env)
+    try:
+        file_st = os.lstat(key_path)
+    except FileNotFoundError:
+        return _lookup_static_env(api_key_env)
+    except OSError as exc:
+        raise ValueError("key store inaccessible") from exc
+    return _read_custody_key(keys_dir, key_path, file_st)
 
 
 def _resolve_fn_description(fn_name: str) -> str:

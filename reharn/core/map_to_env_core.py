@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 import re
 
@@ -77,29 +78,85 @@ def _check_single_metric(
     return tuple(findings)
 
 
+def _extract_entrypoint_symbols(entrypoint: str) -> tuple[str, ...]:
+    if not entrypoint:
+        return ()
+    out: list[str] = []
+    tail = entrypoint
+    if ":" in entrypoint:
+        tail = entrypoint.rsplit(":", 1)[-1]
+        if tail:
+            out.append(tail)
+    if "." in tail:
+        sym = tail.rsplit(".", 1)[-1]
+        if sym:
+            out.append(sym)
+    return tuple(out)
+
+
 def _intentional_break_tokens(
     cut_plan: RepoCutPlan,
     surfaces: tuple[SurfaceEntry, ...],
 ) -> set[str]:
+    del cut_plan
     tokens: set[str] = set()
-    for entry in cut_plan.entries:
-        if entry.compat_verdict == "INTENTIONAL_BREAK":
-            tokens.add(entry.path)
-            tokens.add(entry.subsystem)
-            if entry.rationale:
-                tokens.add(entry.rationale)
     for surface in surfaces:
-        if surface.keep_verdict == "INTENTIONAL_BREAK":
+        if surface.keep_verdict != "INTENTIONAL_BREAK":
+            continue
+        if surface.surface_id:
             tokens.add(surface.surface_id)
+        if surface.entrypoint:
             tokens.add(surface.entrypoint)
+        tokens.update(_extract_entrypoint_symbols(surface.entrypoint))
     return tokens
 
 
 def _is_covered_by_break(item: str, tokens: set[str]) -> bool:
-    for token in tokens:
-        if token and (item == token or item in token or token in item):
-            return True
-    return False
+    return bool(item) and item in tokens
+
+
+def _group_signatures_by_name(
+    signatures: tuple[tuple[str, str], ...],
+) -> dict[str, Counter[str]]:
+    grouped: dict[str, Counter[str]] = {}
+    for name, sig in signatures:
+        grouped.setdefault(name, Counter())[sig] += 1
+    return grouped
+
+
+def _diff_name_signatures(
+    name: str,
+    leg_counts: Counter[str],
+    tgt_counts: Counter[str],
+) -> list[tuple[str, str, str]]:
+    removed = sorted((leg_counts - tgt_counts).elements())
+    added = sorted((tgt_counts - leg_counts).elements())
+    changed: list[tuple[str, str, str]] = []
+    for idx, leg_sig in enumerate(removed):
+        tgt_sig = "<REMOVED>"
+        if idx < len(added):
+            tgt_sig = added[idx]
+        changed.append((name, leg_sig, tgt_sig))
+    return changed
+
+
+def _diff_signature_multisets(
+    legacy_sigs: tuple[tuple[str, str], ...],
+    target_sigs: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str, str], ...]:
+    legacy_by_name = _group_signatures_by_name(legacy_sigs)
+    target_by_name = _group_signatures_by_name(target_sigs)
+    empty: Counter[str] = Counter()
+    changed: list[tuple[str, str, str]] = []
+    for name in sorted(legacy_by_name.keys()):
+        changed.extend(
+            _diff_name_signatures(
+                name,
+                legacy_by_name[name],
+                target_by_name.get(name, empty),
+            )
+        )
+    return tuple(changed)
 
 
 def build_spot_table(unit_spots: tuple[SpotTable, ...]) -> SpotTable:
@@ -242,21 +299,14 @@ def compute_public_surface_diff(
     target_inv: PublicSurfaceInventory,
 ) -> PublicSurfaceDiff:
     removed_exports = tuple(sorted(set(legacy_inv.exports) - set(target_inv.exports)))
-    legacy_sigs = dict(legacy_inv.signatures)
-    target_sigs = dict(target_inv.signatures)
-    changed: list[tuple[str, str, str]] = []
-    for name in sorted(legacy_sigs.keys()):
-        if name not in target_sigs:
-            changed.append((name, legacy_sigs[name], "<REMOVED>"))
-        elif legacy_sigs[name] != target_sigs[name]:
-            changed.append((name, legacy_sigs[name], target_sigs[name]))
+    changed = _diff_signature_multisets(legacy_inv.signatures, target_inv.signatures)
     legacy_cli = dict(legacy_inv.cli_scripts)
     target_cli = dict(target_inv.cli_scripts)
     removed_cli = tuple(sorted(set(legacy_cli.keys()) - set(target_cli.keys())))
     removed_env = tuple(sorted(set(legacy_inv.env_keys) - set(target_inv.env_keys)))
     return PublicSurfaceDiff(
         removed_exports=removed_exports,
-        changed_signatures=tuple(changed),
+        changed_signatures=changed,
         removed_cli_scripts=removed_cli,
         removed_env_keys=removed_env,
     )

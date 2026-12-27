@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import warnings
 
 from reharn.core.ir_core import RepoCutEntry, RepoCutPlan
 from reharn.units import repo_io
@@ -21,6 +22,13 @@ def _write_text(root: str, rel: str, content: str) -> None:
         fh.write(content)
 
 
+def _write_bytes(root: str, rel: str, data: bytes) -> None:
+    full_path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+    with open(full_path, "wb") as fh:
+        fh.write(data)
+
+
 _SKIPPED_DIR_SAMPLES = (
     ".git/config",
     ".venv/lib/site.py",
@@ -33,6 +41,15 @@ _SKIPPED_DIR_SAMPLES = (
     ".ruff_cache/0.5/cache",
     ".reharn/state.json",
     "node_modules/pkg/index.js",
+)
+
+_EXTENDED_SKIPPED_DIR_SAMPLES = (
+    ".tox/py311/lib/site.py",
+    ".nox/tests/lib/site.py",
+    ".eggs/pkg.egg/mod.py",
+    "htmlcov/index.html",
+    ".hg/dirstate",
+    ".svn/entries",
 )
 
 
@@ -74,12 +91,14 @@ class TestRepoIo(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, "app.py"), "w", encoding="utf-8") as fh:
                 fh.write("x = 1\n")
-            with open(os.path.join(tmp, "structure_map.md"), "w", encoding="utf-8") as fh:
-                fh.write("# map\n")
+            map_bytes = b"# map\n"
+            with open(os.path.join(tmp, "structure_map.md"), "wb") as fh:
+                fh.write(map_bytes)
             snap = repo_io.read_repo_snapshot(tmp, None)
             paths = [p for p, _ in snap.files]
             self.assertIn("app.py", paths)
             self.assertIn("structure_map.md", paths)
+            self.assertEqual(snap.map_fp, _sha256_bytes(map_bytes))
             with self.assertRaises(ValueError):
                 repo_io.read_repo_snapshot(tmp, "0" * 64)
 
@@ -168,6 +187,26 @@ class TestRepoIo(unittest.TestCase):
                 self.assertEqual(fh.read(), "v = 1\n")
             with open(os.path.join(target, "core.py"), "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "v = 2\n")
+
+    def test_apply_overlay_as_patch_preserve_verified_false_on_hash_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            legacy = os.path.join(base, "legacy")
+            overlay = os.path.join(base, "overlay")
+            target = os.path.join(base, "target")
+            os.makedirs(legacy)
+            os.makedirs(overlay)
+            _write_text(legacy, "keep.py", "keep_me = True\n")
+            _write_text(legacy, "core.py", "v = 1\n")
+            _write_text(overlay, "core.py", "v = 2\n")
+            plan_mismatch = RepoCutPlan(
+                entries=(
+                    RepoCutEntry("keep.py", "preserve", "s1", "KEEP_COMPAT", "keep"),
+                    RepoCutEntry("core.py", "reconstruct", "s1", "KEEP_COMPAT", "fix"),
+                ),
+                preserve_hashes=(("keep.py", "0" * 64),),
+            )
+            result = repo_io.apply_overlay_as_patch(legacy, overlay, target, plan_mismatch)
+            self.assertFalse(result.preserve_verified)
 
     def test_apply_overlay_as_patch_rejects_disjoint_symlink_and_preserve_write(self) -> None:
         with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as outside:
@@ -362,6 +401,7 @@ class TestRepoIo(unittest.TestCase):
     def test_bounded_tree_and_read_negative_caps_and_denied_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _write_text(tmp, "ok.py", "x = 1\n")
+            _write_text(tmp, "certs.key/readme.txt", "allowed dir\n")
             _write_text(tmp, ".env", "SECRET=1\n")
             _write_text(tmp, ".env.local", "SECRET=2\n")
             _write_text(tmp, "cert.pem", "PEM\n")
@@ -369,11 +409,23 @@ class TestRepoIo(unittest.TestCase):
             _write_text(tmp, "store.p12", "P12\n")
             _write_text(tmp, "sub/decisions.json", "{}\n")
             _write_text(tmp, ".git/HEAD", "ref: refs/heads/main\n")
+            _write_text(tmp, "sub/.git/config", "[core]\n")
             os.symlink(os.path.join(tmp, ".env"), os.path.join(tmp, "env_alias.txt"))
+            entries = repo_io.list_repo_tree_bounded(tmp, "", 100)
+            self.assertIn("ok.py", entries)
+            self.assertIn("certs.key/readme.txt", entries)
+            self.assertNotIn("env_alias.txt", entries)
+            self.assertNotIn("sub/.git/config", entries)
+            self.assertEqual(
+                repo_io.read_repo_file_bounded(tmp, "certs.key/readme.txt", 1024),
+                "allowed dir\n",
+            )
             with self.assertRaises(ValueError):
                 repo_io.list_repo_tree_bounded(tmp, "", 0)
             with self.assertRaises((PermissionError, ValueError)):
                 repo_io.list_repo_tree_bounded(tmp, ".git", 10)
+            with self.assertRaises((PermissionError, ValueError)):
+                repo_io.list_repo_tree_bounded(tmp, "sub/.git", 10)
             with self.assertRaises((PermissionError, ValueError)):
                 repo_io.list_repo_tree_bounded(tmp, "../", 10)
             with self.assertRaises(ValueError):
@@ -384,10 +436,138 @@ class TestRepoIo(unittest.TestCase):
                 "priv.key",
                 "store.p12",
                 "sub/decisions.json",
+                "sub/.git/config",
                 "env_alias.txt",
             ):
                 with self.assertRaises((PermissionError, ValueError)):
                     repo_io.read_repo_file_bounded(tmp, denied, 1024)
+
+    def test_extended_skip_dirs_excluded_in_snapshot_and_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as outside:
+            legacy = os.path.join(base, "legacy")
+            overlay = os.path.join(base, "overlay")
+            target = os.path.join(base, "target")
+            os.makedirs(legacy)
+            os.makedirs(overlay)
+            host_py = os.path.join(outside, "host_python")
+            with open(host_py, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            _write_text(legacy, "pkg/app.py", "v = 1\n")
+            for rel in _EXTENDED_SKIPPED_DIR_SAMPLES:
+                _write_text(legacy, rel, "ignored\n")
+                _write_text(legacy, f"pkg/{rel}", "ignored\n")
+            os.makedirs(os.path.join(legacy, ".tox", "py311", "bin"), exist_ok=True)
+            os.symlink(host_py, os.path.join(legacy, ".tox", "py311", "bin", "python"))
+            snap = repo_io.read_repo_snapshot(legacy, None)
+            self.assertEqual(tuple(p for p, _ in snap.files), ("pkg/app.py",))
+            _write_text(overlay, "pkg/app.py", "v = 2\n")
+            plan = RepoCutPlan(
+                entries=(RepoCutEntry("pkg/app.py", "adapt", "s1", "KEEP_COMPAT", "a"),),
+                preserve_hashes=(),
+            )
+            result = repo_io.apply_overlay_as_patch(legacy, overlay, target, plan)
+            self.assertEqual(result.applied_files, ("pkg/app.py",))
+            for skipped_dir in (".tox", ".nox", ".eggs", "htmlcov", ".hg", ".svn"):
+                self.assertFalse(os.path.exists(os.path.join(target, skipped_dir)))
+                self.assertFalse(os.path.exists(os.path.join(target, "pkg", skipped_dir)))
+
+    def test_dangling_symlink_skipped_while_valid_out_of_tree_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as outside:
+            legacy = os.path.join(base, "legacy")
+            overlay = os.path.join(base, "overlay")
+            target = os.path.join(base, "target")
+            os.makedirs(legacy)
+            os.makedirs(overlay)
+            _write_text(legacy, "app.py", "x = 1\n")
+            os.makedirs(os.path.join(legacy, "docs"), exist_ok=True)
+            os.symlink("missing_local_target.txt", os.path.join(legacy, "docs", "broken_rel.txt"))
+            os.symlink(
+                os.path.join(outside, "does_not_exist.txt"),
+                os.path.join(legacy, "broken_ext.txt"),
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                snap = repo_io.read_repo_snapshot(legacy, None)
+            self.assertEqual(tuple(p for p, _ in snap.files), ("app.py",))
+            self.assertEqual(tuple(p for p, _ in snap.file_hashes), ("app.py",))
+            warn_msgs = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+            self.assertTrue(any("broken_ext.txt" in msg for msg in warn_msgs))
+            self.assertTrue(any("docs/broken_rel.txt" in msg for msg in warn_msgs))
+            _write_text(overlay, "app.py", "x = 2\n")
+            plan = RepoCutPlan(
+                entries=(RepoCutEntry("app.py", "adapt", "s1", "KEEP_COMPAT", "a"),),
+                preserve_hashes=(),
+            )
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                result = repo_io.apply_overlay_as_patch(legacy, overlay, target, plan)
+            self.assertEqual(result.applied_files, ("app.py",))
+            self.assertFalse(os.path.lexists(os.path.join(target, "broken_ext.txt")))
+            self.assertFalse(os.path.lexists(os.path.join(target, "docs", "broken_rel.txt")))
+            # Dangling symlink inside overlay_root must still be rejected strictly.
+            os.symlink("nonexistent.py", os.path.join(overlay, "dangling_overlay.py"))
+            plan_dangling = RepoCutPlan(
+                entries=(
+                    RepoCutEntry("app.py", "adapt", "s1", "KEEP_COMPAT", "a"),
+                    RepoCutEntry("dangling_overlay.py", "adapt", "s1", "KEEP_COMPAT", "a"),
+                ),
+                preserve_hashes=(),
+            )
+            with self.assertRaises(ValueError):
+                repo_io.apply_overlay_as_patch(legacy, overlay, os.path.join(base, "t2"), plan_dangling)
+            os.remove(os.path.join(overlay, "dangling_overlay.py"))
+            # Valid out-of-tree symlink in legacy_root must still raise ValueError.
+            secret = os.path.join(outside, "secret.txt")
+            with open(secret, "w", encoding="utf-8") as fh:
+                fh.write("top secret\n")
+            os.symlink(secret, os.path.join(legacy, "valid_escape.txt"))
+            with self.assertRaises(ValueError):
+                repo_io.read_repo_snapshot(legacy, None)
+            with self.assertRaises(ValueError):
+                repo_io.apply_overlay_as_patch(legacy, overlay, os.path.join(base, "t3"), plan)
+
+    def test_binary_files_empty_text_exact_hash_and_corrupted_py_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe"
+            non_utf8_bin = b"\x80\x81\xfe\xffnot-utf8"
+            _write_text(tmp, "app.py", "x = 1\n")
+            _write_text(tmp, "README.md", "# Title\n")
+            _write_bytes(tmp, "assets/logo.png", png_bytes)
+            _write_bytes(tmp, "assets/blob.bin", non_utf8_bin)
+            snap = repo_io.read_repo_snapshot(tmp, None)
+            files_map = dict(snap.files)
+            hashes_map = dict(snap.file_hashes)
+            self.assertEqual(files_map["app.py"], "x = 1\n")
+            self.assertEqual(files_map["README.md"], "# Title\n")
+            self.assertEqual(files_map["assets/logo.png"], "")
+            self.assertEqual(files_map["assets/blob.bin"], "")
+            self.assertEqual(hashes_map["assets/logo.png"], _sha256_bytes(png_bytes))
+            self.assertEqual(hashes_map["assets/blob.bin"], _sha256_bytes(non_utf8_bin))
+            # Corrupted .py with invalid UTF-8 must fail closed, never silently return "".
+            _write_bytes(tmp, "broken.py", b"x = '\xff\xfe'\n")
+            with self.assertRaises((ValueError, UnicodeDecodeError)):
+                repo_io.read_repo_snapshot(tmp, None)
+            os.remove(os.path.join(tmp, "broken.py"))
+            # Corrupted .py with NUL bytes must also fail closed.
+            _write_bytes(tmp, "nul.py", b"x = 1\x00\n")
+            with self.assertRaises(ValueError):
+                repo_io.read_repo_snapshot(tmp, None)
+
+    def test_pep263_latin1_python_file_decoded_while_undeclared_invalid_utf8_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            latin1_bytes = b"# -*- coding: latin-1 -*-\nLABEL = 'caf\xe9'\n"
+            _write_bytes(tmp, "legacy_latin1.py", latin1_bytes)
+            snap = repo_io.read_repo_snapshot(tmp, None)
+            files_map = dict(snap.files)
+            hashes_map = dict(snap.file_hashes)
+            self.assertEqual(
+                files_map["legacy_latin1.py"],
+                "# -*- coding: latin-1 -*-\nLABEL = 'café'\n",
+            )
+            self.assertEqual(hashes_map["legacy_latin1.py"], _sha256_bytes(latin1_bytes))
+            _write_bytes(tmp, "undeclared_bad.py", b"LABEL = 'caf\xe9'\n")
+            with self.assertRaises(ValueError):
+                repo_io.read_repo_snapshot(tmp, None)
 
 
 if __name__ == "__main__":

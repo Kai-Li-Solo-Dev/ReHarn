@@ -42,10 +42,54 @@ _TARGET_POLICY_KEYS = (
     "require_load_purity",
 )
 
+_EXPECTED_API_ROLES = frozenset({
+    "restructure_agent",
+    "architect",
+    "code_builder",
+    "overall_auditor",
+    "cold_auditor",
+})
+
 
 def _write_text(path: pathlib.Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _build_valid_structure_map(unit_file: str) -> str:
+    return (
+        "# Structure Map\n\n"
+        "```toml\n"
+        "[target_policy]\n"
+        'lang = "python"\n'
+        "stdlib_only = true\n"
+        "forbid_inline_branch = true\n"
+        "default_max_cc = 6\n"
+        "default_max_nesting = 3\n"
+        "default_max_lines = 25\n"
+        "allowed_third_party = []\n"
+        "require_load_purity = true\n\n"
+        "[tier_policy]\n"
+        'tiers = ["unit"]\n\n'
+        "[tier_policy.allowed_deps]\n"
+        'unit = ["unit"]\n\n'
+        "[unit.sample_unit]\n"
+        'unit_id = "sample_unit"\n'
+        "order = 1\n"
+        f'file = "{unit_file}"\n'
+        'zone = "unit"\n'
+        'cut_scope = "adapt"\n'
+        "depends_on = []\n"
+        "allowed_env = []\n"
+        "allowed_meta_imports = []\n"
+        'responsibility = "Sample unit."\n'
+        "invariants = []\n"
+        "max_cc = 6\n"
+        "max_nesting = 3\n"
+        "max_lines = 25\n"
+        'public_signatures = ["def f() -> int:"]\n'
+        "```\n"
+    )
 
 
 def _init_git_repo(repo_dir: pathlib.Path) -> None:
@@ -204,6 +248,39 @@ class TestRunRolePacket(unittest.TestCase):
             blind_abs = str(run_dir / "units" / "sample_unit" / "test_blind.py")
             self.assertNotIn(blind_abs, receipt)
 
+    def test_kp3_omits_kp4_diff_and_surface_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir, run_dir = _create_run_fixture(pathlib.Path(tmp))
+            opts = (
+                ("run-dir", str(run_dir)),
+                ("unit", "sample_unit"),
+                ("json", "true"),
+            )
+            env, receipt = run_role_packet("kp3", str(legacy_dir), opts)
+            self.assertEqual(env.findings, ())
+            details = _extract_details_map(receipt)
+            read_only = details.get("read_only_files", "")
+            self.assertIn("structure_map.md", read_only)
+            self.assertIn("design.md", read_only)
+            self.assertNotIn("kp4.diff", read_only)
+            self.assertNotIn("surface_baseline.json", read_only)
+            self.assertNotIn("test_blind.py", read_only)
+            self.assertNotIn("decisions.json", read_only)
+            self.assertNotIn("kp4.diff", receipt)
+            self.assertNotIn("surface_baseline.json", receipt)
+
+    def test_kp1a_includes_surface_baseline_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir, run_dir = _create_run_fixture(pathlib.Path(tmp))
+            opts = (("run-dir", str(run_dir)), ("json", "true"))
+            env, receipt = run_role_packet("kp1a", str(legacy_dir), opts)
+            self.assertEqual(env.findings, ())
+            details = _extract_details_map(receipt)
+            self.assertEqual(details.get("role"), "restructure_agent")
+            self.assertEqual(details.get("stage"), "KP1a")
+            read_only = details.get("read_only_files", "")
+            self.assertIn("surface_baseline.json", read_only)
+
     def test_kp3_symlink_design_to_test_blind_is_stripped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             legacy_dir, run_dir = _create_run_fixture(pathlib.Path(tmp))
@@ -222,6 +299,111 @@ class TestRunRolePacket(unittest.TestCase):
             read_only = details.get("read_only_files", "")
             self.assertNotIn("test_blind.py", read_only)
             self.assertNotIn("design.md", read_only)
+
+    def test_legacy_file_valid_in_tree_is_included(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir, run_dir = _create_run_fixture(pathlib.Path(tmp))
+            _write_text(
+                run_dir / "structure_map.md",
+                _build_valid_structure_map("pkg/sample_unit.py"),
+            )
+            opts = (
+                ("run-dir", str(run_dir)),
+                ("unit", "sample_unit"),
+                ("json", "true"),
+            )
+            env, receipt = run_role_packet("kp3", str(legacy_dir), opts)
+            self.assertEqual(env.findings, ())
+            details = _extract_details_map(receipt)
+            read_only = details.get("read_only_files", "")
+            self.assertIn("sample_unit.py", read_only)
+
+    def test_large_map_and_legacy_file_included(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir, run_dir = _create_run_fixture(pathlib.Path(tmp))
+            large_map = _build_valid_structure_map("pkg/sample_unit.py") + (
+                "\n<!-- " + ("x" * 300_000) + " -->\n"
+            )
+            large_legacy = "def f() -> int:\n    return 1\n# " + ("y" * 300_000) + "\n"
+            _write_text(run_dir / "structure_map.md", large_map)
+            _write_text(legacy_dir / "pkg" / "sample_unit.py", large_legacy)
+            opts = (
+                ("run-dir", str(run_dir)),
+                ("unit", "sample_unit"),
+                ("json", "true"),
+            )
+            env, receipt = run_role_packet("kp3", str(legacy_dir), opts)
+            self.assertEqual(env.findings, ())
+            details = _extract_details_map(receipt)
+            read_only = details.get("read_only_files", "")
+            self.assertIn("structure_map.md", read_only)
+            self.assertIn("sample_unit.py", read_only)
+
+    def test_legacy_file_traversal_escape_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir = _create_run_fixture(root)
+            outside_file = root / "outside_secret.py"
+            _write_text(outside_file, "SECRET = 'top-secret'\n")
+            _write_text(
+                run_dir / "structure_map.md",
+                _build_valid_structure_map("../outside_secret.py"),
+            )
+            opts = (
+                ("run-dir", str(run_dir)),
+                ("unit", "sample_unit"),
+                ("json", "true"),
+            )
+            env, receipt = run_role_packet("kp3", str(legacy_dir), opts)
+            self.assertEqual(env.findings, ())
+            details = _extract_details_map(receipt)
+            read_only = details.get("read_only_files", "")
+            self.assertNotIn("outside_secret.py", read_only)
+            self.assertNotIn("outside_secret.py", receipt)
+
+    def test_legacy_file_symlink_escape_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir = _create_run_fixture(root)
+            outside_file = root / "outside_target.py"
+            _write_text(outside_file, "SECRET = 'escaped'\n")
+            escape_link = legacy_dir / "pkg" / "escape_link.py"
+            os.symlink(str(outside_file), str(escape_link))
+            _write_text(
+                run_dir / "structure_map.md",
+                _build_valid_structure_map("pkg/escape_link.py"),
+            )
+            opts = (
+                ("run-dir", str(run_dir)),
+                ("unit", "sample_unit"),
+                ("json", "true"),
+            )
+            env, receipt = run_role_packet("kp3", str(legacy_dir), opts)
+            self.assertEqual(env.findings, ())
+            details = _extract_details_map(receipt)
+            read_only = details.get("read_only_files", "")
+            self.assertNotIn("escape_link.py", read_only)
+            self.assertNotIn("outside_target.py", read_only)
+            self.assertNotIn("outside_target.py", receipt)
+
+    def test_legacy_file_denylisted_secret_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_dir, run_dir = _create_run_fixture(pathlib.Path(tmp))
+            _write_text(legacy_dir / ".env", "API_KEY=secret\n")
+            _write_text(
+                run_dir / "structure_map.md",
+                _build_valid_structure_map(".env"),
+            )
+            opts = (
+                ("run-dir", str(run_dir)),
+                ("unit", "sample_unit"),
+                ("json", "true"),
+            )
+            env, receipt = run_role_packet("kp3", str(legacy_dir), opts)
+            self.assertEqual(env.findings, ())
+            details = _extract_details_map(receipt)
+            read_only = details.get("read_only_files", "")
+            self.assertNotIn(".env", read_only)
 
     def test_kp2b_includes_test_blind_and_omits_decisions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -413,6 +595,26 @@ class TestRunHostInit(unittest.TestCase):
         config, cfg_findings = parse_harness_config(template)
         self.assertEqual(cfg_findings, (), f"api template failed parse_harness_config: {cfg_findings}")
         self.assertGreaterEqual(len(config.endpoints), 1)
+
+    def test_api_mode_emits_all_five_role_endpoints_with_cross_family_diversity(self) -> None:
+        env, receipt = run_host_init((("mode", "api"), ("json", "true")))
+        self.assertEqual(env.findings, ())
+        details = _extract_details_map(receipt)
+        template = details.get("template", "")
+        config, cfg_findings = parse_harness_config(template)
+        self.assertEqual(cfg_findings, (), f"api template failed parse_harness_config: {cfg_findings}")
+        by_role = {ep.role: ep for ep in config.endpoints}
+        self.assertEqual(set(by_role.keys()), _EXPECTED_API_ROLES)
+        auditor_families = {
+            by_role["overall_auditor"].family,
+            by_role["cold_auditor"].family,
+        }
+        for author_role in ("restructure_agent", "architect", "code_builder"):
+            self.assertNotIn(
+                by_role[author_role].family,
+                auditor_families,
+                f"{author_role} must use a distinct model family from auditors",
+            )
 
     def test_atomic_write_and_existing_file_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

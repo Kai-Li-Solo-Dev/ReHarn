@@ -40,16 +40,42 @@ _FORBIDDEN_EVAL_NAMES: frozenset[str] = frozenset(
 )
 _ENV_FUNC_NAMES: frozenset[str] = frozenset({"getenv", "getenvb"})
 _ENV_MAP_NAMES: frozenset[str] = frozenset({"environ", "environb"})
+_KEY_ENV_METHODS: frozenset[str] = frozenset({"get", "pop", "setdefault"})
+_TRACE_NAMES: frozenset[str] = frozenset({"settrace", "setprofile", "monitoring"})
+_OS_FD_NAMES: frozenset[str] = frozenset({"write", "fdopen"})
 
 
 @dataclass
 class _ModuleAliases:
     os_aliases: set[str]
     sys_aliases: set[str]
+    io_aliases: set[str]
+    builtins_aliases: set[str]
+    importlib_aliases: set[str]
     direct_env_funcs: set[str]
     direct_env_maps: set[str]
     direct_sys_trace: set[str]
     direct_os_fd_funcs: set[str]
+    direct_open_funcs: set[str]
+    direct_eval_funcs: dict[str, str]
+    module_bindings: dict[str, str]
+
+
+def _new_aliases() -> _ModuleAliases:
+    return _ModuleAliases(
+        os_aliases=set(),
+        sys_aliases=set(),
+        io_aliases=set(),
+        builtins_aliases=set(),
+        importlib_aliases=set(),
+        direct_env_funcs=set(),
+        direct_env_maps=set(),
+        direct_sys_trace=set(),
+        direct_os_fd_funcs=set(),
+        direct_open_funcs=set(),
+        direct_eval_funcs={},
+        module_bindings={},
+    )
 
 
 def _make_finding(
@@ -75,48 +101,95 @@ def _alias_name(alias: ast.alias) -> str:
     return alias.name
 
 
+def _bind_module_alias(root: str, bound: str, aliases: _ModuleAliases) -> None:
+    target = {
+        "os": aliases.os_aliases,
+        "sys": aliases.sys_aliases,
+        "io": aliases.io_aliases,
+        "builtins": aliases.builtins_aliases,
+        "importlib": aliases.importlib_aliases,
+    }.get(root)
+    if target is not None:
+        target.add(bound)
+
+
 def _record_import_aliases(node: ast.Import, aliases: _ModuleAliases) -> None:
     for alias in node.names:
-        bound = _alias_name(alias)
-        if alias.name == "os":
-            aliases.os_aliases.add(bound)
-        elif alias.name == "sys":
-            aliases.sys_aliases.add(bound)
+        if alias.asname is None:
+            root = alias.name.split(".")[0]
+            _bind_module_alias(root, root, aliases)
+            aliases.module_bindings[root] = root
+            continue
+        aliases.module_bindings[alias.asname] = alias.name
+        _bind_module_alias(alias.name, alias.asname, aliases)
+        if alias.name == "sys.monitoring":
+            aliases.direct_sys_trace.add(alias.asname)
 
 
-def _record_from_os_alias(alias: ast.alias, aliases: _ModuleAliases) -> None:
-    bound = _alias_name(alias)
-    if alias.name in _ENV_FUNC_NAMES:
+def _record_from_os_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
+    if name in _ENV_FUNC_NAMES:
         aliases.direct_env_funcs.add(bound)
-    elif alias.name in _ENV_MAP_NAMES:
+        return
+    if name in _ENV_MAP_NAMES:
         aliases.direct_env_maps.add(bound)
-    elif alias.name in ("write", "fdopen"):
+        return
+    if name in _OS_FD_NAMES:
         aliases.direct_os_fd_funcs.add(bound)
 
 
-def _record_from_sys_alias(alias: ast.alias, aliases: _ModuleAliases) -> None:
-    if alias.name == "settrace":
-        aliases.direct_sys_trace.add(_alias_name(alias))
+def _record_from_builtin_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
+    if name == "open":
+        aliases.direct_open_funcs.add(bound)
+        return
+    if name in _FORBIDDEN_EVAL_NAMES:
+        aliases.direct_eval_funcs[bound] = name
+
+
+def _record_from_other_alias(
+    module: str,
+    name: str,
+    bound: str,
+    aliases: _ModuleAliases,
+) -> None:
+    pair = (module, name)
+    if pair == ("io", "open"):
+        aliases.direct_open_funcs.add(bound)
+        return
+    if pair == ("importlib", "import_module"):
+        aliases.direct_eval_funcs[bound] = "import_module"
+        return
+    if module == "sys" and name in _TRACE_NAMES:
+        aliases.direct_sys_trace.add(bound)
+
+
+def _dispatch_from_alias(
+    module: str,
+    name: str,
+    bound: str,
+    aliases: _ModuleAliases,
+) -> None:
+    if module == "os":
+        _record_from_os_alias(name, bound, aliases)
+        return
+    if module == "builtins":
+        _record_from_builtin_alias(name, bound, aliases)
+        return
+    _record_from_other_alias(module, name, bound, aliases)
 
 
 def _record_from_aliases(node: ast.ImportFrom, aliases: _ModuleAliases) -> None:
-    if node.module == "os":
-        for alias in node.names:
-            _record_from_os_alias(alias, aliases)
-    elif node.module == "sys":
-        for alias in node.names:
-            _record_from_sys_alias(alias, aliases)
+    if node.level != 0 or node.module is None:
+        return
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        bound = _alias_name(alias)
+        aliases.module_bindings[bound] = f"{node.module}.{alias.name}"
+        _dispatch_from_alias(node.module, alias.name, bound, aliases)
 
 
 def _collect_aliases(tree: ast.Module) -> _ModuleAliases:
-    aliases = _ModuleAliases(
-        os_aliases=set(),
-        sys_aliases=set(),
-        direct_env_funcs=set(),
-        direct_env_maps=set(),
-        direct_sys_trace=set(),
-        direct_os_fd_funcs=set(),
-    )
+    aliases = _new_aliases()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             _record_import_aliases(node, aliases)
@@ -134,6 +207,15 @@ def _extract_key_literal(node: ast.AST) -> tuple[str, bool]:
     return ("<dynamic>", True)
 
 
+def _extract_kw_arg(node: ast.Call, kw_name: str) -> ast.expr | None:
+    if node.args:
+        return node.args[0]
+    for kw in node.keywords:
+        if kw.arg == kw_name:
+            return kw.value
+    return None
+
+
 def _call_has_default(node: ast.Call) -> bool:
     if len(node.args) >= 2:
         return True
@@ -143,7 +225,11 @@ def _call_has_default(node: ast.Call) -> bool:
     return False
 
 
-def _is_attr_on_aliases(node: ast.AST, mod_aliases: set[str], attrs: frozenset[str] | tuple[str, ...]) -> bool:
+def _is_attr_on_aliases(
+    node: ast.AST,
+    mod_aliases: set[str],
+    attrs: frozenset[str] | tuple[str, ...],
+) -> bool:
     if not isinstance(node, ast.Attribute):
         return False
     if not isinstance(node.value, ast.Name):
@@ -164,6 +250,14 @@ def _is_env_func_call(node: ast.Call, aliases: _ModuleAliases) -> bool:
     return _is_attr_on_aliases(func, aliases.os_aliases, _ENV_FUNC_NAMES)
 
 
+def _env_signal_from_key_call(file_path: str, node: ast.Call) -> EnvSignal:
+    key_expr = _extract_kw_arg(node, "key")
+    if key_expr is None:
+        return EnvSignal(file=file_path, key="<dynamic>", has_default=False, is_dynamic=True)
+    key, is_dyn = _extract_key_literal(key_expr)
+    return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
+
+
 def _env_signal_from_call(
     file_path: str,
     node: ast.Call,
@@ -171,26 +265,18 @@ def _env_signal_from_call(
     consumed: set[int],
 ) -> EnvSignal | None:
     if _is_env_func_call(node, aliases):
-        if not node.args:
-            return EnvSignal(file=file_path, key="<dynamic>", has_default=False, is_dynamic=True)
-        key, is_dyn = _extract_key_literal(node.args[0])
-        return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
+        return _env_signal_from_key_call(file_path, node)
     if isinstance(node.func, ast.Attribute) and _is_env_map_node(node.func.value, aliases):
         consumed.add(id(node.func.value))
         return _env_signal_from_map_method(file_path, node)
     return None
 
 
-def _env_signal_from_map_method(file_path: str, node: ast.Call) -> EnvSignal | None:
+def _env_signal_from_map_method(file_path: str, node: ast.Call) -> EnvSignal:
     func = node.func
-    if not isinstance(func, ast.Attribute):
-        return None
-    if func.attr == "copy":
-        return EnvSignal(file=file_path, key="*", has_default=False, is_dynamic=True)
-    if func.attr == "get" and node.args:
-        key, is_dyn = _extract_key_literal(node.args[0])
-        return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
-    return None
+    if isinstance(func, ast.Attribute) and func.attr in _KEY_ENV_METHODS:
+        return _env_signal_from_key_call(file_path, node)
+    return EnvSignal(file=file_path, key="*", has_default=False, is_dynamic=True)
 
 
 def _scan_env_signals_in_tree(file_path: str, tree: ast.Module) -> list[EnvSignal]:
@@ -440,6 +526,42 @@ def extract_python_public_surface(
     )
 
 
+def _strip_leading_dotslash(path: str) -> str:
+    norm = path.replace("\\", "/").lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _root_from_single_file(stem: str) -> str | None:
+    if not stem.endswith(".py"):
+        return None
+    name = stem[:-3]
+    if name and name != "__init__":
+        return name
+    return None
+
+
+def _extract_internal_root(file_path: str) -> str | None:
+    parts = [p for p in _strip_leading_dotslash(file_path).split("/") if p]
+    if not parts:
+        return None
+    if parts[0] == "src" and len(parts) >= 2:
+        parts = parts[1:]
+    if len(parts) >= 2:
+        return parts[0]
+    return _root_from_single_file(parts[0])
+
+
+def _derive_internal_roots(code_files: tuple[tuple[str, str], ...]) -> set[str]:
+    roots: set[str] = set()
+    for file_path, _ in code_files:
+        root = _extract_internal_root(file_path)
+        if root is not None:
+            roots.add(root)
+    return roots
+
+
 def _lookup_whitelist(
     file_path: str,
     meta_whitelists: tuple[tuple[str, tuple[str, ...]], ...],
@@ -477,12 +599,15 @@ def _check_top_imports(
     tree: ast.Module,
     target_policy: TargetPolicy,
     whitelist: set[str],
+    internal_roots: set[str],
     findings: list[Finding],
 ) -> None:
     allowed_3p = set(target_policy.allowed_third_party)
     for node in ast.walk(tree):
         for root, lineno in _import_roots_from_node(node):
-            _validate_import_root(file_path, root, lineno, target_policy, whitelist, allowed_3p, findings)
+            _validate_import_root(
+                file_path, root, lineno, target_policy, whitelist, allowed_3p, internal_roots, findings
+            )
 
 
 _STDLIB_MODULES: frozenset[str] = frozenset(
@@ -512,8 +637,9 @@ def _is_forbidden_third_party(
     target_policy: TargetPolicy,
     whitelist: set[str],
     allowed_3p: set[str],
+    internal_roots: set[str],
 ) -> bool:
-    if not target_policy.stdlib_only or root == "reharn":
+    if not target_policy.stdlib_only or root in internal_roots:
         return False
     return root not in _STDLIB_MODULES and root not in allowed_3p and root not in whitelist
 
@@ -525,41 +651,51 @@ def _validate_import_root(
     target_policy: TargetPolicy,
     whitelist: set[str],
     allowed_3p: set[str],
+    internal_roots: set[str],
     findings: list[Finding],
 ) -> None:
     if root in _CONTROLLED_MODULES and root not in whitelist:
         msg = f"Controlled module '{root}' is not in allowed_meta_imports"
         findings.append(_make_finding("DISALLOWED_META_IMPORT", file_path, f"{file_path}:{lineno}", msg, "Declare in allowed_meta_imports."))
-    if _is_forbidden_third_party(root, target_policy, whitelist, allowed_3p):
+    if _is_forbidden_third_party(root, target_policy, whitelist, allowed_3p, internal_roots):
         msg = f"Non-stdlib import '{root}' is forbidden when stdlib_only=True"
         findings.append(_make_finding("THIRD_PARTY_IMPORT_FORBIDDEN", file_path, f"{file_path}:{lineno}", msg, "Use standard library modules only."))
 
 
-def _check_metric_limits(
-    metrics: list[ComplexityMetric],
-    target_policy: TargetPolicy,
-    findings: list[Finding],
-) -> None:
-    for m in metrics:
-        if m.cc > target_policy.default_max_cc:
-            findings.append(_make_finding("CC_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"cc={m.cc} > {target_policy.default_max_cc}", "Decompose function."))
-        if m.nesting > target_policy.default_max_nesting:
-            findings.append(_make_finding("NESTING_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"nesting={m.nesting} > {target_policy.default_max_nesting}", "Flatten control flow."))
-        if m.lines > target_policy.default_max_lines:
-            findings.append(_make_finding("LINES_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"lines={m.lines} > {target_policy.default_max_lines}", "Split helper."))
+def _controlled_name_from_ident(name: str, aliases: _ModuleAliases) -> str | None:
+    if name in _CONTROLLED_BUILTINS:
+        return name
+    if name in aliases.direct_open_funcs:
+        return "open"
+    canonical = aliases.direct_eval_funcs.get(name)
+    if canonical is not None and canonical != "import_module":
+        return canonical
+    return None
+
+
+def _controlled_builtin_name(func: ast.AST, aliases: _ModuleAliases) -> str | None:
+    if isinstance(func, ast.Name):
+        return _controlled_name_from_ident(func.id, aliases)
+    if _is_attr_on_aliases(func, aliases.io_aliases, ("open",)):
+        return "open"
+    if _is_attr_on_aliases(func, aliases.builtins_aliases, _CONTROLLED_BUILTINS):
+        return func.attr
+    return None
 
 
 def _check_meta_builtins(
     file_path: str,
     tree: ast.Module,
+    aliases: _ModuleAliases,
     whitelist: set[str],
     findings: list[Finding],
 ) -> None:
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            name = node.func.id
-            if name in _CONTROLLED_BUILTINS and name not in whitelist:
-                findings.append(_make_finding("DISALLOWED_META_BUILTIN", file_path, f"{file_path}:{node.lineno}", f"Controlled builtin '{name}' not whitelisted", "Remove or whitelist."))
+        if not isinstance(node, ast.Call):
+            continue
+        name = _controlled_builtin_name(node.func, aliases)
+        if name is not None and name not in whitelist:
+            findings.append(_make_finding("DISALLOWED_META_BUILTIN", file_path, f"{file_path}:{node.lineno}", f"Controlled builtin '{name}' not whitelisted", "Remove or whitelist."))
 
 
 def _check_policy_on_file(
@@ -567,12 +703,13 @@ def _check_policy_on_file(
     tree: ast.Module,
     target_policy: TargetPolicy,
     whitelist: set[str],
+    internal_roots: set[str],
     findings: list[Finding],
 ) -> None:
     if target_policy.forbid_inline_branch:
         _check_inline_branch(file_path, tree, findings)
-    _check_top_imports(file_path, tree, target_policy, whitelist, findings)
-    _check_meta_builtins(file_path, tree, whitelist, findings)
+    _check_top_imports(file_path, tree, target_policy, whitelist, internal_roots, findings)
+    _check_meta_builtins(file_path, tree, _collect_aliases(tree), whitelist, findings)
 
 
 def parse_and_map_python(
@@ -584,6 +721,7 @@ def parse_and_map_python(
     metrics: list[ComplexityMetric] = []
     events: list[LoadEvent] = []
     findings: list[Finding] = []
+    internal_roots = _derive_internal_roots(code_files)
     for file_path, source in code_files:
         try:
             tree = ast.parse(source, filename=file_path)
@@ -591,14 +729,8 @@ def parse_and_map_python(
             findings.append(_make_finding("SYNTAX_ERROR", file_path, f"{file_path}:{exc.lineno or 1}", f"SyntaxError: {exc.msg}", "Fix Python syntax."))
             continue
         _collect_defs_in_file(file_path, tree, spots, metrics)
-        file_events: list[LoadEvent] = []
-        _collect_load_events(file_path, tree, file_events)
-        events.extend(file_events)
-        if target_policy.require_load_purity:
-            for ev in file_events:
-                findings.append(_make_finding("IMPURE_MODULE_LOAD", file_path, f"{file_path}:{ev.line}", "Module-level call violates load purity", "Move side effects into functions."))
-        _check_policy_on_file(file_path, tree, target_policy, _lookup_whitelist(file_path, meta_whitelists), findings)
-    _check_metric_limits(metrics, target_policy, findings)
+        _collect_load_events(file_path, tree, events)
+        _check_policy_on_file(file_path, tree, target_policy, _lookup_whitelist(file_path, meta_whitelists), internal_roots, findings)
     return (SpotTable(spots=tuple(spots)), tuple(metrics), tuple(events), tuple(findings))
 
 
@@ -758,24 +890,48 @@ def _is_fd3_arg(arg: ast.expr) -> bool:
     return isinstance(arg, ast.Constant) and arg.value == 3 and not isinstance(arg.value, bool)
 
 
-def _is_fd3_func(func: ast.AST, aliases: _ModuleAliases) -> bool:
+def _arg_is_fd3(node: ast.Call, kw_name: str) -> bool:
+    arg = _extract_kw_arg(node, kw_name)
+    return arg is not None and _is_fd3_arg(arg)
+
+
+def _is_fd3_open_func(func: ast.AST, aliases: _ModuleAliases) -> bool:
     if isinstance(func, ast.Name):
-        return func.id == "open" or func.id in aliases.direct_os_fd_funcs
-    return _is_attr_on_aliases(func, aliases.os_aliases, ("write", "fdopen"))
+        return func.id == "open" or func.id in aliases.direct_open_funcs
+    return _is_attr_on_aliases(func, aliases.io_aliases | aliases.builtins_aliases, ("open",))
+
+
+def _is_fd3_os_func(func: ast.AST, aliases: _ModuleAliases) -> bool:
+    if isinstance(func, ast.Name):
+        return func.id in aliases.direct_os_fd_funcs
+    return _is_attr_on_aliases(func, aliases.os_aliases, _OS_FD_NAMES)
 
 
 def _check_fd3_call(node: ast.Call, aliases: _ModuleAliases, findings: list[Finding]) -> None:
-    if not node.args or not _is_fd3_arg(node.args[0]):
-        return
-    if _is_fd3_func(node.func, aliases):
+    is_open_fd3 = _is_fd3_open_func(node.func, aliases) and _arg_is_fd3(node, "file")
+    is_os_fd3 = _is_fd3_os_func(node.func, aliases) and _arg_is_fd3(node, "fd")
+    if is_open_fd3 or is_os_fd3:
         findings.append(_make_finding("FD3_TAMPER", "test_blind.py", f"line:{node.lineno}", "Direct access to FD-3 is forbidden in blind tests", "Remove FD-3 access."))
 
 
 def _check_trace_tamper(node: ast.AST, aliases: _ModuleAliases, findings: list[Finding]) -> None:
     if isinstance(node, ast.Name) and node.id in aliases.direct_sys_trace:
-        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Referencing sys.settrace is forbidden in blind tests", "Remove tracer tampering."))
-    elif _is_attr_on_aliases(node, aliases.sys_aliases, ("settrace",)):
-        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Calling or referencing sys.settrace is forbidden", "Remove tracer tampering."))
+        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", f"Referencing '{node.id}' is forbidden in blind tests", "Remove tracer tampering."))
+        return
+    if _is_attr_on_aliases(node, aliases.sys_aliases, _TRACE_NAMES):
+        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Calling or referencing sys trace/monitoring is forbidden", "Remove tracer tampering."))
+
+
+def _forbidden_eval_name(func: ast.AST, aliases: _ModuleAliases) -> str | None:
+    if isinstance(func, ast.Name):
+        if func.id in _FORBIDDEN_EVAL_NAMES:
+            return func.id
+        return aliases.direct_eval_funcs.get(func.id)
+    if _is_attr_on_aliases(func, aliases.builtins_aliases, _FORBIDDEN_EVAL_NAMES):
+        return func.attr
+    if _is_attr_on_aliases(func, aliases.importlib_aliases, ("import_module",)):
+        return "import_module"
+    return None
 
 
 def _is_mock_patch_call(node: ast.Call) -> bool:
@@ -794,17 +950,41 @@ def _matches_internal_module(target: str, internal_modules: tuple[str, ...]) -> 
     return False
 
 
+def _resolve_attr_chain(node: ast.expr, bindings: dict[str, str]) -> str | None:
+    parts: list[str] = []
+    cur: ast.expr = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    base = bindings.get(cur.id, cur.id)
+    parts.reverse()
+    if parts:
+        return base + "." + ".".join(parts)
+    return base
+
+
+def _resolve_mock_target(expr: ast.expr, bindings: dict[str, str]) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    return _resolve_attr_chain(expr, bindings)
+
+
 def _check_internal_mock(
     node: ast.Call,
+    aliases: _ModuleAliases,
     internal_modules: tuple[str, ...],
     findings: list[Finding],
 ) -> None:
-    if not _is_mock_patch_call(node) or not node.args:
+    if not _is_mock_patch_call(node):
         return
-    first = node.args[0]
-    if isinstance(first, ast.Constant) and isinstance(first.value, str):
-        if _matches_internal_module(first.value, internal_modules):
-            findings.append(_make_finding("INTERNAL_MOCK", "test_blind.py", f"line:{node.lineno}", f"Mocking internal module '{first.value}' is forbidden", "Test real internal code without mocking it."))
+    first = _extract_kw_arg(node, "target")
+    if first is None:
+        return
+    target = _resolve_mock_target(first, aliases.module_bindings)
+    if target is not None and _matches_internal_module(target, internal_modules):
+        findings.append(_make_finding("INTERNAL_MOCK", "test_blind.py", f"line:{node.lineno}", f"Mocking internal module '{target}' is forbidden", "Test real internal code without mocking it."))
 
 
 def _check_blind_env_signals(
@@ -827,9 +1007,10 @@ def _check_blind_call(
     findings: list[Finding],
 ) -> None:
     _check_fd3_call(node, aliases, findings)
-    if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_EVAL_NAMES:
-        findings.append(_make_finding("FORBIDDEN_EVAL_EXEC", "test_blind.py", f"line:{node.lineno}", f"Call to '{node.func.id}' is forbidden in blind tests", "Remove dynamic code execution."))
-    _check_internal_mock(node, internal_modules, findings)
+    eval_name = _forbidden_eval_name(node.func, aliases)
+    if eval_name is not None:
+        findings.append(_make_finding("FORBIDDEN_EVAL_EXEC", "test_blind.py", f"line:{node.lineno}", f"Call to '{eval_name}' is forbidden in blind tests", "Remove dynamic code execution."))
+    _check_internal_mock(node, aliases, internal_modules, findings)
 
 
 def validate_blind_test_ast(

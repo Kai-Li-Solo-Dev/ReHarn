@@ -89,7 +89,9 @@ class TestMapCore(unittest.TestCase):
             "b", 2, "b.py", "core", "reconstruct", ("a",), (), (), "r", (), 6, 3, 25, ()
         )
         findings = map_core.validate_unit_dag(tier, (bad_a, bad_b))
-        self.assertTrue(len(findings) > 0)
+        codes = {f.code for f in findings}
+        self.assertIn("DAG_CYCLE", codes)
+        self.assertIn("DAG_ORDER_VIOLATION", codes)
 
     def test_check_cross_unit_handoffs(self) -> None:
         _, _, _, _, units = map_core.parse_structure_map(_SAMPLE_MAP)
@@ -99,7 +101,7 @@ class TestMapCore(unittest.TestCase):
         )
         self.assertEqual(map_core.check_cross_unit_handoffs(units, sig_irs), ())
         missing = map_core.check_cross_unit_handoffs(units, sig_irs[:1])
-        self.assertTrue(len(missing) > 0)
+        self.assertEqual([f.code for f in missing], ["HANDOFF_MISSING_SIG_IR"])
 
     def test_slice_and_project_builder_orders(self) -> None:
         _, _, _, surfaces, units = map_core.parse_structure_map(_SAMPLE_MAP)
@@ -125,7 +127,225 @@ class TestMapCore(unittest.TestCase):
         spec = ir_core.DesignSpec("ir_core", "fp1", "", ())
         suite = ir_core.BlindTestSuite("ir_core", "fp2", "t.py", "", "x" * 64)
         findings = map_core.validate_unit_design_spec(units[0], spec, suite)
-        self.assertTrue(len(findings) >= 2)
+        codes = {f.code for f in findings}
+        self.assertIn("DESIGN_SLICE_FP_MISMATCH", codes)
+        self.assertIn("DESIGN_EMPTY_TESTS", codes)
+        self.assertIn("DESIGN_MISSING_SIGNATURE", codes)
+
+    def test_validate_unit_design_spec_missing_signature(self) -> None:
+        contract = ir_core.UnitContract(
+            "missing_sig_unit",
+            1,
+            "pkg/missing_sig_unit.py",
+            "core",
+            "adapt",
+            (),
+            (),
+            (),
+            "Missing signature check",
+            (),
+            6,
+            3,
+            25,
+            (
+                "def present_fn(x: int) -> int:",
+                "async def missing_async(y: str) -> bool:",
+            ),
+        )
+        design_md = (
+            "```python\nfrom __future__ import annotations\n```\n"
+            "def present_fn(x: int) -> int:\n"
+        )
+        spec, suite = map_core.parse_design_and_blind_suite(
+            "missing_sig_unit",
+            "e" * 64,
+            design_md,
+            "import unittest\n",
+        )
+        findings = map_core.validate_unit_design_spec(contract, spec, suite)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].code, "DESIGN_MISSING_SIGNATURE")
+        self.assertEqual(findings[0].pointer, "missing_async")
+
+    def test_parse_design_async_def_single_line(self) -> None:
+        expected_sig = "async def fetch_item(url: str, timeout: float = 5.0) -> bytes:"
+        contract = ir_core.UnitContract(
+            "async_unit",
+            1,
+            "pkg/async_unit.py",
+            "core",
+            "adapt",
+            (),
+            (),
+            (),
+            "Async fetcher",
+            (),
+            6,
+            3,
+            25,
+            (expected_sig,),
+        )
+        design_md = (
+            "## Exact Imports (`unit_preamble`)\n"
+            "```python\nfrom __future__ import annotations\n```\n"
+            + expected_sig
+            + "\n"
+        )
+        spec, suite = map_core.parse_design_and_blind_suite(
+            "async_unit",
+            "a" * 64,
+            design_md,
+            "import unittest\n",
+        )
+        self.assertEqual(len(spec.symbols), 1)
+        self.assertEqual(spec.symbols[0][0], "fetch_item")
+        self.assertEqual(spec.symbols[0][1], expected_sig)
+        self.assertEqual(map_core.validate_unit_design_spec(contract, spec, suite), ())
+        sig_irs = (ir_core.SignatureIR("async_unit", "fetch_item", ("str", "float"), "bytes"),)
+        self.assertEqual(map_core.check_cross_unit_handoffs((contract,), sig_irs), ())
+
+    def test_parse_design_multiline_def_nested_parens_and_brackets(self) -> None:
+        expected_sig = (
+            "def combine_records(\n"
+            "    items: tuple[tuple[str, int], ...],\n"
+            "    default_pair: tuple[int, str] = (0, 'none'),\n"
+            "    nested: tuple[int, tuple[int, int]] = (1, (2, 3)),\n"
+            ") -> tuple[\n"
+            "    str,\n"
+            "    tuple[int, ...],\n"
+            "]:"
+        )
+        contract = ir_core.UnitContract(
+            "multi_unit",
+            1,
+            "pkg/multi_unit.py",
+            "core",
+            "adapt",
+            (),
+            (),
+            (),
+            "Multi-line parser",
+            (),
+            6,
+            3,
+            25,
+            (
+                "def combine_records(items: tuple[tuple[str, int], ...], default_pair: tuple[int, str] = (0, 'none'), nested: tuple[int, tuple[int, int]] = (1, (2, 3))) -> tuple[str, tuple[int, ...]]:",
+            ),
+        )
+        design_md = (
+            "```python\nfrom __future__ import annotations\n```\n"
+            + expected_sig
+            + "\n"
+        )
+        spec, suite = map_core.parse_design_and_blind_suite(
+            "multi_unit",
+            "b" * 64,
+            design_md,
+            "import unittest\n",
+        )
+        self.assertEqual(len(spec.symbols), 1)
+        self.assertEqual(spec.symbols[0][0], "combine_records")
+        self.assertEqual(spec.symbols[0][1], expected_sig)
+        self.assertEqual(map_core.validate_unit_design_spec(contract, spec, suite), ())
+
+    def test_parse_design_multiline_async_def_and_multiple_symbols(self) -> None:
+        expected_first = (
+            "async def stream_batches(\n"
+            "    urls: tuple[str, ...],\n"
+            "    limits: tuple[int, int] = (4, 16),\n"
+            ") -> tuple[bytes, ...]:"
+        )
+        expected_second = (
+            "def summarize_batch(\n"
+            "    chunks: tuple[bytes, ...],\n"
+            ") -> int:"
+        )
+        contract = ir_core.UnitContract(
+            "async_multi",
+            1,
+            "pkg/async_multi.py",
+            "core",
+            "adapt",
+            (),
+            (),
+            (),
+            "Multi-line async",
+            (),
+            6,
+            3,
+            25,
+            (
+                "async def stream_batches(urls: tuple[str, ...], limits: tuple[int, int] = (4, 16)) -> tuple[bytes, ...]:",
+                "def summarize_batch(chunks: tuple[bytes, ...]) -> int:",
+            ),
+        )
+        design_md = (
+            "```python\nfrom __future__ import annotations\n```\n"
+            + expected_first
+            + "\n\n"
+            + expected_second
+            + "\n"
+        )
+        spec, suite = map_core.parse_design_and_blind_suite(
+            "async_multi",
+            "c" * 64,
+            design_md,
+            "import unittest\n",
+        )
+        self.assertEqual([entry[0] for entry in spec.symbols], ["stream_batches", "summarize_batch"])
+        self.assertEqual(spec.symbols[0][1], expected_first)
+        self.assertEqual(spec.symbols[1][1], expected_second)
+        self.assertEqual(map_core.validate_unit_design_spec(contract, spec, suite), ())
+
+    def test_parse_design_string_literals_and_comments_with_parens(self) -> None:
+        sig_f = 'def f(sep: str = ")") -> str:'
+        sig_g = 'def g(sep: str = "(") -> Literal["]"]:'
+        sig_h = (
+            "async def h(\n"
+            "    a: int,  # 1) item\n"
+            "    b: str = ')',\n"
+            ") -> tuple[\n"
+            "    str,  # 2] note\n"
+            "]:"
+        )
+        design_md = (
+            "```python\nfrom __future__ import annotations\n```\n"
+            + sig_f
+            + "\n"
+            + sig_g
+            + "\n"
+            + sig_h
+            + "\n"
+        )
+        spec, _ = map_core.parse_design_and_blind_suite(
+            "tok_unit",
+            "f" * 64,
+            design_md,
+            "import unittest\n",
+        )
+        self.assertEqual([entry[0] for entry in spec.symbols], ["f", "g", "h"])
+        self.assertEqual(spec.symbols[0][1], sig_f)
+        self.assertEqual(spec.symbols[1][1], sig_g)
+        self.assertEqual(spec.symbols[2][1], sig_h)
+
+    def test_parse_design_ignores_unbalanced_and_colonless_fragments(self) -> None:
+        expected_valid = "async def valid_endpoint(req: tuple[str, ...]) -> bool:"
+        design_md = (
+            "```python\nfrom __future__ import annotations\n```\n"
+            "def broken_unbalanced(x: int\n"
+            "def missing_colon(y: str) -> str\n"
+            + expected_valid
+            + "\n"
+        )
+        spec, _ = map_core.parse_design_and_blind_suite(
+            "edge_unit",
+            "d" * 64,
+            design_md,
+            "import unittest\n",
+        )
+        self.assertEqual([entry[0] for entry in spec.symbols], ["valid_endpoint"])
+        self.assertEqual(spec.symbols[0][1], expected_valid)
 
 
 if __name__ == "__main__":

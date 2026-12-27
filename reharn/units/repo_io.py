@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import difflib
 import fnmatch
+import io
 import json
 import os
 import pathlib
 import shutil
 import tempfile
+import tokenize
+import warnings
 
 from reharn.core.ir_core import (
     PatchApplyResult,
@@ -26,6 +29,13 @@ _DENY_PATTERNS: tuple[str, ...] = (
     "**/test_blind.py",
     "**/decisions.json",
 )
+_DENY_DIR_NAMES = frozenset({
+    ".git",
+    ".reharn",
+    ".env",
+    "test_blind.py",
+    "decisions.json",
+})
 _CONFIG_FILENAME = "reharn.toml"
 _ALLOWED_PATCH_SCOPES = frozenset({"adapt", "reconstruct"})
 _SNAPSHOT_SKIP_DIRS = frozenset({
@@ -40,6 +50,12 @@ _SNAPSHOT_SKIP_DIRS = frozenset({
     ".ruff_cache",
     ".reharn",
     "node_modules",
+    ".tox",
+    ".nox",
+    ".eggs",
+    "htmlcov",
+    ".hg",
+    ".svn",
 })
 
 
@@ -57,10 +73,14 @@ def _matches_any_pattern(value: str) -> bool:
     return False
 
 
-def _is_denied_parts(parts: list[str]) -> bool:
-    if parts[0] in (".git", ".reharn"):
+def _is_denied_dir(dirname: str) -> bool:
+    if dirname in _DENY_DIR_NAMES:
         return True
-    if parts[-1] in (".env", "test_blind.py", "decisions.json"):
+    return dirname.startswith(".env.")
+
+
+def _is_denied_parts(parts: list[str]) -> bool:
+    if any(_is_denied_dir(p) for p in parts):
         return True
     return _matches_any_pattern(parts[-1])
 
@@ -109,12 +129,17 @@ def _check_disjoint(paths: tuple[str, str, str]) -> tuple[str, str, str]:
     return (r0, r1, r2)
 
 
-def _assert_safe_legacy_entry(legacy_real: str, full_path: str) -> None:
+def _is_safe_legacy_entry(legacy_real: str, full_path: str) -> bool:
     if not os.path.islink(full_path):
-        return
+        return True
+    if not os.path.exists(full_path):
+        rel = os.path.relpath(full_path, legacy_real).replace(os.sep, "/")
+        warnings.warn(f"Skipping dangling symlink: {rel}", UserWarning, stacklevel=2)
+        return False
     target = os.path.realpath(full_path)
     if os.path.commonpath([legacy_real, target]) != legacy_real:
         raise ValueError("out-of-tree symlink in legacy_root")
+    return True
 
 
 def _filter_legacy_dirs(legacy_real: str, dirpath: str, dirnames: list[str]) -> list[str]:
@@ -122,20 +147,26 @@ def _filter_legacy_dirs(legacy_real: str, dirpath: str, dirnames: list[str]) -> 
     for name in sorted(dirnames):
         if name in _SNAPSHOT_SKIP_DIRS:
             continue
-        _assert_safe_legacy_entry(legacy_real, os.path.join(dirpath, name))
-        kept.append(name)
+        if _is_safe_legacy_entry(legacy_real, os.path.join(dirpath, name)):
+            kept.append(name)
     return kept
+
+
+def _collect_dir_files(legacy_real: str, dirpath: str, filenames: list[str]) -> list[str]:
+    found: list[str] = []
+    for fname in sorted(filenames):
+        full_path = os.path.join(dirpath, fname)
+        if _is_safe_legacy_entry(legacy_real, full_path):
+            rel = os.path.relpath(full_path, legacy_real).replace(os.sep, "/")
+            found.append(rel)
+    return found
 
 
 def _walk_legacy_files(legacy_real: str) -> tuple[str, ...]:
     collected: list[str] = []
     for dirpath, dirnames, filenames in os.walk(legacy_real, followlinks=False):
         dirnames[:] = _filter_legacy_dirs(legacy_real, dirpath, dirnames)
-        for fname in sorted(filenames):
-            full_path = os.path.join(dirpath, fname)
-            _assert_safe_legacy_entry(legacy_real, full_path)
-            rel = os.path.relpath(full_path, legacy_real).replace(os.sep, "/")
-            collected.append(rel)
+        collected.extend(_collect_dir_files(legacy_real, dirpath, filenames))
     return tuple(sorted(collected))
 
 
@@ -220,11 +251,32 @@ def _unified_diff_for_file(legacy_real: str, target_real: str, rel: str) -> str:
     return "".join(diff)
 
 
-def _read_file_hash_and_text(full_path: str) -> tuple[str, str]:
+def _decode_python_text(rel: str, raw: bytes) -> str:
+    if b"\x00" in raw:
+        raise ValueError(f"binary NUL byte in Python file: {rel}")
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+        return raw.decode(encoding)
+    except (SyntaxError, LookupError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid encoding in Python file: {rel}") from exc
+
+
+def _decode_snapshot_text(rel: str, raw: bytes) -> str:
+    if rel.endswith(".py"):
+        return _decode_python_text(rel, raw)
+    if b"\x00" in raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
+def _read_file_hash_and_text(full_path: str, rel: str) -> tuple[str, str]:
     with open(full_path, "rb") as handle:
         raw = handle.read()
     digest = compute_fingerprint(raw)
-    text = raw.decode("utf-8", errors="replace")
+    text = _decode_snapshot_text(rel, raw)
     return (digest, text)
 
 
@@ -288,7 +340,7 @@ def read_repo_snapshot(repo_root: str, expected_map_fp: str | None) -> RepoSnaps
     hashes: list[tuple[str, str]] = []
     map_fp = ""
     for rel in rel_files:
-        digest, text = _read_file_hash_and_text(os.path.join(root_real, rel))
+        digest, text = _read_file_hash_and_text(os.path.join(root_real, rel), rel)
         files.append((rel, text))
         hashes.append((rel, digest))
         if rel == "structure_map.md":
@@ -303,10 +355,18 @@ def read_repo_snapshot(repo_root: str, expected_map_fp: str | None) -> RepoSnaps
     )
 
 
+def _filter_listed_dirs(dirnames: list[str]) -> list[str]:
+    kept: list[str] = []
+    for name in sorted(dirnames):
+        if not _is_denied_dir(name):
+            kept.append(name)
+    return kept
+
+
 def _collect_bounded_entries(root_real: str, start_dir: str, max_entries: int) -> tuple[str, ...]:
     found: list[str] = []
     for cur_root, dirnames, filenames in os.walk(start_dir, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if not _is_denied(d))
+        dirnames[:] = _filter_listed_dirs(dirnames)
         for fname in sorted(filenames):
             ok, rel = _is_safe_listed_entry(root_real, os.path.join(cur_root, fname))
             if ok:

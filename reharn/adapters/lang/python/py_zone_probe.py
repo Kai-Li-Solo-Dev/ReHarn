@@ -12,7 +12,19 @@ from reharn.core.ir_core import (
 )
 
 _EXCLUDED_DIRS: frozenset[str] = frozenset(
-    {".git", ".venv", "venv", "__pycache__", "build", "dist", ".reharn"}
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "build",
+        "dist",
+        ".reharn",
+        ".tox",
+        ".nox",
+        ".pytest_cache",
+        "node_modules",
+    }
 )
 _EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "__init__.py"})
 _VALID_FAULT_ORIGINS: frozenset[str] = frozenset(
@@ -24,6 +36,7 @@ import io
 import json
 import os
 import sys
+import threading
 import types
 import unittest
 import unittest.mock
@@ -81,6 +94,30 @@ def _setup_sys_path(abs_root):
         sys.path.insert(0, src_dir)
 
 
+def _has_duplicate_basenames(resolved_paths):
+    seen = set()
+    for path in resolved_paths:
+        norm = path.replace("\\\\", "/").rstrip("/")
+        name = os.path.basename(norm)
+        if name in seen:
+            return True
+        seen.add(name)
+    return False
+
+
+def _append_test_dirs(resolved_paths, abs_root):
+    seen = set()
+    for path in resolved_paths:
+        if os.path.isdir(path):
+            parent = os.path.abspath(path)
+        else:
+            parent = os.path.abspath(os.path.dirname(path) or abs_root)
+        if parent not in seen:
+            seen.add(parent)
+            if parent not in sys.path:
+                sys.path.append(parent)
+
+
 def _build_spot_index(spots, abs_root):
     index = {}
     for entry in spots:
@@ -123,7 +160,7 @@ def _install_mock_guard(cut_modules, mock_flag):
     return orig_patch, orig_obj
 
 
-def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_map, chain_order):
+def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_map, chain_order, trace_lock):
     sep_root = abs_root if abs_root.endswith(os.sep) else abs_root + os.sep
 
     def _trace(frame, event, _arg):
@@ -143,22 +180,23 @@ def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_ma
             sid = spot_index.get((rel[4:], fn))
         if sid is None:
             return None
-        if sid not in hit_seen:
-            hit_seen.add(sid)
-            hit_spots.append(sid)
-        ep = current_ep[0]
-        if ep not in chain_map:
-            chain_map[ep] = []
-            chain_order.append(ep)
-        ep_spots = chain_map[ep]
-        if not ep_spots or ep_spots[-1] != sid:
-            ep_spots.append(sid)
+        with trace_lock:
+            if sid not in hit_seen:
+                hit_seen.add(sid)
+                hit_spots.append(sid)
+            ep = current_ep[0]
+            if ep not in chain_map:
+                chain_map[ep] = []
+                chain_order.append(ep)
+            ep_spots = chain_map[ep]
+            if not ep_spots or ep_spots[-1] != sid:
+                ep_spots.append(sid)
         return None
 
     return _trace
 
 
-def _run_with_pytest(pytest_mod, resolved_paths, current_ep):
+def _run_with_pytest(pytest_mod, resolved_paths, current_ep, use_importlib):
     class _ReharnPlugin:
         def __init__(self):
             self.passed = 0
@@ -191,7 +229,10 @@ def _run_with_pytest(pytest_mod, resolved_paths, current_ep):
                 self._add_cat("collection_error")
 
     plugin = _ReharnPlugin()
-    args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="] + resolved_paths
+    args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]
+    if use_importlib:
+        args.append("--import-mode=importlib")
+    args = args + resolved_paths
     rc = int(pytest_mod.main(args, plugins=[plugin]))
     passed = plugin.passed
     failed = plugin.failed + plugin.errors + plugin.collect_errors
@@ -295,6 +336,7 @@ def _main():
     chain_map = {}
     chain_order = []
     current_ep = ["<suite>"]
+    trace_lock = threading.Lock()
     orig_patch = None
     orig_obj = None
     exit_code = 1
@@ -316,18 +358,36 @@ def _main():
         if not resolved_paths:
             rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
         else:
+            use_importlib = _has_duplicate_basenames(resolved_paths)
+            if use_importlib:
+                _append_test_dirs(resolved_paths, abs_root)
             try:
                 import pytest as _pytest_mod
             except ImportError:
                 _pytest_mod = None
-            tracer = _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_map, chain_order)
+            tracer = _make_tracer(
+                spot_index,
+                abs_root,
+                current_ep,
+                hit_spots,
+                hit_seen,
+                chain_map,
+                chain_order,
+                trace_lock,
+            )
             sys.settrace(tracer)
+            threading.settrace(tracer)
             try:
                 if _pytest_mod is not None:
-                    rc, passed, failed, cats, origin = _run_with_pytest(_pytest_mod, resolved_paths, current_ep)
+                    rc, passed, failed, cats, origin = _run_with_pytest(
+                        _pytest_mod, resolved_paths, current_ep, use_importlib
+                    )
                 else:
-                    rc, passed, failed, cats, origin = _run_with_unittest(resolved_paths, abs_root, current_ep)
+                    rc, passed, failed, cats, origin = _run_with_unittest(
+                        resolved_paths, abs_root, current_ep
+                    )
             finally:
+                threading.settrace(None)
                 sys.settrace(None)
         exit_code = rc
         payload["exit_code"] = rc

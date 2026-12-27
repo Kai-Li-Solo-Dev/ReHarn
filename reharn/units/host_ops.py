@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import pathlib
 import subprocess
 
 from reharn.adapters.registry import get_sandbox_driver
@@ -15,13 +14,16 @@ from reharn.core.ir_core import (
 from reharn.core.map_core import parse_structure_map
 from reharn.core.pipeline_core import format_cli_receipt, resolve_workspace_layout
 from reharn.core.role_contract_core import build_role_packet_contract
-from reharn.units.repo_io import write_atomic_text
+from reharn.units.repo_io import read_repo_file_bounded, write_atomic_text
 from reharn.units.trust_store_io import resolve_trust_root
 
 _UNIT_ID = "host_ops"
 _TRUST_TIER = "HOST_PLUMBING"
 _VALID_INIT_MODES = ("host_agent", "api")
 _FORBIDDEN_UNIT_TOKENS = ("/", "\\", "..", "\x00")
+_MAX_MAP_READ_BYTES = 4 * 1024 * 1024
+_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024
+_KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")
 _DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")
 _REPO_ARTIFACT_KEYS = (
     ("structure_map.md", "structure_map"),
@@ -54,6 +56,20 @@ max_unit_roundtrips = 3
 max_seam_roundtrips = 2
 max_room_steps = 20
 http_timeout_sec = 60
+
+[[harness.endpoints]]
+role = "restructure_agent"
+family = "openai"
+endpoint = "https://api.openai.com/v1/chat/completions"
+model = "gpt-4.1"
+api_key_env = "REHARN_BUILDER_API_KEY"
+
+[[harness.endpoints]]
+role = "architect"
+family = "openai"
+endpoint = "https://api.openai.com/v1/chat/completions"
+model = "gpt-4.1"
+api_key_env = "REHARN_BUILDER_API_KEY"
 
 [[harness.endpoints]]
 role = "code_builder"
@@ -174,23 +190,62 @@ def _resolve_packet_paths(
     return paths
 
 
+def _is_safe_rel_file(rel_file: str) -> str:
+    norm = rel_file.replace("\\", "/")
+    bad = (not norm, "\x00" in norm, norm.startswith("/"), os.path.isabs(rel_file), ".." in norm.split("/"))
+    if any(bad):
+        return ""
+    return norm
+
+
+def _resolve_safe_legacy_file(legacy_root: str, rel_file: str) -> str:
+    norm = _is_safe_rel_file(rel_file)
+    if not norm:
+        return ""
+    root_real = os.path.realpath(legacy_root)
+    candidate = os.path.realpath(os.path.join(root_real, norm))
+    if os.path.commonpath([root_real, candidate]) != root_real or candidate == root_real:
+        return ""
+    if not os.path.isfile(candidate):
+        return ""
+    try:
+        read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)
+    except (ValueError, PermissionError, OSError, UnicodeDecodeError):
+        return ""
+    return candidate
+
+
+def _read_map_bounded(map_path: str) -> str:
+    if not os.path.isfile(map_path):
+        return ""
+    map_real = os.path.realpath(map_path)
+    map_dir = os.path.dirname(map_real)
+    map_name = os.path.basename(map_real)
+    try:
+        return read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)
+    except (ValueError, PermissionError, OSError, UnicodeDecodeError):
+        return ""
+
+
 def _find_unit_legacy_file(
     legacy_root: str,
     map_path: str,
     unit_id: str,
 ) -> tuple[str, str] | None:
-    if not os.path.isfile(map_path):
+    map_text = _read_map_bounded(map_path)
+    if not map_text:
         return None
     try:
-        map_text = pathlib.Path(map_path).read_text(encoding="utf-8")
         _tp, _tier, _cut, _surf, units = parse_structure_map(map_text)
     except Exception:
         return None
     for unit in units:
-        if unit.unit_id == unit_id:
-            abs_path = os.path.join(legacy_root, unit.file)
-            if os.path.isfile(abs_path):
-                return (unit.file, os.path.realpath(abs_path))
+        if unit.unit_id != unit_id:
+            continue
+        safe_real = _resolve_safe_legacy_file(legacy_root, unit.file)
+        if safe_real:
+            return (unit.file, safe_real)
+        return None
     return None
 
 
@@ -209,9 +264,15 @@ def _collect_unit_candidates(
     return found
 
 
-def _collect_repo_candidates(paths: dict[str, str]) -> list[tuple[str, str]]:
+def _collect_repo_candidates(
+    role_alias: str,
+    paths: dict[str, str],
+) -> list[tuple[str, str]]:
+    keys: tuple[tuple[str, str], ...] = _REPO_ARTIFACT_KEYS
+    if role_alias.strip().lower() == "kp3":
+        keys = (("structure_map.md", "structure_map"),)
     candidates: list[tuple[str, str]] = []
-    for art_key, path_key in _REPO_ARTIFACT_KEYS:
+    for art_key, path_key in keys:
         path = paths.get(path_key, "")
         if path and os.path.isfile(path):
             candidates.append((art_key, os.path.realpath(path)))
@@ -224,7 +285,7 @@ def _collect_packet_candidates(
     unit_id: str | None,
     paths: dict[str, str],
 ) -> tuple[tuple[str, str], ...]:
-    candidates = _collect_repo_candidates(paths)
+    candidates = _collect_repo_candidates(role_alias, paths)
     if unit_id is None:
         return tuple(candidates)
     legacy_pair = _find_unit_legacy_file(legacy_root, paths["structure_map"], unit_id)
@@ -242,8 +303,15 @@ def _base_has_token(key: str, path: str, token: str) -> bool:
     return token in key_base or token in real_base
 
 
+def _has_any_token(key: str, path: str, tokens: tuple[str, ...]) -> bool:
+    for token in tokens:
+        if _base_has_token(key, path, token):
+            return True
+    return False
+
+
 def _is_physically_denied(role: str, key: str, path: str) -> bool:
-    if role == "code_builder" and _base_has_token(key, path, "test_blind"):
+    if role == "code_builder" and _has_any_token(key, path, _KP3_DENIED_TOKENS):
         return True
     if role in _DECISIONS_DENIED_ROLES and _base_has_token(key, path, "decisions.json"):
         return True

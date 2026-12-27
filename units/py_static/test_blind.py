@@ -18,6 +18,8 @@ def _default_policy() -> TargetPolicy:
 
 
 class TestPyStatic(unittest.TestCase):
+    # --- Existing 0.4.2 baseline tests (100% preserved) ---
+
     def test_observe_legacy_python_positive(self) -> None:
         src = "def greet(name):\n    return 'hi ' + name\n"
         spots, metrics, loads, unchecked = py_static.observe_legacy_python((("a.py", src),))
@@ -173,6 +175,289 @@ class TestPyStatic(unittest.TestCase):
         env_src = "import os as o\nX = o.environ.get('SECRET_TOKEN')\n"
         findings = py_static.validate_blind_test_ast(env_src, (), ("PUBLIC_FLAG",))
         self.assertTrue(len(findings) >= 1)
+
+    # --- 0.4.3 Hardening Tests: H1 (dotted imports) ---
+
+    def test_h1_dotted_import_os_path_tracks_env_and_fd3(self) -> None:
+        src = (
+            "import os.path\n"
+            "X = os.environ['SECRET_A']\n"
+            "Y = os.getenv('SECRET_B')\n"
+        )
+        sigs = py_static.extract_static_env_signals((("h1.py", src),), ())
+        keys = {s.key for s in sigs}
+        self.assertIn("SECRET_A", keys)
+        self.assertIn("SECRET_B", keys)
+
+        bad_fd = "import os.path\nos.write(3, b'x')\nos.fdopen(3)\n"
+        fd_findings = py_static.validate_blind_test_ast(bad_fd, (), ())
+        fd_codes = [f.code for f in fd_findings]
+        self.assertEqual(fd_codes.count("FD3_TAMPER"), 2)
+
+    def test_h1_dotted_import_os_path_aliased_does_not_bind_os(self) -> None:
+        src = (
+            "import os.path as op\n"
+            "class FakeOs:\n"
+            "    def getenv(self, k: str) -> str:\n"
+            "        return k\n"
+            "os = FakeOs()\n"
+            "X = os.getenv('NOT_REAL_ENV')\n"
+        )
+        sigs = py_static.extract_static_env_signals((("h1_alias.py", src),), ())
+        self.assertEqual(sigs, ())
+
+    def test_h1_dotted_import_sys_tracks_trace_tamper(self) -> None:
+        bad_tr = "import sys.path\nsys.settrace(lambda *a: None)\n"
+        findings = py_static.validate_blind_test_ast(bad_tr, (), ())
+        self.assertIn("TRACE_TAMPER", {f.code for f in findings})
+
+    # --- 0.4.3 Hardening Tests: H2 & L1 (os.environ methods + kwarg key=) ---
+
+    def test_h2_environ_pop_and_setdefault_emit_signals(self) -> None:
+        src = (
+            "import os\n"
+            "a = os.environ.pop('POP_NO_DEF')\n"
+            "b = os.environ.pop('POP_WITH_DEF', 'fallback')\n"
+            "c = os.environ.setdefault('SETDEF_KEY', 'val')\n"
+            "d = os.environ.pop(dyn_key)\n"
+        )
+        sigs = py_static.extract_static_env_signals((("h2a.py", src),), ())
+        by_key = {s.key: s for s in sigs}
+        self.assertIn("POP_NO_DEF", by_key)
+        self.assertFalse(by_key["POP_NO_DEF"].has_default)
+        self.assertFalse(by_key["POP_NO_DEF"].is_dynamic)
+        self.assertIn("POP_WITH_DEF", by_key)
+        self.assertTrue(by_key["POP_WITH_DEF"].has_default)
+        self.assertIn("SETDEF_KEY", by_key)
+        self.assertTrue(by_key["SETDEF_KEY"].has_default)
+        self.assertIn("<dynamic>", by_key)
+        self.assertTrue(by_key["<dynamic>"].is_dynamic)
+
+    def test_h2_environ_bulk_and_unknown_methods_fail_closed_dynamic(self) -> None:
+        methods = (
+            "os.environ.copy()",
+            "os.environ.update({'A': '1'})",
+            "os.environ.clear()",
+            "os.environ.popitem()",
+            "os.environ.keys()",
+            "os.environ.values()",
+            "os.environ.items()",
+            "os.environ.future_method()",
+        )
+        for expr in methods:
+            with self.subTest(expr=expr):
+                src = f"import os\n_ = {expr}\n"
+                sigs = py_static.extract_static_env_signals((("h2b.py", src),), ())
+                self.assertEqual(len(sigs), 1)
+                self.assertEqual(sigs[0].key, "*")
+                self.assertTrue(sigs[0].is_dynamic)
+
+    def test_l1_kwarg_getenv_and_environ_get(self) -> None:
+        src = (
+            "import os\n"
+            "a = os.getenv(key='KW_GETENV')\n"
+            "b = os.getenv(key='KW_GETENV_DEF', default='1')\n"
+            "c = os.environ.get(key='KW_MAP_GET', default='2')\n"
+            "d = os.environ.pop(key='KW_MAP_POP')\n"
+        )
+        sigs = py_static.extract_static_env_signals((("l1.py", src),), ())
+        by_key = {s.key: s for s in sigs}
+        self.assertIn("KW_GETENV", by_key)
+        self.assertFalse(by_key["KW_GETENV"].has_default)
+        self.assertIn("KW_GETENV_DEF", by_key)
+        self.assertTrue(by_key["KW_GETENV_DEF"].has_default)
+        self.assertIn("KW_MAP_GET", by_key)
+        self.assertTrue(by_key["KW_MAP_GET"].has_default)
+        self.assertIn("KW_MAP_POP", by_key)
+        self.assertFalse(by_key["KW_MAP_POP"].has_default)
+
+    # --- 0.4.3 Hardening Tests: H3 (qualified builtins, kwarg FD-3, setprofile/monitoring, patch.object, re.compile) ---
+
+    def test_h3_parse_and_map_detects_qualified_builtins_without_re_compile_fp(self) -> None:
+        bad_src = (
+            "import io\n"
+            "import builtins\n"
+            "def f() -> None:\n"
+            "    io.open('a.txt')\n"
+            "    builtins.open('b.txt')\n"
+            "    builtins.eval('1')\n"
+            "    builtins.exec('x=1')\n"
+            "    builtins.compile('1', 'a', 'eval')\n"
+            "    builtins.__import__('json')\n"
+        )
+        _, _, _, findings = py_static.parse_and_map_python(
+            (("pkg/mod.py", bad_src),),
+            (),
+            _default_policy(),
+        )
+        builtin_findings = [f for f in findings if f.code == "DISALLOWED_META_BUILTIN"]
+        self.assertEqual(len(builtin_findings), 6)
+
+        clean_src = (
+            "import re\n"
+            "PAT = re.compile(r'^[a-z]+$')\n"
+            "def match_it(s: str) -> bool:\n"
+            "    return bool(re.compile(r'\\d+').search(s))\n"
+        )
+        _, _, _, clean_findings = py_static.parse_and_map_python(
+            (("pkg/clean.py", clean_src),),
+            (),
+            _default_policy(),
+        )
+        self.assertEqual(clean_findings, ())
+
+    def test_h3_blind_test_rejects_qualified_eval_importlib_and_allows_re_compile(self) -> None:
+        cases = (
+            "import builtins\nbuiltins.eval('1')\n",
+            "import builtins as b\nb.exec('x=1')\n",
+            "import builtins\nbuiltins.compile('1', 'f', 'eval')\n",
+            "import builtins\nbuiltins.__import__('os')\n",
+            "import importlib\nimportlib.import_module('os')\n",
+            "from importlib import import_module as im\nim('os')\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                findings = py_static.validate_blind_test_ast(src, (), ())
+                self.assertIn("FORBIDDEN_EVAL_EXEC", {f.code for f in findings})
+
+        clean = "import re\nPAT = re.compile(r'[a-z]+')\n"
+        self.assertEqual(py_static.validate_blind_test_ast(clean, (), ()), ())
+
+    def test_h3_blind_test_rejects_kwarg_and_qualified_fd3(self) -> None:
+        cases = (
+            "open(file=3, mode='wb')\n",
+            "import io\nio.open(3, 'wb')\n",
+            "import io\nio.open(file=3, mode='wb')\n",
+            "import builtins\nbuiltins.open(file=3)\n",
+            "import os\nos.write(fd=3, data=b'spoof')\n",
+            "import os\nos.fdopen(fd=3)\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                findings = py_static.validate_blind_test_ast(src, (), ())
+                self.assertIn("FD3_TAMPER", {f.code for f in findings})
+
+    def test_h3_blind_test_rejects_setprofile_and_monitoring(self) -> None:
+        cases = (
+            "import sys\nsys.setprofile(lambda *a: None)\n",
+            "from sys import setprofile as sp\nsp(None)\n",
+            "import sys\nsys.monitoring.use_tool_id(0, 'x')\n",
+            "import sys.monitoring as mon\nmon.use_tool_id(0, 'x')\n",
+            "from sys import monitoring\nmonitoring.use_tool_id(0, 'x')\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                findings = py_static.validate_blind_test_ast(src, (), ())
+                self.assertIn("TRACE_TAMPER", {f.code for f in findings})
+
+    def test_h3_l1_blind_test_rejects_patch_object_internal_mock(self) -> None:
+        src_from = (
+            "from unittest.mock import patch\n"
+            "from reharn.core import ir_core\n"
+            "patch.object(ir_core, 'seal_envelope')\n"
+        )
+        findings_from = py_static.validate_blind_test_ast(
+            src_from,
+            ("reharn.core.ir_core",),
+            (),
+        )
+        self.assertIn("INTERNAL_MOCK", {f.code for f in findings_from})
+
+        src_alias = (
+            "from unittest.mock import patch\n"
+            "import reharn.core.ir_core as ic\n"
+            "patch.object(ic, 'seal_envelope')\n"
+        )
+        findings_alias = py_static.validate_blind_test_ast(
+            src_alias,
+            ("reharn.core.ir_core",),
+            (),
+        )
+        self.assertIn("INTERNAL_MOCK", {f.code for f in findings_alias})
+
+        src_external = (
+            "import json\n"
+            "from unittest.mock import patch\n"
+            "patch.object(json, 'loads')\n"
+        )
+        self.assertEqual(
+            py_static.validate_blind_test_ast(src_external, ("reharn.core.ir_core",), ()),
+            (),
+        )
+
+    # --- 0.4.3 Hardening Tests: H4 (dynamic internal package root derivation) ---
+
+    def test_h4_stdlib_only_allows_flat_and_src_external_repo_roots_and_rejects_foreign(self) -> None:
+        flat_files = (
+            ("mypkg/app.py", "import mypkg.util\ndef run() -> int:\n    return 1\n"),
+            ("mypkg/util.py", "def helper() -> int:\n    return 2\n"),
+        )
+        _, _, _, flat_findings = py_static.parse_and_map_python(flat_files, (), _default_policy())
+        self.assertEqual(flat_findings, ())
+
+        src_files = (
+            ("src/acme/app.py", "from acme.util import helper\ndef run() -> int:\n    return helper()\n"),
+            ("src/acme/util.py", "def helper() -> int:\n    return 2\n"),
+        )
+        _, _, _, src_findings = py_static.parse_and_map_python(src_files, (), _default_policy())
+        self.assertEqual(src_findings, ())
+
+        # Importing 'reharn' in an unrelated repo must NOT be silently exempted
+        foreign_files = (
+            ("mypkg/app.py", "import reharn\ndef run() -> int:\n    return 1\n"),
+        )
+        _, _, _, foreign_findings = py_static.parse_and_map_python(foreign_files, (), _default_policy())
+        self.assertIn("THIRD_PARTY_IMPORT_FORBIDDEN", {f.code for f in foreign_findings})
+
+    # --- 0.4.3 Hardening Tests: M1 (no duplicate complexity/purity findings in parse_and_map_python) ---
+
+    def test_m1_parse_and_map_delegates_complexity_and_purity_findings(self) -> None:
+        complex_and_impure = (
+            "def f(x: int) -> int:\n"
+            "    if x > 0:\n"
+            "        if x > 1:\n"
+            "            if x > 2:\n"
+            "                if x > 3:\n"
+            "                    return 4\n"
+            "    if x == -1:\n"
+            "        return 1\n"
+            "    if x == -2:\n"
+            "        return 2\n"
+            "    if x == -3:\n"
+            "        return 3\n"
+            "    a = 1\n"
+            "    b = 2\n"
+            "    c = 3\n"
+            "    d = 4\n"
+            "    e = 5\n"
+            "    g = 6\n"
+            "    h = 7\n"
+            "    i = 8\n"
+            "    j = 9\n"
+            "    k = 10\n"
+            "    m = 11\n"
+            "    n = 12\n"
+            "    p = 13\n"
+            "    return a + b + c + d + e + g + h + i + j + k + m + n + p\n"
+            "TOP_SIDE_EFFECT = f(1)\n"
+        )
+        _, metrics, loads, findings = py_static.parse_and_map_python(
+            (("mypkg/heavy.py", complex_and_impure),),
+            (),
+            _default_policy(),
+        )
+        self.assertEqual(len(metrics), 1)
+        self.assertGreater(metrics[0].cc, 6)
+        self.assertGreater(metrics[0].nesting, 3)
+        self.assertGreater(metrics[0].lines, 25)
+        self.assertEqual(len(loads), 1)
+        delegated_codes = {
+            "CC_LIMIT_EXCEEDED",
+            "NESTING_LIMIT_EXCEEDED",
+            "LINES_LIMIT_EXCEEDED",
+            "IMPURE_MODULE_LOAD",
+        }
+        self.assertEqual({f.code for f in findings} & delegated_codes, set())
 
 
 if __name__ == "__main__":

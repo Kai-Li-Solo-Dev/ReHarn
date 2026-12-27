@@ -157,6 +157,21 @@ class TestDiscoverLegacyTests(unittest.TestCase):
         found = py_zone_probe.discover_legacy_tests(files)
         self.assertEqual(found, ("tests/unit/test_keep.py",))
 
+    def test_excludes_tox_nox_pytest_cache_and_node_modules(self) -> None:
+        files = (
+            ".tox/py311/tests/test_tox.py",
+            ".nox/unit/test_nox.py",
+            ".pytest_cache/v/test_cached.py",
+            "node_modules/some_pkg/test_js_bridge.py",
+            "nested/.tox/env/bar_test.py",
+            "nested/.nox/session/baz_test.py",
+            "tests/.pytest_cache/test_meta.py",
+            "frontend/node_modules/pkg/test_ui.py",
+            "tests/test_active.py",
+        )
+        found = py_zone_probe.discover_legacy_tests(files)
+        self.assertEqual(found, ("tests/test_active.py",))
+
     def test_empty_and_non_test_inputs(self) -> None:
         self.assertEqual(py_zone_probe.discover_legacy_tests(()), ())
         self.assertEqual(
@@ -373,6 +388,169 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
             self.assertEqual(trace.cases_passed, 1)
             self.assertEqual(trace.cases_failed, 2)
             self.assertNotEqual(trace.fault_origin, "none")
+
+    def test_unique_basenames_omit_importlib_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            capture_file = os.path.join(tmp, "captured.json")
+            _write_text(
+                tmp,
+                "pytest.py",
+                (
+                    "import json\n"
+                    "import os\n"
+                    "import sys\n\n"
+                    "def main(args, plugins=None):\n"
+                    "    out = os.path.join(os.path.dirname(__file__), 'captured.json')\n"
+                    "    with open(out, 'w', encoding='utf-8') as fh:\n"
+                    "        json.dump({'args': list(args), 'sys_path': list(sys.path)}, fh)\n"
+                    "    return 0\n"
+                ),
+            )
+            _write_text(tmp, "tests/a/test_alpha.py", "def test_a():\n    assert True\n")
+            _write_text(tmp, "tests/b/test_beta.py", "def test_b():\n    assert True\n")
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/a/test_alpha.py", "tests/b/test_beta.py"),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce="nonce_unique_names",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_unique_names", rc)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            with open(capture_file, "r", encoding="utf-8") as fh:
+                captured = json.load(fh)
+            self.assertNotIn("--import-mode=importlib", captured["args"])
+
+    def test_duplicate_basenames_enable_importlib_and_preserve_sibling_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            capture_file = os.path.join(tmp, "captured.json")
+            _write_text(
+                tmp,
+                "pytest.py",
+                (
+                    "import json\n"
+                    "import os\n"
+                    "import sys\n\n"
+                    "def main(args, plugins=None):\n"
+                    "    out = os.path.join(os.path.dirname(__file__), 'captured.json')\n"
+                    "    with open(out, 'w', encoding='utf-8') as fh:\n"
+                    "        json.dump({'args': list(args), 'sys_path': list(sys.path)}, fh)\n"
+                    "    return 0\n"
+                ),
+            )
+            _write_text(tmp, "tests/a/helpers.py", "VALUE = 42\n")
+            _write_text(tmp, "tests/a/test_shared.py", "import helpers\n")
+            _write_text(tmp, "tests/b/test_shared.py", "def test_b():\n    assert True\n")
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/a/test_shared.py", "tests/b/test_shared.py"),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce="nonce_dup_names_stub",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_dup_names_stub", rc)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            with open(capture_file, "r", encoding="utf-8") as fh:
+                captured = json.load(fh)
+            self.assertIn("--import-mode=importlib", captured["args"])
+            self.assertIn(os.path.abspath(os.path.join(tmp, "tests/a")), captured["sys_path"])
+            self.assertIn(os.path.abspath(os.path.join(tmp, "tests/b")), captured["sys_path"])
+
+        if importlib.util.find_spec("pytest") is None:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(tmp, "src/dup_pkg/__init__.py", "")
+            _write_text(
+                tmp,
+                "src/dup_pkg/math_ops.py",
+                "def add_one(v: int) -> int:\n    return v + 1\n",
+            )
+            _write_text(tmp, "tests/a/helpers.py", "EXPECTED = 6\n")
+            _write_text(
+                tmp,
+                "tests/a/test_shared.py",
+                (
+                    "import helpers\n"
+                    "from dup_pkg.math_ops import add_one\n\n"
+                    "def test_from_a() -> None:\n"
+                    "    assert add_one(5) == helpers.EXPECTED\n"
+                ),
+            )
+            _write_text(
+                tmp,
+                "tests/b/test_shared.py",
+                (
+                    "from dup_pkg.math_ops import add_one\n\n"
+                    "def test_from_b() -> None:\n"
+                    "    assert add_one(1) == 2\n"
+                ),
+            )
+            spots = SpotTable(
+                spots=(("src/dup_pkg/math_ops.py:add_one", "src/dup_pkg/math_ops.py", 1, "add_one"),)
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/a/test_shared.py", "tests/b/test_shared.py"),
+                spot_table=spots,
+                cut_modules=("dup_pkg.math_ops",),
+                probe_nonce="nonce_dup_names_real",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_dup_names_real", rc)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            self.assertEqual(trace.cases_passed, 2, msg=stderr)
+            self.assertEqual(trace.cases_failed, 0, msg=stderr)
+            self.assertIn("src/dup_pkg/math_ops.py:add_one", trace.hit_spots)
+
+    def test_runner_installs_threading_settrace_and_traces_worker_threads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(tmp, "src/mt_pkg/__init__.py", "")
+            _write_text(
+                tmp,
+                "src/mt_pkg/worker.py",
+                "def bg_work(v: int) -> int:\n    return v * 3\n",
+            )
+            _write_text(
+                tmp,
+                "tests/test_mt.py",
+                (
+                    "import threading\n"
+                    "import unittest\n"
+                    "from mt_pkg.worker import bg_work\n\n"
+                    "class TestWorkerThread(unittest.TestCase):\n"
+                    "    def test_worker_traced(self) -> None:\n"
+                    "        out = []\n"
+                    "        t = threading.Thread(target=lambda: out.append(bg_work(7)))\n"
+                    "        t.start()\n"
+                    "        t.join()\n"
+                    "        self.assertEqual(out, [21])\n"
+                ),
+            )
+            spots = SpotTable(
+                spots=(("src/mt_pkg/worker.py:bg_work", "src/mt_pkg/worker.py", 1, "bg_work"),)
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/test_mt.py",),
+                spot_table=spots,
+                cut_modules=("mt_pkg.worker",),
+                probe_nonce="nonce_mt_trace",
+                target_venv=None,
+            )
+            script = argv[argv.index("-c") + 1]
+            ast.parse(script)
+            self.assertIn("threading.settrace", script)
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_mt_trace", rc)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            self.assertGreaterEqual(trace.cases_passed, 1, msg=stderr)
+            self.assertEqual(trace.cases_failed, 0, msg=stderr)
+            self.assertIn("src/mt_pkg/worker.py:bg_work", trace.hit_spots)
 
     def test_runner_real_pytest_when_installed(self) -> None:
         if importlib.util.find_spec("pytest") is None:

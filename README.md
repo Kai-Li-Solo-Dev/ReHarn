@@ -1,4 +1,4 @@
-# ReHarn 0.4.2
+# ReHarn 0.4.3
 
 **Fail-closed surgical Clean-Room reconstruction harness** powered by **Map-to-Env** and **Zone + pytest/unittest**.
 
@@ -9,6 +9,10 @@ ReHarn scans real open-source Python repositories (`legacy_root` stays 100% read
 
 ## What It Has Produced
 
+- **ReHarn `0.4.3` Scale-2 Hardening & Zero-Waiver Key Custody Self-Upgrade** — Dogfooded ReHarn on itself (`3fd6c42` → `0.4.3`, 23 units: 14 `preserve` units / 21 files SHA-256 identical, 9 `adapt` units: `map_core`, `map_to_env_core`, `py_static`, `py_zone_probe`, `room_driver`, `repo_io`, `model_gateway`, `local_gates`, `host_ops`), eliminating `room_driver` dynamic env reads (zero `"*"` waivers) + adding host `0o700`/`0o600` key custody in `model_gateway`, fixing >64KB FD-3 pipe deadlock, `src/`-layout `PYTHONPATH`, PEP 263 `.py` decoding, dotted `import os.path` / `os.environ.*` AST bypasses, and conditional `--import-mode=importlib` + `threading.settrace`. **`368` blind tests + `86` subtests PASS**, **`3/3` real `bwrap` E2E tests OK**, live `reharn scan` on `pypa/wheel` `ok: true`, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
+  - Signed-off self-upgrade patch: [`benchmarks/patches/reharn_self_3fd6c42_kp4.diff`](benchmarks/patches/reharn_self_3fd6c42_kp4.diff)
+- **`pypa/wheel` (latest `main` @ `f5ccd6d`)** — Surgical 4-unit security reconstruction (`wheelfile.py`, `unpack.py`, `pack.py`, `tags.py`) with **11/11 `preserve` files byte-for-byte identical**, `0` export/CLI breaks, all 4 reconstructed units at `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0` load events, **`147` blind tests PASS**, **`75` upstream pytest PASS**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
+  - Signed-off patch: [`benchmarks/patches/wheel_f5ccd6d_kp4.diff`](benchmarks/patches/wheel_f5ccd6d_kp4.diff)
 - **`kislyuk/argcomplete` (latest `main` @ `b3d7e03`)** — Surgical 4-unit security reconstruction (`_check_module.py`, `shell_integration.py`, `_check_console_script.py`, `activate_global_python_argcomplete.py`) with **11/11 `preserve` files byte-for-byte identical**, `0` PublicSurface breaks, all 4 reconstructed units at `CC <= 5`, `nesting <= 2`, `lines <= 18`, `0` load events, **`124` blind tests + `149` subtests PASS**, **`79` upstream unittest cases OK**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
   - Signed-off patch: [`benchmarks/patches/argcomplete_b3d7e03_kp4.diff`](benchmarks/patches/argcomplete_b3d7e03_kp4.diff)
   - Full ledger & metrics: [`benchmarks/open_repo_targets.md`](benchmarks/open_repo_targets.md)

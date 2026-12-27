@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import pathlib
+import stat
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -24,6 +26,8 @@ def _snapshot_tree(root: str) -> dict[str, str]:
         dirnames.sort()
         for fname in sorted(filenames):
             full = os.path.join(cur_root, fname)
+            if os.path.islink(full) and not os.path.exists(full):
+                continue
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             with open(full, "rb") as handle:
                 result[rel] = _sha256_bytes(handle.read())
@@ -49,7 +53,13 @@ def _extract_details_map(parsed_receipt: dict[str, object]) -> dict[str, str]:
     return {}
 
 
-def _make_sample_map(preserve_hash: str) -> str:
+def _make_sample_map(
+    preserve_hash: str,
+    pkg_prefix: str = "sample_pkg",
+    extra_cut_toml: str = "",
+) -> str:
+    init_rel = f"{pkg_prefix}/__init__.py"
+    math_rel = f"{pkg_prefix}/math_ops.py"
     return f"""# Sample Structure Map
 
 ```toml
@@ -77,21 +87,21 @@ core = ["core"]
 [tier_policy.unit_exceptions]
 
 [repo_cut.pkg_init]
-path = "sample_pkg/__init__.py"
+path = "{init_rel}"
 cut_scope = "preserve"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
 rationale = "Package marker."
 
 [repo_cut.math_ops]
-path = "sample_pkg/math_ops.py"
+path = "{math_rel}"
 cut_scope = "adapt"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
 rationale = "Target adapted module."
-
+{extra_cut_toml}
 [repo_cut.preserve_hashes]
-"sample_pkg/__init__.py" = "{preserve_hash}"
+"{init_rel}" = "{preserve_hash}"
 
 [surface.sample_pkg]
 surface_id = "sample_pkg"
@@ -103,7 +113,7 @@ keep_verdict = "KEEP_COMPAT"
 [unit.math_ops]
 unit_id = "math_ops"
 order = 1
-file = "sample_pkg/math_ops.py"
+file = "{math_rel}"
 zone = "core"
 cut_scope = "adapt"
 depends_on = []
@@ -121,8 +131,35 @@ public_signatures = [
 """
 
 
+def _make_no_pytest_venv(base_dir: str) -> str:
+    fake_venv = os.path.join(base_dir, "fake_venv")
+    fake_bin = os.path.join(fake_venv, "bin")
+    os.makedirs(fake_bin, exist_ok=True)
+    tool_script = os.path.join(fake_bin, "reharn_dummy_venv_tool")
+    _write_text(tool_script, "#!/bin/sh\necho ok\n")
+    os.chmod(tool_script, stat.S_IRWXU)
+    shim_py = os.path.join(fake_bin, "python")
+    _write_text(
+        shim_py,
+        (
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '-m' in args and 'pytest' in args:\n"
+            "    sys.stderr.write('No module named pytest\\n')\n"
+            "    sys.exit(1)\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}] + args)\n"
+        ),
+    )
+    os.chmod(shim_py, stat.S_IRWXU)
+    return fake_venv
+
+
 class TestLocalGates(unittest.TestCase):
-    def _create_workspace(self) -> tuple[tempfile.TemporaryDirectory[str], str, str, str]:
+    def _create_workspace(
+        self,
+        src_layout: bool = False,
+    ) -> tuple[tempfile.TemporaryDirectory[str], str, str, str]:
         tmp = tempfile.TemporaryDirectory()
         base = tmp.name
         legacy_root = os.path.join(base, "legacy_repo")
@@ -131,10 +168,11 @@ class TestLocalGates(unittest.TestCase):
         os.makedirs(legacy_root, exist_ok=True)
         os.makedirs(overlay_dir, exist_ok=True)
 
+        pkg_prefix = "src/sample_pkg" if src_layout else "sample_pkg"
         init_content = ""
-        _write_text(os.path.join(legacy_root, "sample_pkg", "__init__.py"), init_content)
+        _write_text(os.path.join(legacy_root, pkg_prefix, "__init__.py"), init_content)
         _write_text(
-            os.path.join(legacy_root, "sample_pkg", "math_ops.py"),
+            os.path.join(legacy_root, pkg_prefix, "math_ops.py"),
             "def add_one(value: int) -> int:\n    return value + 1\n",
         )
         _write_text(
@@ -159,10 +197,10 @@ class TestLocalGates(unittest.TestCase):
         preserve_hash = _sha256_bytes(init_content.encode("utf-8"))
         _write_text(
             os.path.join(run_dir, "structure_map.md"),
-            _make_sample_map(preserve_hash),
+            _make_sample_map(preserve_hash, pkg_prefix=pkg_prefix),
         )
         _write_text(
-            os.path.join(overlay_dir, "sample_pkg", "math_ops.py"),
+            os.path.join(overlay_dir, pkg_prefix, "math_ops.py"),
             "def add_one(value: int) -> int:\n    result = value + 1\n    return result\n",
         )
         return (tmp, legacy_root, run_dir, overlay_dir)
@@ -562,6 +600,376 @@ class TestLocalGates(unittest.TestCase):
                 (("--run-dir", run_dir), ("--json", "true")),
             )
             self.assertNotEqual(resolve_exit_code((env,)), 0)
+        finally:
+            tmp.cleanup()
+
+    # --- 0.4.3 H5 / H6 / H7 + KP0 SHA-256 + Dangling Symlink Blind Tests ---
+
+    def test_src_layout_scan_kp3_and_kp4(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace(src_layout=True)
+        try:
+            blind_path = os.path.join(run_dir, "units", "math_ops", "test_blind.py")
+            _write_text(
+                blind_path,
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestSrcLayout(unittest.TestCase):\n"
+                    "    def test_add_one(self) -> None:\n"
+                    "        self.assertEqual(add_one(5), 6)\n"
+                ),
+            )
+            scan_env, _ = local_gates.run_local_scan(
+                legacy_root,
+                "python",
+                (
+                    ("--run-dir", run_dir),
+                    ("--test-paths", "tests/test_ok.py"),
+                    ("--json", "true"),
+                ),
+            )
+            self.assertEqual(resolve_exit_code((scan_env,)), 0)
+
+            kp3_env, _ = local_gates.run_local_gate(
+                "kp3",
+                legacy_root,
+                (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+            )
+            self.assertEqual(resolve_exit_code((kp3_env,)), 0)
+
+            kp4_env, kp4_receipt = local_gates.run_local_gate(
+                "kp4",
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertEqual(resolve_exit_code((kp4_env,)), 0)
+            details = _extract_details_map(json.loads(kp4_receipt))
+            self.assertEqual(details.get("preserve_verified"), "true")
+        finally:
+            tmp.cleanup()
+
+    def test_scan_records_file_hashes_and_tolerates_dangling_symlink(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            docs_dir = os.path.join(legacy_root, "docs")
+            os.makedirs(docs_dir, exist_ok=True)
+            os.symlink("/nonexistent/reharn_dangling_target_043", os.path.join(docs_dir, "broken.md"))
+
+            env, _ = local_gates.run_local_scan(
+                legacy_root,
+                "python",
+                (
+                    ("--run-dir", run_dir),
+                    ("--test-paths", "tests/test_ok.py"),
+                    ("--json", "true"),
+                ),
+            )
+            self.assertEqual(resolve_exit_code((env,)), 0)
+
+            baseline_path = os.path.join(run_dir, "metadata", "surface_baseline.json")
+            data = json.loads(pathlib.Path(baseline_path).read_text(encoding="utf-8"))
+            file_hashes = data.get("file_hashes")
+            self.assertIsInstance(file_hashes, dict)
+            expected_hash = _sha256_bytes(
+                pathlib.Path(os.path.join(legacy_root, "sample_pkg", "math_ops.py")).read_bytes()
+            )
+            self.assertEqual(file_hashes.get("sample_pkg/math_ops.py"), expected_hash)
+            self.assertTrue(isinstance(data.get("baseline_fp"), str) and len(data["baseline_fp"]) == 64)
+        finally:
+            tmp.cleanup()
+
+    def test_kp4_excludes_tests_from_surface_diff_and_handles_class_init(self) -> None:
+        tmp, legacy_root, run_dir, overlay_dir = self._create_workspace()
+        try:
+            preserve_hash = _sha256_bytes(b"")
+            extra_cut = (
+                '\n[repo_cut.test_extra]\n'
+                'path = "tests/test_extra.py"\n'
+                'cut_scope = "adapt"\n'
+                'subsystem = "tests"\n'
+                'compat_verdict = "KEEP_COMPAT"\n'
+                'rationale = "Test file edit."\n'
+            )
+            _write_text(
+                os.path.join(run_dir, "structure_map.md"),
+                _make_sample_map(preserve_hash, extra_cut_toml=extra_cut),
+            )
+            _write_text(
+                os.path.join(legacy_root, "tests", "test_extra.py"),
+                "def helper_only_in_tests() -> int:\n    return 1\n",
+            )
+            _write_text(
+                os.path.join(overlay_dir, "tests", "test_extra.py"),
+                "def renamed_test_helper() -> int:\n    return 2\n",
+            )
+            _write_text(
+                os.path.join(overlay_dir, "sample_pkg", "math_ops.py"),
+                (
+                    "class BoxA:\n"
+                    "    def __init__(self, val: int) -> None:\n"
+                    "        self.val = val\n\n"
+                    "class BoxB:\n"
+                    "    def __init__(self, val: int) -> None:\n"
+                    "        self.val = val\n\n"
+                    "def add_one(value: int) -> int:\n"
+                    "    return BoxA(value).val + BoxB(1).val\n"
+                ),
+            )
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlindClasses(unittest.TestCase):\n"
+                    "    def test_add_one(self) -> None:\n"
+                    "        self.assertEqual(add_one(3), 4)\n"
+                ),
+            )
+            env, _ = local_gates.run_local_gate(
+                "kp4",
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertEqual(resolve_exit_code((env,)), 0)
+        finally:
+            tmp.cleanup()
+
+    def test_kp4_blocks_non_test_public_export_removal(self) -> None:
+        tmp, legacy_root, run_dir, overlay_dir = self._create_workspace()
+        try:
+            _write_text(
+                os.path.join(legacy_root, "sample_pkg", "math_ops.py"),
+                (
+                    "def add_one(value: int) -> int:\n"
+                    "    return value + 1\n\n"
+                    "def helper_public(value: int) -> int:\n"
+                    "    return value * 2\n"
+                ),
+            )
+            _write_text(
+                os.path.join(overlay_dir, "sample_pkg", "math_ops.py"),
+                "def add_one(value: int) -> int:\n    return value + 1\n",
+            )
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlindKeep(unittest.TestCase):\n"
+                    "    def test_add_one(self) -> None:\n"
+                    "        self.assertEqual(add_one(3), 4)\n"
+                ),
+            )
+            env, _ = local_gates.run_local_gate(
+                "kp4",
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((env,)), 0)
+            codes = {f.code for f in env.findings}
+            self.assertTrue(
+                any("SURFACE" in code for code in codes),
+                f"Expected a SURFACE_* blocking finding, got: {codes}",
+            )
+        finally:
+            tmp.cleanup()
+
+    def test_kp4_rejects_incomplete_overlay(self) -> None:
+        tmp, legacy_root, run_dir, overlay_dir = self._create_workspace()
+        try:
+            os.unlink(os.path.join(overlay_dir, "sample_pkg", "math_ops.py"))
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlind(unittest.TestCase):\n"
+                    "    def test_add(self) -> None:\n"
+                    "        self.assertEqual(add_one(1), 2)\n"
+                ),
+            )
+            env, _ = local_gates.run_local_gate(
+                "kp4",
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((env,)), 0)
+            self.assertIn("MISSING_OVERLAY_UNIT", {f.code for f in env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_export_patch_rejects_empty_overlay_and_uses_baseline_fp(self) -> None:
+        tmp, legacy_root, run_dir, overlay_dir = self._create_workspace()
+        try:
+            saved_code = pathlib.Path(
+                os.path.join(overlay_dir, "sample_pkg", "math_ops.py")
+            ).read_text(encoding="utf-8")
+            os.unlink(os.path.join(overlay_dir, "sample_pkg", "math_ops.py"))
+
+            empty_env, _ = local_gates.run_export_patch(
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((empty_env,)), 0)
+            self.assertIn("MISSING_OVERLAY_UNIT", {f.code for f in empty_env.findings})
+            self.assertFalse(os.path.exists(os.path.join(run_dir, "metadata", "kp4.diff")))
+            self.assertFalse(os.path.exists(os.path.join(run_dir, "metadata", ".build_manifest.json")))
+
+            _write_text(os.path.join(overlay_dir, "sample_pkg", "math_ops.py"), saved_code)
+            scan_env, _ = local_gates.run_local_scan(
+                legacy_root,
+                "python",
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertEqual(resolve_exit_code((scan_env,)), 0)
+            baseline_data = json.loads(
+                pathlib.Path(os.path.join(run_dir, "metadata", "surface_baseline.json")).read_text(
+                    encoding="utf-8"
+                )
+            )
+            expected_fp = baseline_data["baseline_fp"]
+
+            exp_env, _ = local_gates.run_export_patch(
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertEqual(resolve_exit_code((exp_env,)), 0)
+            manifest_data = json.loads(
+                pathlib.Path(os.path.join(run_dir, "metadata", ".build_manifest.json")).read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(manifest_data.get("baseline_fp"), expected_fp)
+        finally:
+            tmp.cleanup()
+
+    def test_scan_unittest_fallback_honors_test_paths_and_venv_path(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            fake_venv = _make_no_pytest_venv(tmp.name)
+            _write_text(
+                os.path.join(legacy_root, "tests", "test_ok.py"),
+                (
+                    "import shutil, unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestOk(unittest.TestCase):\n"
+                    "    def test_add_and_venv_path(self) -> None:\n"
+                    "        self.assertEqual(add_one(2), 3)\n"
+                    "        self.assertIsNotNone(shutil.which('reharn_dummy_venv_tool'))\n"
+                ),
+            )
+            env, _ = local_gates.run_local_scan(
+                legacy_root,
+                "python",
+                (
+                    ("--run-dir", run_dir),
+                    ("--venv", fake_venv),
+                    ("--test-paths", "tests/test_ok.py,tests/test_pty_skip.py"),
+                    ("--exclude-tests", "tests/test_pty_skip.py"),
+                    ("--json", "true"),
+                ),
+            )
+            self.assertEqual(resolve_exit_code((env,)), 0)
+        finally:
+            tmp.cleanup()
+
+    def test_scan_unittest_fallback_setupclass_error_not_masked_as_zero_tests(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            fake_venv = _make_no_pytest_venv(tmp.name)
+            _write_text(
+                os.path.join(legacy_root, "tests", "test_setup_err.py"),
+                (
+                    "import unittest\n\n"
+                    "class TestSetupErr(unittest.TestCase):\n"
+                    "    @classmethod\n"
+                    "    def setUpClass(cls) -> None:\n"
+                    "        raise RuntimeError('setup boom')\n\n"
+                    "    def test_never_reached(self) -> None:\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            )
+            env, _ = local_gates.run_local_scan(
+                legacy_root,
+                "python",
+                (
+                    ("--run-dir", run_dir),
+                    ("--venv", fake_venv),
+                    ("--test-paths", "tests/test_setup_err.py,tests/test_ok.py"),
+                    ("--json", "true"),
+                ),
+            )
+            self.assertNotEqual(resolve_exit_code((env,)), 0)
+            self.assertIn("SCAN_TESTS_FAILED", {f.code for f in env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_undecodable_py_returns_blocking_snapshot_finding(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            bad_py = os.path.join(legacy_root, "sample_pkg", "bad_utf8.py")
+            with open(bad_py, "wb") as handle:
+                handle.write(b"\xff\xfe\x00invalid_utf8\n")
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlind(unittest.TestCase):\n"
+                    "    def test_add(self) -> None:\n"
+                    "        self.assertEqual(add_one(1), 2)\n"
+                ),
+            )
+            scan_env, _ = local_gates.run_local_scan(
+                legacy_root,
+                "python",
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((scan_env,)), 0)
+            self.assertIn("SNAPSHOT_READ_FAILED", {f.code for f in scan_env.findings})
+
+            kp4_env, _ = local_gates.run_local_gate(
+                "kp4",
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((kp4_env,)), 0)
+            self.assertIn("SNAPSHOT_READ_FAILED", {f.code for f in kp4_env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_kp4_allows_typing_overload_top_level_defs(self) -> None:
+        tmp, legacy_root, run_dir, overlay_dir = self._create_workspace()
+        try:
+            _write_text(
+                os.path.join(overlay_dir, "sample_pkg", "math_ops.py"),
+                (
+                    "from typing import overload\n\n"
+                    "@overload\n"
+                    "def add_one(value: int) -> int: ...\n\n"
+                    "@overload\n"
+                    "def add_one(value: bool) -> int: ...\n\n"
+                    "def add_one(value: int) -> int:\n"
+                    "    return value + 1\n"
+                ),
+            )
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestOverload(unittest.TestCase):\n"
+                    "    def test_add_one(self) -> None:\n"
+                    "        self.assertEqual(add_one(10), 11)\n"
+                ),
+            )
+            env, _ = local_gates.run_local_gate(
+                "kp4",
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertEqual(resolve_exit_code((env,)), 0)
+            self.assertEqual(env.findings, ())
         finally:
             tmp.cleanup()
 

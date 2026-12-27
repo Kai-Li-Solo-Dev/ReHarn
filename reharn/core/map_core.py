@@ -23,8 +23,10 @@ from reharn.core.ir_core import (
 
 _TOML_BLOCK_RE = re.compile(r"```toml\s*\n(.*?)```", re.DOTALL)
 _PY_BLOCK_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL)
-_DEF_SIG_RE = re.compile(r"^(def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(.*?\)\s*->\s*[^:]+:)", re.MULTILINE)
-_SYM_NAME_RE = re.compile(r"def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_DEF_HEAD_RE = re.compile(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE)
+_ARROW_RE = re.compile(r"\s*->\s*")
+_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|#[^\n]*|.', re.DOTALL)
+_SYM_NAME_RE = re.compile(r"(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 
 
 def _make_finding(code: str, unit_id: str, pointer: str, msg: str) -> Finding:
@@ -287,13 +289,66 @@ def _extract_preamble(design_md: str) -> str:
     return ""
 
 
+def _paren_delta(tok: str) -> int:
+    if tok == "(":
+        return 1
+    if tok == ")":
+        return -1
+    return 0
+
+
+def _find_matching_paren(text: str, open_idx: int) -> int:
+    depth = 0
+    for match in _TOKEN_RE.finditer(text, open_idx):
+        depth += _paren_delta(match.group(0))
+        if depth == 0:
+            return match.start()
+    return -1
+
+
+def _bracket_delta(tok: str) -> int:
+    if tok in ("(", "[", "{"):
+        return 1
+    if tok in (")", "]", "}"):
+        return -1
+    return 0
+
+
+def _find_return_colon(text: str, start_idx: int) -> int:
+    depth = 0
+    for match in _TOKEN_RE.finditer(text, start_idx):
+        tok = match.group(0)
+        depth += _bracket_delta(tok)
+        if depth != 0:
+            continue
+        if tok == ":":
+            return match.start()
+        if tok == "\n":
+            return -1
+    return -1
+
+
+def _extract_one_symbol(text: str, match: re.Match[str]) -> tuple[str, str] | None:
+    close_idx = _find_matching_paren(text, match.end() - 1)
+    if close_idx < 0:
+        return None
+    arrow = _ARROW_RE.match(text, close_idx + 1)
+    if arrow is None:
+        return None
+    colon_idx = _find_return_colon(text, arrow.end())
+    if colon_idx < 0 or not text[arrow.end():colon_idx].strip():
+        return None
+    return (match.group(1), text[match.start():colon_idx + 1].strip())
+
+
 def _extract_design_symbols(design_md: str) -> tuple[tuple[str, str, str, str], ...]:
     symbols: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
-    for sig_line, name in _DEF_SIG_RE.findall(design_md):
-        if name not in seen:
-            seen.add(name)
-            symbols.append((name, sig_line.strip(), "", ""))
+    for match in _DEF_HEAD_RE.finditer(design_md):
+        item = _extract_one_symbol(design_md, match)
+        if item is not None and item[0] not in seen:
+            seen.add(item[0])
+            symbols.append((item[0], item[1], "", ""))
     return tuple(symbols)
 
 

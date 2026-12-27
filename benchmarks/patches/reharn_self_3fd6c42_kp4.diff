@@ -1,0 +1,2075 @@
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_static.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_static.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_static.py	2026-12-27 11:51:42.000000000 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_static.py	2026-12-28 03:39:04.944948962 +0800
+@@ -40,16 +40,42 @@
+ )
+ _ENV_FUNC_NAMES: frozenset[str] = frozenset({"getenv", "getenvb"})
+ _ENV_MAP_NAMES: frozenset[str] = frozenset({"environ", "environb"})
++_KEY_ENV_METHODS: frozenset[str] = frozenset({"get", "pop", "setdefault"})
++_TRACE_NAMES: frozenset[str] = frozenset({"settrace", "setprofile", "monitoring"})
++_OS_FD_NAMES: frozenset[str] = frozenset({"write", "fdopen"})
+ 
+ 
+ @dataclass
+ class _ModuleAliases:
+     os_aliases: set[str]
+     sys_aliases: set[str]
++    io_aliases: set[str]
++    builtins_aliases: set[str]
++    importlib_aliases: set[str]
+     direct_env_funcs: set[str]
+     direct_env_maps: set[str]
+     direct_sys_trace: set[str]
+     direct_os_fd_funcs: set[str]
++    direct_open_funcs: set[str]
++    direct_eval_funcs: dict[str, str]
++    module_bindings: dict[str, str]
++
++
++def _new_aliases() -> _ModuleAliases:
++    return _ModuleAliases(
++        os_aliases=set(),
++        sys_aliases=set(),
++        io_aliases=set(),
++        builtins_aliases=set(),
++        importlib_aliases=set(),
++        direct_env_funcs=set(),
++        direct_env_maps=set(),
++        direct_sys_trace=set(),
++        direct_os_fd_funcs=set(),
++        direct_open_funcs=set(),
++        direct_eval_funcs={},
++        module_bindings={},
++    )
+ 
+ 
+ def _make_finding(
+@@ -75,48 +101,95 @@
+     return alias.name
+ 
+ 
++def _bind_module_alias(root: str, bound: str, aliases: _ModuleAliases) -> None:
++    target = {
++        "os": aliases.os_aliases,
++        "sys": aliases.sys_aliases,
++        "io": aliases.io_aliases,
++        "builtins": aliases.builtins_aliases,
++        "importlib": aliases.importlib_aliases,
++    }.get(root)
++    if target is not None:
++        target.add(bound)
++
++
+ def _record_import_aliases(node: ast.Import, aliases: _ModuleAliases) -> None:
+     for alias in node.names:
+-        bound = _alias_name(alias)
+-        if alias.name == "os":
+-            aliases.os_aliases.add(bound)
+-        elif alias.name == "sys":
+-            aliases.sys_aliases.add(bound)
++        if alias.asname is None:
++            root = alias.name.split(".")[0]
++            _bind_module_alias(root, root, aliases)
++            aliases.module_bindings[root] = root
++            continue
++        aliases.module_bindings[alias.asname] = alias.name
++        _bind_module_alias(alias.name, alias.asname, aliases)
++        if alias.name == "sys.monitoring":
++            aliases.direct_sys_trace.add(alias.asname)
+ 
+ 
+-def _record_from_os_alias(alias: ast.alias, aliases: _ModuleAliases) -> None:
+-    bound = _alias_name(alias)
+-    if alias.name in _ENV_FUNC_NAMES:
++def _record_from_os_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
++    if name in _ENV_FUNC_NAMES:
+         aliases.direct_env_funcs.add(bound)
+-    elif alias.name in _ENV_MAP_NAMES:
++        return
++    if name in _ENV_MAP_NAMES:
+         aliases.direct_env_maps.add(bound)
+-    elif alias.name in ("write", "fdopen"):
++        return
++    if name in _OS_FD_NAMES:
+         aliases.direct_os_fd_funcs.add(bound)
+ 
+ 
+-def _record_from_sys_alias(alias: ast.alias, aliases: _ModuleAliases) -> None:
+-    if alias.name == "settrace":
+-        aliases.direct_sys_trace.add(_alias_name(alias))
++def _record_from_builtin_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
++    if name == "open":
++        aliases.direct_open_funcs.add(bound)
++        return
++    if name in _FORBIDDEN_EVAL_NAMES:
++        aliases.direct_eval_funcs[bound] = name
++
++
++def _record_from_other_alias(
++    module: str,
++    name: str,
++    bound: str,
++    aliases: _ModuleAliases,
++) -> None:
++    pair = (module, name)
++    if pair == ("io", "open"):
++        aliases.direct_open_funcs.add(bound)
++        return
++    if pair == ("importlib", "import_module"):
++        aliases.direct_eval_funcs[bound] = "import_module"
++        return
++    if module == "sys" and name in _TRACE_NAMES:
++        aliases.direct_sys_trace.add(bound)
++
++
++def _dispatch_from_alias(
++    module: str,
++    name: str,
++    bound: str,
++    aliases: _ModuleAliases,
++) -> None:
++    if module == "os":
++        _record_from_os_alias(name, bound, aliases)
++        return
++    if module == "builtins":
++        _record_from_builtin_alias(name, bound, aliases)
++        return
++    _record_from_other_alias(module, name, bound, aliases)
+ 
+ 
+ def _record_from_aliases(node: ast.ImportFrom, aliases: _ModuleAliases) -> None:
+-    if node.module == "os":
+-        for alias in node.names:
+-            _record_from_os_alias(alias, aliases)
+-    elif node.module == "sys":
+-        for alias in node.names:
+-            _record_from_sys_alias(alias, aliases)
++    if node.level != 0 or node.module is None:
++        return
++    for alias in node.names:
++        if alias.name == "*":
++            continue
++        bound = _alias_name(alias)
++        aliases.module_bindings[bound] = f"{node.module}.{alias.name}"
++        _dispatch_from_alias(node.module, alias.name, bound, aliases)
+ 
+ 
+ def _collect_aliases(tree: ast.Module) -> _ModuleAliases:
+-    aliases = _ModuleAliases(
+-        os_aliases=set(),
+-        sys_aliases=set(),
+-        direct_env_funcs=set(),
+-        direct_env_maps=set(),
+-        direct_sys_trace=set(),
+-        direct_os_fd_funcs=set(),
+-    )
++    aliases = _new_aliases()
+     for node in ast.walk(tree):
+         if isinstance(node, ast.Import):
+             _record_import_aliases(node, aliases)
+@@ -134,6 +207,15 @@
+     return ("<dynamic>", True)
+ 
+ 
++def _extract_kw_arg(node: ast.Call, kw_name: str) -> ast.expr | None:
++    if node.args:
++        return node.args[0]
++    for kw in node.keywords:
++        if kw.arg == kw_name:
++            return kw.value
++    return None
++
++
+ def _call_has_default(node: ast.Call) -> bool:
+     if len(node.args) >= 2:
+         return True
+@@ -143,7 +225,11 @@
+     return False
+ 
+ 
+-def _is_attr_on_aliases(node: ast.AST, mod_aliases: set[str], attrs: frozenset[str] | tuple[str, ...]) -> bool:
++def _is_attr_on_aliases(
++    node: ast.AST,
++    mod_aliases: set[str],
++    attrs: frozenset[str] | tuple[str, ...],
++) -> bool:
+     if not isinstance(node, ast.Attribute):
+         return False
+     if not isinstance(node.value, ast.Name):
+@@ -164,6 +250,14 @@
+     return _is_attr_on_aliases(func, aliases.os_aliases, _ENV_FUNC_NAMES)
+ 
+ 
++def _env_signal_from_key_call(file_path: str, node: ast.Call) -> EnvSignal:
++    key_expr = _extract_kw_arg(node, "key")
++    if key_expr is None:
++        return EnvSignal(file=file_path, key="<dynamic>", has_default=False, is_dynamic=True)
++    key, is_dyn = _extract_key_literal(key_expr)
++    return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
++
++
+ def _env_signal_from_call(
+     file_path: str,
+     node: ast.Call,
+@@ -171,26 +265,18 @@
+     consumed: set[int],
+ ) -> EnvSignal | None:
+     if _is_env_func_call(node, aliases):
+-        if not node.args:
+-            return EnvSignal(file=file_path, key="<dynamic>", has_default=False, is_dynamic=True)
+-        key, is_dyn = _extract_key_literal(node.args[0])
+-        return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
++        return _env_signal_from_key_call(file_path, node)
+     if isinstance(node.func, ast.Attribute) and _is_env_map_node(node.func.value, aliases):
+         consumed.add(id(node.func.value))
+         return _env_signal_from_map_method(file_path, node)
+     return None
+ 
+ 
+-def _env_signal_from_map_method(file_path: str, node: ast.Call) -> EnvSignal | None:
++def _env_signal_from_map_method(file_path: str, node: ast.Call) -> EnvSignal:
+     func = node.func
+-    if not isinstance(func, ast.Attribute):
+-        return None
+-    if func.attr == "copy":
+-        return EnvSignal(file=file_path, key="*", has_default=False, is_dynamic=True)
+-    if func.attr == "get" and node.args:
+-        key, is_dyn = _extract_key_literal(node.args[0])
+-        return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
+-    return None
++    if isinstance(func, ast.Attribute) and func.attr in _KEY_ENV_METHODS:
++        return _env_signal_from_key_call(file_path, node)
++    return EnvSignal(file=file_path, key="*", has_default=False, is_dynamic=True)
+ 
+ 
+ def _scan_env_signals_in_tree(file_path: str, tree: ast.Module) -> list[EnvSignal]:
+@@ -440,6 +526,42 @@
+     )
+ 
+ 
++def _strip_leading_dotslash(path: str) -> str:
++    norm = path.replace("\\", "/").lstrip("/")
++    while norm.startswith("./"):
++        norm = norm[2:]
++    return norm
++
++
++def _root_from_single_file(stem: str) -> str | None:
++    if not stem.endswith(".py"):
++        return None
++    name = stem[:-3]
++    if name and name != "__init__":
++        return name
++    return None
++
++
++def _extract_internal_root(file_path: str) -> str | None:
++    parts = [p for p in _strip_leading_dotslash(file_path).split("/") if p]
++    if not parts:
++        return None
++    if parts[0] == "src" and len(parts) >= 2:
++        parts = parts[1:]
++    if len(parts) >= 2:
++        return parts[0]
++    return _root_from_single_file(parts[0])
++
++
++def _derive_internal_roots(code_files: tuple[tuple[str, str], ...]) -> set[str]:
++    roots: set[str] = set()
++    for file_path, _ in code_files:
++        root = _extract_internal_root(file_path)
++        if root is not None:
++            roots.add(root)
++    return roots
++
++
+ def _lookup_whitelist(
+     file_path: str,
+     meta_whitelists: tuple[tuple[str, tuple[str, ...]], ...],
+@@ -477,12 +599,15 @@
+     tree: ast.Module,
+     target_policy: TargetPolicy,
+     whitelist: set[str],
++    internal_roots: set[str],
+     findings: list[Finding],
+ ) -> None:
+     allowed_3p = set(target_policy.allowed_third_party)
+     for node in ast.walk(tree):
+         for root, lineno in _import_roots_from_node(node):
+-            _validate_import_root(file_path, root, lineno, target_policy, whitelist, allowed_3p, findings)
++            _validate_import_root(
++                file_path, root, lineno, target_policy, whitelist, allowed_3p, internal_roots, findings
++            )
+ 
+ 
+ _STDLIB_MODULES: frozenset[str] = frozenset(
+@@ -512,8 +637,9 @@
+     target_policy: TargetPolicy,
+     whitelist: set[str],
+     allowed_3p: set[str],
++    internal_roots: set[str],
+ ) -> bool:
+-    if not target_policy.stdlib_only or root == "reharn":
++    if not target_policy.stdlib_only or root in internal_roots:
+         return False
+     return root not in _STDLIB_MODULES and root not in allowed_3p and root not in whitelist
+ 
+@@ -525,41 +651,51 @@
+     target_policy: TargetPolicy,
+     whitelist: set[str],
+     allowed_3p: set[str],
++    internal_roots: set[str],
+     findings: list[Finding],
+ ) -> None:
+     if root in _CONTROLLED_MODULES and root not in whitelist:
+         msg = f"Controlled module '{root}' is not in allowed_meta_imports"
+         findings.append(_make_finding("DISALLOWED_META_IMPORT", file_path, f"{file_path}:{lineno}", msg, "Declare in allowed_meta_imports."))
+-    if _is_forbidden_third_party(root, target_policy, whitelist, allowed_3p):
++    if _is_forbidden_third_party(root, target_policy, whitelist, allowed_3p, internal_roots):
+         msg = f"Non-stdlib import '{root}' is forbidden when stdlib_only=True"
+         findings.append(_make_finding("THIRD_PARTY_IMPORT_FORBIDDEN", file_path, f"{file_path}:{lineno}", msg, "Use standard library modules only."))
+ 
+ 
+-def _check_metric_limits(
+-    metrics: list[ComplexityMetric],
+-    target_policy: TargetPolicy,
+-    findings: list[Finding],
+-) -> None:
+-    for m in metrics:
+-        if m.cc > target_policy.default_max_cc:
+-            findings.append(_make_finding("CC_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"cc={m.cc} > {target_policy.default_max_cc}", "Decompose function."))
+-        if m.nesting > target_policy.default_max_nesting:
+-            findings.append(_make_finding("NESTING_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"nesting={m.nesting} > {target_policy.default_max_nesting}", "Flatten control flow."))
+-        if m.lines > target_policy.default_max_lines:
+-            findings.append(_make_finding("LINES_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"lines={m.lines} > {target_policy.default_max_lines}", "Split helper."))
++def _controlled_name_from_ident(name: str, aliases: _ModuleAliases) -> str | None:
++    if name in _CONTROLLED_BUILTINS:
++        return name
++    if name in aliases.direct_open_funcs:
++        return "open"
++    canonical = aliases.direct_eval_funcs.get(name)
++    if canonical is not None and canonical != "import_module":
++        return canonical
++    return None
++
++
++def _controlled_builtin_name(func: ast.AST, aliases: _ModuleAliases) -> str | None:
++    if isinstance(func, ast.Name):
++        return _controlled_name_from_ident(func.id, aliases)
++    if _is_attr_on_aliases(func, aliases.io_aliases, ("open",)):
++        return "open"
++    if _is_attr_on_aliases(func, aliases.builtins_aliases, _CONTROLLED_BUILTINS):
++        return func.attr
++    return None
+ 
+ 
+ def _check_meta_builtins(
+     file_path: str,
+     tree: ast.Module,
++    aliases: _ModuleAliases,
+     whitelist: set[str],
+     findings: list[Finding],
+ ) -> None:
+     for node in ast.walk(tree):
+-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+-            name = node.func.id
+-            if name in _CONTROLLED_BUILTINS and name not in whitelist:
+-                findings.append(_make_finding("DISALLOWED_META_BUILTIN", file_path, f"{file_path}:{node.lineno}", f"Controlled builtin '{name}' not whitelisted", "Remove or whitelist."))
++        if not isinstance(node, ast.Call):
++            continue
++        name = _controlled_builtin_name(node.func, aliases)
++        if name is not None and name not in whitelist:
++            findings.append(_make_finding("DISALLOWED_META_BUILTIN", file_path, f"{file_path}:{node.lineno}", f"Controlled builtin '{name}' not whitelisted", "Remove or whitelist."))
+ 
+ 
+ def _check_policy_on_file(
+@@ -567,12 +703,13 @@
+     tree: ast.Module,
+     target_policy: TargetPolicy,
+     whitelist: set[str],
++    internal_roots: set[str],
+     findings: list[Finding],
+ ) -> None:
+     if target_policy.forbid_inline_branch:
+         _check_inline_branch(file_path, tree, findings)
+-    _check_top_imports(file_path, tree, target_policy, whitelist, findings)
+-    _check_meta_builtins(file_path, tree, whitelist, findings)
++    _check_top_imports(file_path, tree, target_policy, whitelist, internal_roots, findings)
++    _check_meta_builtins(file_path, tree, _collect_aliases(tree), whitelist, findings)
+ 
+ 
+ def parse_and_map_python(
+@@ -584,6 +721,7 @@
+     metrics: list[ComplexityMetric] = []
+     events: list[LoadEvent] = []
+     findings: list[Finding] = []
++    internal_roots = _derive_internal_roots(code_files)
+     for file_path, source in code_files:
+         try:
+             tree = ast.parse(source, filename=file_path)
+@@ -591,14 +729,8 @@
+             findings.append(_make_finding("SYNTAX_ERROR", file_path, f"{file_path}:{exc.lineno or 1}", f"SyntaxError: {exc.msg}", "Fix Python syntax."))
+             continue
+         _collect_defs_in_file(file_path, tree, spots, metrics)
+-        file_events: list[LoadEvent] = []
+-        _collect_load_events(file_path, tree, file_events)
+-        events.extend(file_events)
+-        if target_policy.require_load_purity:
+-            for ev in file_events:
+-                findings.append(_make_finding("IMPURE_MODULE_LOAD", file_path, f"{file_path}:{ev.line}", "Module-level call violates load purity", "Move side effects into functions."))
+-        _check_policy_on_file(file_path, tree, target_policy, _lookup_whitelist(file_path, meta_whitelists), findings)
+-    _check_metric_limits(metrics, target_policy, findings)
++        _collect_load_events(file_path, tree, events)
++        _check_policy_on_file(file_path, tree, target_policy, _lookup_whitelist(file_path, meta_whitelists), internal_roots, findings)
+     return (SpotTable(spots=tuple(spots)), tuple(metrics), tuple(events), tuple(findings))
+ 
+ 
+@@ -758,24 +890,48 @@
+     return isinstance(arg, ast.Constant) and arg.value == 3 and not isinstance(arg.value, bool)
+ 
+ 
+-def _is_fd3_func(func: ast.AST, aliases: _ModuleAliases) -> bool:
++def _arg_is_fd3(node: ast.Call, kw_name: str) -> bool:
++    arg = _extract_kw_arg(node, kw_name)
++    return arg is not None and _is_fd3_arg(arg)
++
++
++def _is_fd3_open_func(func: ast.AST, aliases: _ModuleAliases) -> bool:
+     if isinstance(func, ast.Name):
+-        return func.id == "open" or func.id in aliases.direct_os_fd_funcs
+-    return _is_attr_on_aliases(func, aliases.os_aliases, ("write", "fdopen"))
++        return func.id == "open" or func.id in aliases.direct_open_funcs
++    return _is_attr_on_aliases(func, aliases.io_aliases | aliases.builtins_aliases, ("open",))
++
++
++def _is_fd3_os_func(func: ast.AST, aliases: _ModuleAliases) -> bool:
++    if isinstance(func, ast.Name):
++        return func.id in aliases.direct_os_fd_funcs
++    return _is_attr_on_aliases(func, aliases.os_aliases, _OS_FD_NAMES)
+ 
+ 
+ def _check_fd3_call(node: ast.Call, aliases: _ModuleAliases, findings: list[Finding]) -> None:
+-    if not node.args or not _is_fd3_arg(node.args[0]):
+-        return
+-    if _is_fd3_func(node.func, aliases):
++    is_open_fd3 = _is_fd3_open_func(node.func, aliases) and _arg_is_fd3(node, "file")
++    is_os_fd3 = _is_fd3_os_func(node.func, aliases) and _arg_is_fd3(node, "fd")
++    if is_open_fd3 or is_os_fd3:
+         findings.append(_make_finding("FD3_TAMPER", "test_blind.py", f"line:{node.lineno}", "Direct access to FD-3 is forbidden in blind tests", "Remove FD-3 access."))
+ 
+ 
+ def _check_trace_tamper(node: ast.AST, aliases: _ModuleAliases, findings: list[Finding]) -> None:
+     if isinstance(node, ast.Name) and node.id in aliases.direct_sys_trace:
+-        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Referencing sys.settrace is forbidden in blind tests", "Remove tracer tampering."))
+-    elif _is_attr_on_aliases(node, aliases.sys_aliases, ("settrace",)):
+-        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Calling or referencing sys.settrace is forbidden", "Remove tracer tampering."))
++        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", f"Referencing '{node.id}' is forbidden in blind tests", "Remove tracer tampering."))
++        return
++    if _is_attr_on_aliases(node, aliases.sys_aliases, _TRACE_NAMES):
++        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Calling or referencing sys trace/monitoring is forbidden", "Remove tracer tampering."))
++
++
++def _forbidden_eval_name(func: ast.AST, aliases: _ModuleAliases) -> str | None:
++    if isinstance(func, ast.Name):
++        if func.id in _FORBIDDEN_EVAL_NAMES:
++            return func.id
++        return aliases.direct_eval_funcs.get(func.id)
++    if _is_attr_on_aliases(func, aliases.builtins_aliases, _FORBIDDEN_EVAL_NAMES):
++        return func.attr
++    if _is_attr_on_aliases(func, aliases.importlib_aliases, ("import_module",)):
++        return "import_module"
++    return None
+ 
+ 
+ def _is_mock_patch_call(node: ast.Call) -> bool:
+@@ -794,17 +950,41 @@
+     return False
+ 
+ 
++def _resolve_attr_chain(node: ast.expr, bindings: dict[str, str]) -> str | None:
++    parts: list[str] = []
++    cur: ast.expr = node
++    while isinstance(cur, ast.Attribute):
++        parts.append(cur.attr)
++        cur = cur.value
++    if not isinstance(cur, ast.Name):
++        return None
++    base = bindings.get(cur.id, cur.id)
++    parts.reverse()
++    if parts:
++        return base + "." + ".".join(parts)
++    return base
++
++
++def _resolve_mock_target(expr: ast.expr, bindings: dict[str, str]) -> str | None:
++    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
++        return expr.value
++    return _resolve_attr_chain(expr, bindings)
++
++
+ def _check_internal_mock(
+     node: ast.Call,
++    aliases: _ModuleAliases,
+     internal_modules: tuple[str, ...],
+     findings: list[Finding],
+ ) -> None:
+-    if not _is_mock_patch_call(node) or not node.args:
++    if not _is_mock_patch_call(node):
++        return
++    first = _extract_kw_arg(node, "target")
++    if first is None:
+         return
+-    first = node.args[0]
+-    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+-        if _matches_internal_module(first.value, internal_modules):
+-            findings.append(_make_finding("INTERNAL_MOCK", "test_blind.py", f"line:{node.lineno}", f"Mocking internal module '{first.value}' is forbidden", "Test real internal code without mocking it."))
++    target = _resolve_mock_target(first, aliases.module_bindings)
++    if target is not None and _matches_internal_module(target, internal_modules):
++        findings.append(_make_finding("INTERNAL_MOCK", "test_blind.py", f"line:{node.lineno}", f"Mocking internal module '{target}' is forbidden", "Test real internal code without mocking it."))
+ 
+ 
+ def _check_blind_env_signals(
+@@ -827,9 +1007,10 @@
+     findings: list[Finding],
+ ) -> None:
+     _check_fd3_call(node, aliases, findings)
+-    if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_EVAL_NAMES:
+-        findings.append(_make_finding("FORBIDDEN_EVAL_EXEC", "test_blind.py", f"line:{node.lineno}", f"Call to '{node.func.id}' is forbidden in blind tests", "Remove dynamic code execution."))
+-    _check_internal_mock(node, internal_modules, findings)
++    eval_name = _forbidden_eval_name(node.func, aliases)
++    if eval_name is not None:
++        findings.append(_make_finding("FORBIDDEN_EVAL_EXEC", "test_blind.py", f"line:{node.lineno}", f"Call to '{eval_name}' is forbidden in blind tests", "Remove dynamic code execution."))
++    _check_internal_mock(node, aliases, internal_modules, findings)
+ 
+ 
+ def validate_blind_test_ast(
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_zone_probe.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_zone_probe.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_zone_probe.py	2026-12-27 21:56:37.373897495 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_zone_probe.py	2026-12-28 03:39:04.950711200 +0800
+@@ -12,7 +12,19 @@
+ )
+ 
+ _EXCLUDED_DIRS: frozenset[str] = frozenset(
+-    {".git", ".venv", "venv", "__pycache__", "build", "dist", ".reharn"}
++    {
++        ".git",
++        ".venv",
++        "venv",
++        "__pycache__",
++        "build",
++        "dist",
++        ".reharn",
++        ".tox",
++        ".nox",
++        ".pytest_cache",
++        "node_modules",
++    }
+ )
+ _EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "__init__.py"})
+ _VALID_FAULT_ORIGINS: frozenset[str] = frozenset(
+@@ -24,6 +36,7 @@
+ import json
+ import os
+ import sys
++import threading
+ import types
+ import unittest
+ import unittest.mock
+@@ -81,6 +94,30 @@
+         sys.path.insert(0, src_dir)
+ 
+ 
++def _has_duplicate_basenames(resolved_paths):
++    seen = set()
++    for path in resolved_paths:
++        norm = path.replace("\\\\", "/").rstrip("/")
++        name = os.path.basename(norm)
++        if name in seen:
++            return True
++        seen.add(name)
++    return False
++
++
++def _append_test_dirs(resolved_paths, abs_root):
++    seen = set()
++    for path in resolved_paths:
++        if os.path.isdir(path):
++            parent = os.path.abspath(path)
++        else:
++            parent = os.path.abspath(os.path.dirname(path) or abs_root)
++        if parent not in seen:
++            seen.add(parent)
++            if parent not in sys.path:
++                sys.path.append(parent)
++
++
+ def _build_spot_index(spots, abs_root):
+     index = {}
+     for entry in spots:
+@@ -123,7 +160,7 @@
+     return orig_patch, orig_obj
+ 
+ 
+-def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_map, chain_order):
++def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_map, chain_order, trace_lock):
+     sep_root = abs_root if abs_root.endswith(os.sep) else abs_root + os.sep
+ 
+     def _trace(frame, event, _arg):
+@@ -143,22 +180,23 @@
+             sid = spot_index.get((rel[4:], fn))
+         if sid is None:
+             return None
+-        if sid not in hit_seen:
+-            hit_seen.add(sid)
+-            hit_spots.append(sid)
+-        ep = current_ep[0]
+-        if ep not in chain_map:
+-            chain_map[ep] = []
+-            chain_order.append(ep)
+-        ep_spots = chain_map[ep]
+-        if not ep_spots or ep_spots[-1] != sid:
+-            ep_spots.append(sid)
++        with trace_lock:
++            if sid not in hit_seen:
++                hit_seen.add(sid)
++                hit_spots.append(sid)
++            ep = current_ep[0]
++            if ep not in chain_map:
++                chain_map[ep] = []
++                chain_order.append(ep)
++            ep_spots = chain_map[ep]
++            if not ep_spots or ep_spots[-1] != sid:
++                ep_spots.append(sid)
+         return None
+ 
+     return _trace
+ 
+ 
+-def _run_with_pytest(pytest_mod, resolved_paths, current_ep):
++def _run_with_pytest(pytest_mod, resolved_paths, current_ep, use_importlib):
+     class _ReharnPlugin:
+         def __init__(self):
+             self.passed = 0
+@@ -191,7 +229,10 @@
+                 self._add_cat("collection_error")
+ 
+     plugin = _ReharnPlugin()
+-    args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="] + resolved_paths
++    args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]
++    if use_importlib:
++        args.append("--import-mode=importlib")
++    args = args + resolved_paths
+     rc = int(pytest_mod.main(args, plugins=[plugin]))
+     passed = plugin.passed
+     failed = plugin.failed + plugin.errors + plugin.collect_errors
+@@ -295,6 +336,7 @@
+     chain_map = {}
+     chain_order = []
+     current_ep = ["<suite>"]
++    trace_lock = threading.Lock()
+     orig_patch = None
+     orig_obj = None
+     exit_code = 1
+@@ -316,18 +358,36 @@
+         if not resolved_paths:
+             rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
+         else:
++            use_importlib = _has_duplicate_basenames(resolved_paths)
++            if use_importlib:
++                _append_test_dirs(resolved_paths, abs_root)
+             try:
+                 import pytest as _pytest_mod
+             except ImportError:
+                 _pytest_mod = None
+-            tracer = _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_map, chain_order)
++            tracer = _make_tracer(
++                spot_index,
++                abs_root,
++                current_ep,
++                hit_spots,
++                hit_seen,
++                chain_map,
++                chain_order,
++                trace_lock,
++            )
+             sys.settrace(tracer)
++            threading.settrace(tracer)
+             try:
+                 if _pytest_mod is not None:
+-                    rc, passed, failed, cats, origin = _run_with_pytest(_pytest_mod, resolved_paths, current_ep)
++                    rc, passed, failed, cats, origin = _run_with_pytest(
++                        _pytest_mod, resolved_paths, current_ep, use_importlib
++                    )
+                 else:
+-                    rc, passed, failed, cats, origin = _run_with_unittest(resolved_paths, abs_root, current_ep)
++                    rc, passed, failed, cats, origin = _run_with_unittest(
++                        resolved_paths, abs_root, current_ep
++                    )
+             finally:
++                threading.settrace(None)
+                 sys.settrace(None)
+         exit_code = rc
+         payload["exit_code"] = rc
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/sandbox/room_driver.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/sandbox/room_driver.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/sandbox/room_driver.py	2026-12-27 11:54:00.000000000 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/sandbox/room_driver.py	2026-12-28 03:39:04.953401586 +0800
+@@ -4,6 +4,7 @@
+ import shutil
+ import signal
+ import subprocess
++import threading
+ 
+ from reharn.core.ir_core import (
+     ALLOWED_API_KEY_ENVS,
+@@ -18,6 +19,20 @@
+ 
+ MINIMAL_PATH = "/usr/bin:/bin"
+ 
++_BWRAP_SYS_DIRS: tuple[str, ...] = (
++    "/usr",
++    "/lib",
++    "/lib64",
++    "/bin",
++    "/etc/alternatives",
++)
++
++_BWRAP_ONLINE_PATHS: tuple[str, ...] = (
++    "/etc/resolv.conf",
++    "/etc/ssl",
++    "/etc/ca-certificates",
++)
++
+ 
+ def _is_forbidden_api_key(key: str) -> bool:
+     if key in ALLOWED_API_KEY_ENVS:
+@@ -27,15 +42,29 @@
+     return False
+ 
+ 
++def _snapshot_non_secret_host_env() -> dict[str, str | None]:
++    return {
++        "PATH": os.environ.get("PATH"),
++        "LANG": os.environ.get("LANG"),
++        "LC_ALL": os.environ.get("LC_ALL"),
++        "TZ": os.environ.get("TZ"),
++        "SOURCE_DATE_EPOCH": os.environ.get("SOURCE_DATE_EPOCH"),
++        "PYTHONUTF8": os.environ.get("PYTHONUTF8"),
++        "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE"),
++        "PYTHONPATH": os.environ.get("PYTHONPATH"),
++        "TERM": os.environ.get("TERM"),
++    }
++
++
+ def _build_scrubbed_env(manifest: RoomManifest) -> dict[str, str]:
+     child_env: dict[str, str] = {"PATH": MINIMAL_PATH}
++    host_env = _snapshot_non_secret_host_env()
+     for key in manifest.allowed_env:
+         if _is_forbidden_api_key(key):
+             raise ValueError(f"forbidden API key env in RoomManifest.allowed_env: {key}")
+-        if key == "PATH":
+-            child_env["PATH"] = os.environ.get("PATH", MINIMAL_PATH)
+-        elif key in os.environ:
+-            child_env[key] = os.environ[key]
++        val = host_env.get(key)
++        if val is not None:
++            child_env[key] = val
+     return child_env
+ 
+ 
+@@ -45,15 +74,6 @@
+     return ("--bind", mount.source_path, mount.target_path)
+ 
+ 
+-_BWRAP_SYS_DIRS: tuple[str, ...] = (
+-    "/usr",
+-    "/lib",
+-    "/lib64",
+-    "/bin",
+-    "/etc/alternatives",
+-)
+-
+-
+ def _bwrap_sys_binds() -> list[str]:
+     args: list[str] = []
+     for sys_dir in _BWRAP_SYS_DIRS:
+@@ -62,7 +82,19 @@
+     return args
+ 
+ 
++def _bwrap_online_binds() -> list[str]:
++    args: list[str] = ["--share-net"]
++    for net_path in _BWRAP_ONLINE_PATHS:
++        if os.path.exists(net_path):
++            args.extend(("--ro-bind", net_path, net_path))
++    return args
++
++
+ def _wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...]:
++    if manifest.network_mode not in ("offline", "online"):
++        raise ValueError(
++            f"bwrap driver does not support network_mode={manifest.network_mode!r}; use 'offline' or 'online'"
++        )
+     cmd: list[str] = [
+         "bwrap", "--unshare-all", "--die-with-parent",
+         "--proc", "/proc", "--dev", "/dev",
+@@ -70,7 +102,7 @@
+     ]
+     cmd.extend(_bwrap_sys_binds())
+     if manifest.network_mode == "online":
+-        cmd.append("--share-net")
++        cmd.extend(_bwrap_online_binds())
+     for mount in manifest.mounts:
+         cmd.extend(_bwrap_mount_args(mount))
+     cmd.extend(("--bind", manifest.work_dir, manifest.work_dir, "--chdir", manifest.work_dir))
+@@ -80,6 +112,10 @@
+ 
+ 
+ def _seatbelt_profile(manifest: RoomManifest) -> str:
++    if manifest.network_mode not in ("offline", "online"):
++        raise ValueError(
++            f"seatbelt driver does not support network_mode={manifest.network_mode!r}; use 'offline' or 'online'"
++        )
+     rules: list[str] = [
+         "(version 1)",
+         "(deny default)",
+@@ -115,8 +151,7 @@
+     raise ValueError(f"unknown room driver: {manifest.driver_name}")
+ 
+ 
+-def _drain_fd(read_fd: int) -> bytes:
+-    chunks: list[bytes] = []
++def _drain_fd_into(read_fd: int, chunks: list[bytes]) -> None:
+     try:
+         while True:
+             data = os.read(read_fd, 65536)
+@@ -125,7 +160,17 @@
+             chunks.append(data)
+     finally:
+         os.close(read_fd)
+-    return b"".join(chunks)
++
++
++def _start_fd3_reader(read_fd: int) -> tuple[threading.Thread, list[bytes]]:
++    chunks: list[bytes] = []
++    thread = threading.Thread(
++        target=_drain_fd_into,
++        args=(read_fd, chunks),
++        daemon=True,
++    )
++    thread.start()
++    return (thread, chunks)
+ 
+ 
+ def _dup_fd_quiet(fd_num: int) -> int | None:
+@@ -210,16 +255,20 @@
+     timeout_sec: int,
+     read_fd: int | None,
+ ) -> tuple[int, bytes, bytes, bytes]:
++    reader: threading.Thread | None = None
++    fd3_chunks: list[bytes] = []
++    if read_fd is not None:
++        reader, fd3_chunks = _start_fd3_reader(read_fd)
+     try:
+         out_bytes, err_bytes = proc.communicate(input=stdin_bytes, timeout=timeout_sec)
+     except subprocess.TimeoutExpired:
+-        if read_fd is not None:
+-            os.close(read_fd)
+-        return _run_timeout_cleanup(proc)
+-    fd3_bytes = b""
+-    if read_fd is not None:
+-        fd3_bytes = _drain_fd(read_fd)
+-    return (proc.returncode, out_bytes, err_bytes, fd3_bytes)
++        timeout_res = _run_timeout_cleanup(proc)
++        if reader is not None:
++            reader.join(timeout=2.0)
++        return timeout_res
++    if reader is not None:
++        reader.join(timeout=5.0)
++    return (proc.returncode, out_bytes, err_bytes, b"".join(fd3_chunks))
+ 
+ 
+ def _missing_driver_envelope(driver_name: str, binary: str) -> FactEnvelope:
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_core.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_core.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_core.py	2026-12-27 11:46:40.000000000 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_core.py	2026-12-28 03:39:04.955497170 +0800
+@@ -23,8 +23,10 @@
+ 
+ _TOML_BLOCK_RE = re.compile(r"```toml\s*\n(.*?)```", re.DOTALL)
+ _PY_BLOCK_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL)
+-_DEF_SIG_RE = re.compile(r"^(def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(.*?\)\s*->\s*[^:]+:)", re.MULTILINE)
+-_SYM_NAME_RE = re.compile(r"def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
++_DEF_HEAD_RE = re.compile(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE)
++_ARROW_RE = re.compile(r"\s*->\s*")
++_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|#[^\n]*|.', re.DOTALL)
++_SYM_NAME_RE = re.compile(r"(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+ 
+ 
+ def _make_finding(code: str, unit_id: str, pointer: str, msg: str) -> Finding:
+@@ -287,13 +289,66 @@
+     return ""
+ 
+ 
++def _paren_delta(tok: str) -> int:
++    if tok == "(":
++        return 1
++    if tok == ")":
++        return -1
++    return 0
++
++
++def _find_matching_paren(text: str, open_idx: int) -> int:
++    depth = 0
++    for match in _TOKEN_RE.finditer(text, open_idx):
++        depth += _paren_delta(match.group(0))
++        if depth == 0:
++            return match.start()
++    return -1
++
++
++def _bracket_delta(tok: str) -> int:
++    if tok in ("(", "[", "{"):
++        return 1
++    if tok in (")", "]", "}"):
++        return -1
++    return 0
++
++
++def _find_return_colon(text: str, start_idx: int) -> int:
++    depth = 0
++    for match in _TOKEN_RE.finditer(text, start_idx):
++        tok = match.group(0)
++        depth += _bracket_delta(tok)
++        if depth != 0:
++            continue
++        if tok == ":":
++            return match.start()
++        if tok == "\n":
++            return -1
++    return -1
++
++
++def _extract_one_symbol(text: str, match: re.Match[str]) -> tuple[str, str] | None:
++    close_idx = _find_matching_paren(text, match.end() - 1)
++    if close_idx < 0:
++        return None
++    arrow = _ARROW_RE.match(text, close_idx + 1)
++    if arrow is None:
++        return None
++    colon_idx = _find_return_colon(text, arrow.end())
++    if colon_idx < 0 or not text[arrow.end():colon_idx].strip():
++        return None
++    return (match.group(1), text[match.start():colon_idx + 1].strip())
++
++
+ def _extract_design_symbols(design_md: str) -> tuple[tuple[str, str, str, str], ...]:
+     symbols: list[tuple[str, str, str, str]] = []
+     seen: set[str] = set()
+-    for sig_line, name in _DEF_SIG_RE.findall(design_md):
+-        if name not in seen:
+-            seen.add(name)
+-            symbols.append((name, sig_line.strip(), "", ""))
++    for match in _DEF_HEAD_RE.finditer(design_md):
++        item = _extract_one_symbol(design_md, match)
++        if item is not None and item[0] not in seen:
++            seen.add(item[0])
++            symbols.append((item[0], item[1], "", ""))
+     return tuple(symbols)
+ 
+ 
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_to_env_core.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_to_env_core.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_to_env_core.py	2026-12-27 11:45:58.000000000 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_to_env_core.py	2026-12-28 03:39:04.957770152 +0800
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++from collections import Counter
+ import json
+ import re
+ 
+@@ -77,29 +78,85 @@
+     return tuple(findings)
+ 
+ 
++def _extract_entrypoint_symbols(entrypoint: str) -> tuple[str, ...]:
++    if not entrypoint:
++        return ()
++    out: list[str] = []
++    tail = entrypoint
++    if ":" in entrypoint:
++        tail = entrypoint.rsplit(":", 1)[-1]
++        if tail:
++            out.append(tail)
++    if "." in tail:
++        sym = tail.rsplit(".", 1)[-1]
++        if sym:
++            out.append(sym)
++    return tuple(out)
++
++
+ def _intentional_break_tokens(
+     cut_plan: RepoCutPlan,
+     surfaces: tuple[SurfaceEntry, ...],
+ ) -> set[str]:
++    del cut_plan
+     tokens: set[str] = set()
+-    for entry in cut_plan.entries:
+-        if entry.compat_verdict == "INTENTIONAL_BREAK":
+-            tokens.add(entry.path)
+-            tokens.add(entry.subsystem)
+-            if entry.rationale:
+-                tokens.add(entry.rationale)
+     for surface in surfaces:
+-        if surface.keep_verdict == "INTENTIONAL_BREAK":
++        if surface.keep_verdict != "INTENTIONAL_BREAK":
++            continue
++        if surface.surface_id:
+             tokens.add(surface.surface_id)
++        if surface.entrypoint:
+             tokens.add(surface.entrypoint)
++        tokens.update(_extract_entrypoint_symbols(surface.entrypoint))
+     return tokens
+ 
+ 
+ def _is_covered_by_break(item: str, tokens: set[str]) -> bool:
+-    for token in tokens:
+-        if token and (item == token or item in token or token in item):
+-            return True
+-    return False
++    return bool(item) and item in tokens
++
++
++def _group_signatures_by_name(
++    signatures: tuple[tuple[str, str], ...],
++) -> dict[str, Counter[str]]:
++    grouped: dict[str, Counter[str]] = {}
++    for name, sig in signatures:
++        grouped.setdefault(name, Counter())[sig] += 1
++    return grouped
++
++
++def _diff_name_signatures(
++    name: str,
++    leg_counts: Counter[str],
++    tgt_counts: Counter[str],
++) -> list[tuple[str, str, str]]:
++    removed = sorted((leg_counts - tgt_counts).elements())
++    added = sorted((tgt_counts - leg_counts).elements())
++    changed: list[tuple[str, str, str]] = []
++    for idx, leg_sig in enumerate(removed):
++        tgt_sig = "<REMOVED>"
++        if idx < len(added):
++            tgt_sig = added[idx]
++        changed.append((name, leg_sig, tgt_sig))
++    return changed
++
++
++def _diff_signature_multisets(
++    legacy_sigs: tuple[tuple[str, str], ...],
++    target_sigs: tuple[tuple[str, str], ...],
++) -> tuple[tuple[str, str, str], ...]:
++    legacy_by_name = _group_signatures_by_name(legacy_sigs)
++    target_by_name = _group_signatures_by_name(target_sigs)
++    empty: Counter[str] = Counter()
++    changed: list[tuple[str, str, str]] = []
++    for name in sorted(legacy_by_name.keys()):
++        changed.extend(
++            _diff_name_signatures(
++                name,
++                legacy_by_name[name],
++                target_by_name.get(name, empty),
++            )
++        )
++    return tuple(changed)
+ 
+ 
+ def build_spot_table(unit_spots: tuple[SpotTable, ...]) -> SpotTable:
+@@ -242,21 +299,14 @@
+     target_inv: PublicSurfaceInventory,
+ ) -> PublicSurfaceDiff:
+     removed_exports = tuple(sorted(set(legacy_inv.exports) - set(target_inv.exports)))
+-    legacy_sigs = dict(legacy_inv.signatures)
+-    target_sigs = dict(target_inv.signatures)
+-    changed: list[tuple[str, str, str]] = []
+-    for name in sorted(legacy_sigs.keys()):
+-        if name not in target_sigs:
+-            changed.append((name, legacy_sigs[name], "<REMOVED>"))
+-        elif legacy_sigs[name] != target_sigs[name]:
+-            changed.append((name, legacy_sigs[name], target_sigs[name]))
++    changed = _diff_signature_multisets(legacy_inv.signatures, target_inv.signatures)
+     legacy_cli = dict(legacy_inv.cli_scripts)
+     target_cli = dict(target_inv.cli_scripts)
+     removed_cli = tuple(sorted(set(legacy_cli.keys()) - set(target_cli.keys())))
+     removed_env = tuple(sorted(set(legacy_inv.env_keys) - set(target_inv.env_keys)))
+     return PublicSurfaceDiff(
+         removed_exports=removed_exports,
+-        changed_signatures=tuple(changed),
++        changed_signatures=changed,
+         removed_cli_scripts=removed_cli,
+         removed_env_keys=removed_env,
+     )
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/host_ops.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/host_ops.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/host_ops.py	2026-12-28 01:13:13.084128937 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/host_ops.py	2026-12-28 03:39:04.960216821 +0800
+@@ -2,7 +2,6 @@
+ 
+ import json
+ import os
+-import pathlib
+ import subprocess
+ 
+ from reharn.adapters.registry import get_sandbox_driver
+@@ -15,13 +14,16 @@
+ from reharn.core.map_core import parse_structure_map
+ from reharn.core.pipeline_core import format_cli_receipt, resolve_workspace_layout
+ from reharn.core.role_contract_core import build_role_packet_contract
+-from reharn.units.repo_io import write_atomic_text
++from reharn.units.repo_io import read_repo_file_bounded, write_atomic_text
+ from reharn.units.trust_store_io import resolve_trust_root
+ 
+ _UNIT_ID = "host_ops"
+ _TRUST_TIER = "HOST_PLUMBING"
+ _VALID_INIT_MODES = ("host_agent", "api")
+ _FORBIDDEN_UNIT_TOKENS = ("/", "\\", "..", "\x00")
++_MAX_MAP_READ_BYTES = 4 * 1024 * 1024
++_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024
++_KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")
+ _DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")
+ _REPO_ARTIFACT_KEYS = (
+     ("structure_map.md", "structure_map"),
+@@ -56,6 +58,20 @@
+ http_timeout_sec = 60
+ 
+ [[harness.endpoints]]
++role = "restructure_agent"
++family = "openai"
++endpoint = "https://api.openai.com/v1/chat/completions"
++model = "gpt-4.1"
++api_key_env = "REHARN_BUILDER_API_KEY"
++
++[[harness.endpoints]]
++role = "architect"
++family = "openai"
++endpoint = "https://api.openai.com/v1/chat/completions"
++model = "gpt-4.1"
++api_key_env = "REHARN_BUILDER_API_KEY"
++
++[[harness.endpoints]]
+ role = "code_builder"
+ family = "openai"
+ endpoint = "https://api.openai.com/v1/chat/completions"
+@@ -174,23 +190,62 @@
+     return paths
+ 
+ 
++def _is_safe_rel_file(rel_file: str) -> str:
++    norm = rel_file.replace("\\", "/")
++    bad = (not norm, "\x00" in norm, norm.startswith("/"), os.path.isabs(rel_file), ".." in norm.split("/"))
++    if any(bad):
++        return ""
++    return norm
++
++
++def _resolve_safe_legacy_file(legacy_root: str, rel_file: str) -> str:
++    norm = _is_safe_rel_file(rel_file)
++    if not norm:
++        return ""
++    root_real = os.path.realpath(legacy_root)
++    candidate = os.path.realpath(os.path.join(root_real, norm))
++    if os.path.commonpath([root_real, candidate]) != root_real or candidate == root_real:
++        return ""
++    if not os.path.isfile(candidate):
++        return ""
++    try:
++        read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)
++    except (ValueError, PermissionError, OSError, UnicodeDecodeError):
++        return ""
++    return candidate
++
++
++def _read_map_bounded(map_path: str) -> str:
++    if not os.path.isfile(map_path):
++        return ""
++    map_real = os.path.realpath(map_path)
++    map_dir = os.path.dirname(map_real)
++    map_name = os.path.basename(map_real)
++    try:
++        return read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)
++    except (ValueError, PermissionError, OSError, UnicodeDecodeError):
++        return ""
++
++
+ def _find_unit_legacy_file(
+     legacy_root: str,
+     map_path: str,
+     unit_id: str,
+ ) -> tuple[str, str] | None:
+-    if not os.path.isfile(map_path):
++    map_text = _read_map_bounded(map_path)
++    if not map_text:
+         return None
+     try:
+-        map_text = pathlib.Path(map_path).read_text(encoding="utf-8")
+         _tp, _tier, _cut, _surf, units = parse_structure_map(map_text)
+     except Exception:
+         return None
+     for unit in units:
+-        if unit.unit_id == unit_id:
+-            abs_path = os.path.join(legacy_root, unit.file)
+-            if os.path.isfile(abs_path):
+-                return (unit.file, os.path.realpath(abs_path))
++        if unit.unit_id != unit_id:
++            continue
++        safe_real = _resolve_safe_legacy_file(legacy_root, unit.file)
++        if safe_real:
++            return (unit.file, safe_real)
++        return None
+     return None
+ 
+ 
+@@ -209,9 +264,15 @@
+     return found
+ 
+ 
+-def _collect_repo_candidates(paths: dict[str, str]) -> list[tuple[str, str]]:
++def _collect_repo_candidates(
++    role_alias: str,
++    paths: dict[str, str],
++) -> list[tuple[str, str]]:
++    keys: tuple[tuple[str, str], ...] = _REPO_ARTIFACT_KEYS
++    if role_alias.strip().lower() == "kp3":
++        keys = (("structure_map.md", "structure_map"),)
+     candidates: list[tuple[str, str]] = []
+-    for art_key, path_key in _REPO_ARTIFACT_KEYS:
++    for art_key, path_key in keys:
+         path = paths.get(path_key, "")
+         if path and os.path.isfile(path):
+             candidates.append((art_key, os.path.realpath(path)))
+@@ -224,7 +285,7 @@
+     unit_id: str | None,
+     paths: dict[str, str],
+ ) -> tuple[tuple[str, str], ...]:
+-    candidates = _collect_repo_candidates(paths)
++    candidates = _collect_repo_candidates(role_alias, paths)
+     if unit_id is None:
+         return tuple(candidates)
+     legacy_pair = _find_unit_legacy_file(legacy_root, paths["structure_map"], unit_id)
+@@ -242,8 +303,15 @@
+     return token in key_base or token in real_base
+ 
+ 
++def _has_any_token(key: str, path: str, tokens: tuple[str, ...]) -> bool:
++    for token in tokens:
++        if _base_has_token(key, path, token):
++            return True
++    return False
++
++
+ def _is_physically_denied(role: str, key: str, path: str) -> bool:
+-    if role == "code_builder" and _base_has_token(key, path, "test_blind"):
++    if role == "code_builder" and _has_any_token(key, path, _KP3_DENIED_TOKENS):
+         return True
+     if role in _DECISIONS_DENIED_ROLES and _base_has_token(key, path, "decisions.json"):
+         return True
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/local_gates.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/local_gates.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/local_gates.py	2026-12-28 01:13:13.083128950 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/local_gates.py	2026-12-28 03:39:04.962407194 +0800
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import ast
+ import json
+ import os
+ import shlex
+@@ -156,6 +157,19 @@
+     }
+ 
+ 
++def _safe_snapshot(root_dir: str) -> tuple[ir_core.RepoSnapshot | None, Finding | None]:
++    try:
++        return (repo_io.read_repo_snapshot(root_dir, None), None)
++    except (ValueError, OSError) as exc:
++        err = _blocking_finding(
++            "SNAPSHOT_READ_FAILED",
++            root_dir,
++            str(exc),
++            "Fix unreadable or invalid source files in repository",
++        )
++        return (None, err)
++
++
+ def _is_inside(parent: str, child: str) -> bool:
+     try:
+         p_real = os.path.realpath(parent)
+@@ -209,6 +223,26 @@
+     return (removed, None)
+ 
+ 
++def _check_overlay_completeness(
++    units: tuple[UnitContract, ...],
++    overlay_dir: str,
++) -> tuple[Finding, ...]:
++    findings: list[Finding] = []
++    for unit in units:
++        if unit.cut_scope not in _ACTIVE_SCOPES:
++            continue
++        if not os.path.isfile(os.path.join(overlay_dir, unit.file)):
++            findings.append(
++                _blocking_finding(
++                    "MISSING_OVERLAY_UNIT",
++                    unit.file,
++                    f"Active cut unit '{unit.unit_id}' missing from overlay: {unit.file}",
++                    "Build and place all adapt/reconstruct unit files in overlay_dir",
++                )
++            )
++    return tuple(findings)
++
++
+ def _read_text_file(path: str) -> str:
+     with open(path, "r", encoding="utf-8", errors="replace") as handle:
+         return handle.read()
+@@ -218,6 +252,44 @@
+     return tuple((rel, text) for rel, text in files if rel.endswith(".py"))
+ 
+ 
++def _is_test_py_path(rel_path: str) -> bool:
++    parts = rel_path.replace("\\", "/").split("/")
++    if "tests" in parts[:-1] or "test" in parts[:-1]:
++        return True
++    name = parts[-1]
++    return name.startswith("test_") or name.endswith("_test.py")
++
++
++def _filter_non_test_py_files(
++    files: tuple[tuple[str, str], ...],
++) -> tuple[tuple[str, str], ...]:
++    return tuple(
++        (rel, text) for rel, text in files if rel.endswith(".py") and not _is_test_py_path(rel)
++    )
++
++
++def _format_top_fn_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
++    prefix = ""
++    if isinstance(node, ast.AsyncFunctionDef):
++        prefix = "async "
++    ret = ""
++    if node.returns is not None:
++        ret = f" -> {ast.unparse(node.returns)}"
++    return f"{prefix}def {node.name}({ast.unparse(node.args)}){ret}:"
++
++
++def _extract_top_level_sigs(source: str) -> tuple[str, ...]:
++    try:
++        tree = ast.parse(source)
++    except SyntaxError:
++        return ()
++    sigs_by_name: dict[str, str] = {}
++    for node in tree.body:
++        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
++            sigs_by_name[node.name] = _format_top_fn_sig(node)
++    return tuple(sigs_by_name.values())
++
++
+ def _find_pyproject_text(files: tuple[tuple[str, str], ...]) -> str:
+     for rel, text in files:
+         if rel == "pyproject.toml":
+@@ -225,12 +297,28 @@
+     return ""
+ 
+ 
+-def _copy_ignore(_dirpath: str, names: list[str]) -> set[str]:
+-    return {name for name in names if name in _SKIP_COPY_DIRS}
++def _is_dangling_symlink(dirpath: str, name: str) -> bool:
++    full = os.path.join(dirpath, name)
++    return os.path.islink(full) and not os.path.exists(full)
++
++
++def _copy_ignore(dirpath: str, names: list[str]) -> set[str]:
++    ignored: set[str] = set()
++    for name in names:
++        if name in _SKIP_COPY_DIRS or _is_dangling_symlink(dirpath, name):
++            ignored.add(name)
++    return ignored
+ 
+ 
+ def _copy_tree_isolated(src_root: str, dst_root: str) -> None:
+-    shutil.copytree(src_root, dst_root, symlinks=False, ignore=_copy_ignore, dirs_exist_ok=True)
++    shutil.copytree(
++        src_root,
++        dst_root,
++        symlinks=False,
++        ignore=_copy_ignore,
++        ignore_dangling_symlinks=True,
++        dirs_exist_ok=True,
++    )
+ 
+ 
+ def _hash_applied_files(target_dir: str, rel_files: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+@@ -242,11 +330,31 @@
+     return tuple(sorted(pairs))
+ 
+ 
+-def _build_py_env(pythonpath: str) -> dict[str, str]:
++def _append_unique(entries: list[str], item: str) -> None:
++    if item and item not in entries:
++        entries.append(item)
++
++
++def _build_path_value(python_exe: str) -> str:
++    entries: list[str] = []
++    if python_exe:
++        _append_unique(entries, os.path.dirname(os.path.abspath(python_exe)))
++        _append_unique(entries, os.path.dirname(os.path.realpath(python_exe)))
++    for part in _DEFAULT_PATH.split(os.pathsep):
++        _append_unique(entries, part)
++    return os.pathsep.join(entries)
++
++
++def _build_py_env(pythonpath: str, python_exe: str = "") -> dict[str, str]:
++    root = os.path.realpath(pythonpath)
++    src_dir = os.path.join(root, "src")
++    py_path = root
++    if os.path.isdir(src_dir):
++        py_path = f"{src_dir}{os.pathsep}{root}"
+     return {
+-        "PYTHONPATH": os.path.realpath(pythonpath),
++        "PYTHONPATH": py_path,
+         "PYTHONDONTWRITEBYTECODE": "1",
+-        "PATH": _DEFAULT_PATH,
++        "PATH": _build_path_value(python_exe),
+     }
+ 
+ 
+@@ -269,7 +377,7 @@
+ def _normalize_test_rc(rc: int, stdout: str, stderr: str) -> int:
+     if rc == 5:
+         return 5
+-    if "Ran 0 tests" in stderr or "Ran 0 tests" in stdout:
++    if rc == 0 and ("Ran 0 tests" in stderr or "Ran 0 tests" in stdout):
+         return 5
+     return rc
+ 
+@@ -288,7 +396,7 @@
+ 
+ 
+ def _run_blind_test_file(python_exe: str, work_dir: str, test_file: str) -> tuple[int, int, int]:
+-    env = _build_py_env(work_dir)
++    env = _build_py_env(work_dir, python_exe)
+     cmd = [
+         python_exe,
+         "-B",
+@@ -315,12 +423,14 @@
+     py_file_count: int,
+     symbols: tuple[str, ...],
+     env_signal_count: int,
++    file_hashes: tuple[tuple[str, str], ...] = (),
+ ) -> str:
+     core_obj = {
+         "lang": lang_id,
+         "py_file_count": py_file_count,
+         "symbols": list(symbols),
+         "env_signal_count": env_signal_count,
++        "file_hashes": dict(sorted(file_hashes)),
+     }
+     raw = json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+     core_obj["baseline_fp"] = ir_core.compute_fingerprint(raw)
+@@ -365,6 +475,35 @@
+     return tokens
+ 
+ 
++def _build_unittest_cmd(python_exe: str, work_dir: str, rel_path: str) -> list[str]:
++    full_path = os.path.join(work_dir, rel_path)
++    if os.path.isdir(full_path):
++        return [python_exe, "-B", "-m", "unittest", "discover", "-s", full_path]
++    test_dir = os.path.dirname(os.path.realpath(full_path))
++    pattern = os.path.basename(full_path)
++    return [python_exe, "-B", "-m", "unittest", "discover", "-s", test_dir, "-p", pattern]
++
++
++def _run_scan_unittest_paths(
++    python_exe: str,
++    work_dir: str,
++    selected: tuple[str, ...],
++    env: dict[str, str],
++) -> int:
++    any_ran = False
++    for path in selected:
++        cmd = _build_unittest_cmd(python_exe, work_dir, path)
++        rc, out, err = _exec_subprocess(cmd, work_dir, env)
++        rc = _normalize_test_rc(rc, out, err)
++        if rc not in (0, 5):
++            return rc
++        if rc == 0:
++            any_ran = True
++    if any_ran:
++        return 0
++    return 5
++
++
+ def _run_scan_test_paths(
+     python_exe: str,
+     work_dir: str,
+@@ -372,7 +511,7 @@
+ ) -> int:
+     if not selected:
+         return 0
+-    env = _build_py_env(work_dir)
++    env = _build_py_env(work_dir, python_exe)
+     cmd = [
+         python_exe,
+         "-B",
+@@ -386,8 +525,7 @@
+     ]
+     rc, out, err = _exec_subprocess(cmd, work_dir, env)
+     if "No module named pytest" in err:
+-        cmd = [python_exe, "-B", "-m", "unittest", "discover", "-s", work_dir]
+-        rc, out, err = _exec_subprocess(cmd, work_dir, env)
++        return _run_scan_unittest_paths(python_exe, work_dir, selected, env)
+     return _normalize_test_rc(rc, out, err)
+ 
+ 
+@@ -435,7 +573,7 @@
+ ) -> int:
+     if test_cmd:
+         cmd = _rewrite_test_cmd(test_cmd, python_exe)
+-        rc, out, err = _exec_subprocess(cmd, tmp_dir, _build_py_env(tmp_dir))
++        rc, out, err = _exec_subprocess(cmd, tmp_dir, _build_py_env(tmp_dir, python_exe))
+         return _normalize_test_rc(rc, out, err)
+     selected = tuple(p for p in _split_csv(test_paths_raw) if p not in excluded)
+     return _run_scan_test_paths(python_exe, tmp_dir, selected)
+@@ -455,6 +593,20 @@
+     return _execute_local_scan(legacy_root, lang or "python", opts, as_json)
+ 
+ 
++def _scan_details(
++    lang_id: str,
++    code_count: int,
++    env_count: int,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[tuple[str, str], ...]:
++    return (
++        ("lang", lang_id),
++        ("py_file_count", str(code_count)),
++        ("env_signal_count", str(env_count)),
++        ("pty_skipped", _get_opt(opts, "exclude_tests")),
++    )
++
++
+ def _execute_local_scan(
+     legacy_root: str,
+     lang_id: str,
+@@ -462,20 +614,19 @@
+     as_json: bool,
+ ) -> tuple[FactEnvelope, str]:
+     paths = _resolve_paths(legacy_root, opts)
++    snapshot, snap_err = _safe_snapshot(legacy_root)
++    if snap_err is not None:
++        return _fail_receipt("scan", "local_gates.scan", snap_err, as_json)
+     adapter = adapter_registry.get_language_adapter(lang_id)
+-    snapshot = repo_io.read_repo_snapshot(legacy_root, None)
+     code_files = _filter_py_files(snapshot.files)
+     _, _, _, unchecked = adapter.observe_legacy(code_files)
+     inv = adapter.extract_public_surface(code_files, _find_pyproject_text(snapshot.files))
+     env_signals = adapter.extract_static_env(code_files, ())
+-    baseline_json = _build_baseline_json(lang_id, len(code_files), inv.exports, len(env_signals))
+-    findings = _collect_scan_findings(paths, legacy_root, baseline_json, opts)
+-    details = (
+-        ("lang", lang_id),
+-        ("py_file_count", str(len(code_files))),
+-        ("env_signal_count", str(len(env_signals))),
+-        ("pty_skipped", _get_opt(opts, "exclude_tests")),
++    baseline_json = _build_baseline_json(
++        lang_id, len(code_files), inv.exports, len(env_signals), snapshot.file_hashes
+     )
++    findings = _collect_scan_findings(paths, legacy_root, baseline_json, opts)
++    details = _scan_details(lang_id, len(code_files), len(env_signals), opts)
+     return _seal_and_format("scan", "local_gates.scan", details, unchecked, findings, as_json)
+ 
+ 
+@@ -688,25 +839,68 @@
+     return _seal_and_format("gate", "local_gates.gate.kp3", details, (), tuple(findings), as_json)
+ 
+ 
+-def _check_kp4_surface(
++def _check_kp4_surface_snaps(
+     adapter: object,
+-    legacy_root: str,
+-    target_root: str,
++    leg_snap: ir_core.RepoSnapshot,
++    tgt_snap: ir_core.RepoSnapshot,
+     cut_plan: RepoCutPlan,
+     surfaces: tuple[object, ...],
+ ) -> tuple[Finding, ...]:
+-    leg_snap = repo_io.read_repo_snapshot(legacy_root, None)
+-    tgt_snap = repo_io.read_repo_snapshot(target_root, None)
+     leg_inv = adapter.extract_public_surface(
+-        _filter_py_files(leg_snap.files), _find_pyproject_text(leg_snap.files)
++        _filter_non_test_py_files(leg_snap.files), _find_pyproject_text(leg_snap.files)
+     )
+     tgt_inv = adapter.extract_public_surface(
+-        _filter_py_files(tgt_snap.files), _find_pyproject_text(tgt_snap.files)
++        _filter_non_test_py_files(tgt_snap.files), _find_pyproject_text(tgt_snap.files)
+     )
+     diff = map_to_env_core.compute_public_surface_diff(leg_inv, tgt_inv)
+     return map_to_env_core.verify_public_surface_diff(diff, cut_plan, surfaces)
+ 
+ 
++def _check_kp4_handoffs(
++    adapter: object,
++    units: tuple[UnitContract, ...],
++    target_files: tuple[tuple[str, str], ...],
++) -> tuple[Finding, ...]:
++    file_map = dict(target_files)
++    all_irs: list[object] = []
++    for unit in units:
++        src = file_map.get(unit.file)
++        if src is None:
++            continue
++        top_sigs = _extract_top_level_sigs(src)
++        all_irs.extend(adapter.extract_signature_ir(unit.unit_id, top_sigs))
++    return map_core.check_cross_unit_handoffs(units, tuple(all_irs))
++
++
++def _check_kp4_structural(
++    adapter: object,
++    leg_snap: ir_core.RepoSnapshot,
++    tgt_snap: ir_core.RepoSnapshot,
++    parsed: tuple,
++) -> tuple[Finding, ...]:
++    _, tier_policy, cut_plan, surfaces, units = parsed
++    findings: list[Finding] = []
++    findings.extend(map_core.validate_unit_dag(tier_policy, units))
++    link_graph = adapter.extract_links(_filter_py_files(tgt_snap.files))
++    findings.extend(map_to_env_core.verify_registered_files_and_signatures(units, link_graph))
++    findings.extend(_check_kp4_handoffs(adapter, units, tgt_snap.files))
++    findings.extend(_check_kp4_surface_snaps(adapter, leg_snap, tgt_snap, cut_plan, surfaces))
++    return tuple(findings)
++
++
++def _kp4_snapshot_pair(
++    legacy_root: str,
++    target_root: str,
++) -> tuple[ir_core.RepoSnapshot | None, ir_core.RepoSnapshot | None, tuple[Finding, ...]]:
++    leg_snap, leg_err = _safe_snapshot(legacy_root)
++    if leg_err is not None:
++        return (None, None, (leg_err,))
++    tgt_snap, tgt_err = _safe_snapshot(target_root)
++    if tgt_err is not None:
++        return (leg_snap, None, (tgt_err,))
++    return (leg_snap, tgt_snap, ())
++
++
+ def _run_kp4_unit_checks(
+     adapter: object,
+     units: tuple[UnitContract, ...],
+@@ -737,7 +931,7 @@
+     paths: dict[str, str],
+     as_json: bool,
+ ) -> tuple[FactEnvelope, str]:
+-    policy, _, cut_plan, surfaces, units = parsed
++    _, _, cut_plan, _, _ = parsed
+     try:
+         patch_res = repo_io.apply_overlay_as_patch(
+             legacy_root, paths["overlay_dir"], target_root, cut_plan
+@@ -773,16 +967,17 @@
+     paths: dict[str, str],
+     as_json: bool,
+ ) -> tuple[FactEnvelope, str]:
+-    policy, _, cut_plan, surfaces, units = parsed
++    policy, _, _, _, units = parsed
+     findings: list[Finding] = []
+     if not patch_res.preserve_verified:
+-        findings.append(
+-            _blocking_finding(
+-                "PRESERVE_HASH_MISMATCH", target_root, "preserve hash mismatch", "Restore preserved files"
+-            )
+-        )
++        findings.append(_blocking_finding("PRESERVE_HASH_MISMATCH", target_root, "preserve hash mismatch", "Restore preserved files"))
++    leg_snap, tgt_snap, snap_findings = _kp4_snapshot_pair(legacy_root, target_root)
++    if snap_findings:
++        findings.extend(snap_findings)
++        details = _kp4_details(patch_res.preserve_verified, 0, 0)
++        return _seal_and_format("gate", "local_gates.gate.kp4", details, (), tuple(findings), as_json)
+     adapter = adapter_registry.get_language_adapter(policy.lang or "python")
+-    findings.extend(_check_kp4_surface(adapter, legacy_root, target_root, cut_plan, surfaces))
++    findings.extend(_check_kp4_structural(adapter, leg_snap, tgt_snap, parsed))
+     u_findings, passed, failed = _run_kp4_unit_checks(adapter, units, policy, target_root, paths)
+     findings.extend(u_findings)
+     details = _kp4_details(patch_res.preserve_verified, passed, failed)
+@@ -820,6 +1015,9 @@
+     parsed, map_err = _load_parsed_map(paths["map_path"])
+     if map_err is not None:
+         return _fail_receipt("gate", "local_gates.gate.kp4", map_err, as_json)
++    missing = _check_overlay_completeness(parsed[4], paths["overlay_dir"])
++    if missing:
++        return _seal_and_format("gate", "local_gates.gate.kp4", (("stage", "kp4"),), (), missing, as_json)
+     return _run_kp4_with_target(legacy_root, paths["target_repo"], parsed, paths, as_json)
+ 
+ 
+@@ -868,6 +1066,42 @@
+     return None
+ 
+ 
++def _read_baseline_fp(bpath: str) -> str:
++    try:
++        data = json.loads(_read_text_file(bpath))
++    except (ValueError, TypeError):
++        return ""
++    if not isinstance(data, dict):
++        return ""
++    fp = data.get("baseline_fp", "")
++    if isinstance(fp, str) and fp:
++        return fp
++    return ""
++
++
++def _resolve_export_baseline_fp(paths: dict[str, str]) -> str:
++    bpath = os.path.join(paths["metadata_dir"], "surface_baseline.json")
++    if os.path.isfile(bpath):
++        fp = _read_baseline_fp(bpath)
++        if fp:
++            return fp
++    return ir_core.compute_fingerprint(_read_text_file(paths["map_path"]).encode("utf-8"))
++
++
++def _export_details(
++    diff_path: str,
++    manifest_path: str,
++    count: int,
++    preserve_ok: bool,
++) -> tuple[tuple[str, str], ...]:
++    return (
++        ("diff_path", diff_path),
++        ("manifest_path", manifest_path),
++        ("applied_count", str(count)),
++        ("preserve_verified", _bool_str(preserve_ok)),
++    )
++
++
+ def _export_into_target(
+     legacy_root: str,
+     target_dir: str,
+@@ -905,7 +1139,7 @@
+     parsed, map_err = _load_parsed_map(paths["map_path"])
+     if map_err is not None:
+         return _fail_receipt("export-patch", "local_gates.export_patch", map_err, as_json)
+-    return _execute_export_patch(legacy_root, parsed[2], paths, opts, as_json)
++    return _execute_export_patch(legacy_root, parsed[2], parsed[4], paths, opts, as_json)
+ 
+ 
+ def _run_export_with_target(
+@@ -931,6 +1165,7 @@
+ def _execute_export_patch(
+     legacy_root: str,
+     cut_plan: RepoCutPlan,
++    units: tuple[UnitContract, ...],
+     paths: dict[str, str],
+     opts: tuple[tuple[str, str], ...],
+     as_json: bool,
+@@ -942,16 +1177,14 @@
+     path_err = _validate_export_paths(diff_path, manifest_path, paths["overlay_dir"], legacy_root)
+     if path_err is not None:
+         return _fail_receipt("export-patch", "local_gates.export_patch", path_err, as_json)
+-    baseline_fp = ir_core.compute_fingerprint(_read_text_file(paths["map_path"]).encode("utf-8"))
++    missing = _check_overlay_completeness(units, paths["overlay_dir"])
++    if missing:
++        return _seal_and_format("export-patch", "local_gates.export_patch", (), (), missing, as_json)
++    baseline_fp = _resolve_export_baseline_fp(paths)
+     findings, count, preserve_ok = _run_export_with_target(
+         legacy_root, cut_plan, baseline_fp, diff_path, manifest_path, paths
+     )
+-    details = (
+-        ("diff_path", diff_path),
+-        ("manifest_path", manifest_path),
+-        ("applied_count", str(count)),
+-        ("preserve_verified", _bool_str(preserve_ok)),
+-    )
++    details = _export_details(diff_path, manifest_path, count, preserve_ok)
+     return _seal_and_format("export-patch", "local_gates.export_patch", details, (), findings, as_json)
+ 
+ 
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/model_gateway.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/model_gateway.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/model_gateway.py	2026-12-27 21:35:11.374166497 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/model_gateway.py	2026-12-28 03:39:04.966377774 +0800
+@@ -2,6 +2,7 @@
+ 
+ import json
+ import os
++import stat
+ import urllib.error
+ import urllib.parse
+ import urllib.request
+@@ -13,6 +14,11 @@
+ )
+ 
+ _LOCAL_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
++_ALLOWED_API_KEY_ENVS: tuple[str, ...] = (
++    "REHARN_BUILDER_API_KEY",
++    "REHARN_AUDITOR_API_KEY",
++    "REHARN_API_KEY",
++)
+ 
+ 
+ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+@@ -39,7 +45,55 @@
+     raise ValueError(f"disallowed endpoint url: {url}")
+ 
+ 
+-def _lookup_api_key(api_key_env: str) -> str:
++def _resolve_keys_dir() -> str | None:
++    xdg = os.environ.get("XDG_STATE_HOME", "")
++    if xdg and os.path.isabs(xdg):
++        return os.path.join(xdg, "reharn", "keys")
++    home = os.environ.get("HOME", "")
++    if home and os.path.isabs(home):
++        return os.path.join(home, ".local", "state", "reharn", "keys")
++    return None
++
++
++def _validate_key_value(raw_text: str) -> str:
++    value = raw_text.strip()
++    for ch in value:
++        code = ord(ch)
++        if code < 32 or code == 127:
++            raise ValueError("key file contains invalid control characters")
++    return value
++
++
++def _verify_keys_dir(keys_dir: str) -> None:
++    try:
++        dir_st = os.lstat(keys_dir)
++    except OSError as exc:
++        raise ValueError("key store directory inaccessible") from exc
++    if stat.S_ISLNK(dir_st.st_mode):
++        raise ValueError("key store dir symlink disallowed")
++    if not stat.S_ISDIR(dir_st.st_mode):
++        raise ValueError("key store path is not a directory")
++    if (stat.S_IMODE(dir_st.st_mode) & 0o077) != 0:
++        raise ValueError("key store dir permissions must be 0o700 or stricter")
++
++
++def _read_custody_key(keys_dir: str, key_path: str, file_st: os.stat_result) -> str:
++    _verify_keys_dir(keys_dir)
++    if stat.S_ISLNK(file_st.st_mode):
++        raise ValueError("key file symlink disallowed")
++    if not stat.S_ISREG(file_st.st_mode):
++        raise ValueError("key file must be a regular file")
++    if (stat.S_IMODE(file_st.st_mode) & 0o177) != 0:
++        raise ValueError("key file permissions must be 0o600 or stricter")
++    try:
++        with open(key_path, "r", encoding="utf-8") as fh:
++            raw_text = fh.read()
++    except OSError as exc:
++        raise ValueError("key file unreadable") from exc
++    return _validate_key_value(raw_text)
++
++
++def _lookup_static_env(api_key_env: str) -> str:
+     if api_key_env == "REHARN_BUILDER_API_KEY":
+         return os.environ.get("REHARN_BUILDER_API_KEY", "")
+     if api_key_env == "REHARN_AUDITOR_API_KEY":
+@@ -49,6 +103,24 @@
+     raise ValueError("api_key_env not in static allowlist")
+ 
+ 
++def _lookup_api_key(api_key_env: str) -> str:
++    if api_key_env not in _ALLOWED_API_KEY_ENVS:
++        raise ValueError("api_key_env not in static allowlist")
++    keys_dir = _resolve_keys_dir()
++    if keys_dir is None:
++        return _lookup_static_env(api_key_env)
++    if os.path.islink(keys_dir):
++        raise ValueError("key store dir symlink disallowed")
++    key_path = os.path.join(keys_dir, api_key_env)
++    try:
++        file_st = os.lstat(key_path)
++    except FileNotFoundError:
++        return _lookup_static_env(api_key_env)
++    except OSError as exc:
++        raise ValueError("key store inaccessible") from exc
++    return _read_custody_key(keys_dir, key_path, file_st)
++
++
+ def _resolve_fn_description(fn_name: str) -> str:
+     try:
+         return get_fn_spec(fn_name).description
+diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/repo_io.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/repo_io.py
+--- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/repo_io.py	2026-12-27 21:37:12.374667636 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/repo_io.py	2026-12-28 03:39:04.968070243 +0800
+@@ -2,11 +2,14 @@
+ 
+ import difflib
+ import fnmatch
++import io
+ import json
+ import os
+ import pathlib
+ import shutil
+ import tempfile
++import tokenize
++import warnings
+ 
+ from reharn.core.ir_core import (
+     PatchApplyResult,
+@@ -26,6 +29,13 @@
+     "**/test_blind.py",
+     "**/decisions.json",
+ )
++_DENY_DIR_NAMES = frozenset({
++    ".git",
++    ".reharn",
++    ".env",
++    "test_blind.py",
++    "decisions.json",
++})
+ _CONFIG_FILENAME = "reharn.toml"
+ _ALLOWED_PATCH_SCOPES = frozenset({"adapt", "reconstruct"})
+ _SNAPSHOT_SKIP_DIRS = frozenset({
+@@ -40,6 +50,12 @@
+     ".ruff_cache",
+     ".reharn",
+     "node_modules",
++    ".tox",
++    ".nox",
++    ".eggs",
++    "htmlcov",
++    ".hg",
++    ".svn",
+ })
+ 
+ 
+@@ -57,10 +73,14 @@
+     return False
+ 
+ 
+-def _is_denied_parts(parts: list[str]) -> bool:
+-    if parts[0] in (".git", ".reharn"):
++def _is_denied_dir(dirname: str) -> bool:
++    if dirname in _DENY_DIR_NAMES:
+         return True
+-    if parts[-1] in (".env", "test_blind.py", "decisions.json"):
++    return dirname.startswith(".env.")
++
++
++def _is_denied_parts(parts: list[str]) -> bool:
++    if any(_is_denied_dir(p) for p in parts):
+         return True
+     return _matches_any_pattern(parts[-1])
+ 
+@@ -109,12 +129,17 @@
+     return (r0, r1, r2)
+ 
+ 
+-def _assert_safe_legacy_entry(legacy_real: str, full_path: str) -> None:
++def _is_safe_legacy_entry(legacy_real: str, full_path: str) -> bool:
+     if not os.path.islink(full_path):
+-        return
++        return True
++    if not os.path.exists(full_path):
++        rel = os.path.relpath(full_path, legacy_real).replace(os.sep, "/")
++        warnings.warn(f"Skipping dangling symlink: {rel}", UserWarning, stacklevel=2)
++        return False
+     target = os.path.realpath(full_path)
+     if os.path.commonpath([legacy_real, target]) != legacy_real:
+         raise ValueError("out-of-tree symlink in legacy_root")
++    return True
+ 
+ 
+ def _filter_legacy_dirs(legacy_real: str, dirpath: str, dirnames: list[str]) -> list[str]:
+@@ -122,20 +147,26 @@
+     for name in sorted(dirnames):
+         if name in _SNAPSHOT_SKIP_DIRS:
+             continue
+-        _assert_safe_legacy_entry(legacy_real, os.path.join(dirpath, name))
+-        kept.append(name)
++        if _is_safe_legacy_entry(legacy_real, os.path.join(dirpath, name)):
++            kept.append(name)
+     return kept
+ 
+ 
++def _collect_dir_files(legacy_real: str, dirpath: str, filenames: list[str]) -> list[str]:
++    found: list[str] = []
++    for fname in sorted(filenames):
++        full_path = os.path.join(dirpath, fname)
++        if _is_safe_legacy_entry(legacy_real, full_path):
++            rel = os.path.relpath(full_path, legacy_real).replace(os.sep, "/")
++            found.append(rel)
++    return found
++
++
+ def _walk_legacy_files(legacy_real: str) -> tuple[str, ...]:
+     collected: list[str] = []
+     for dirpath, dirnames, filenames in os.walk(legacy_real, followlinks=False):
+         dirnames[:] = _filter_legacy_dirs(legacy_real, dirpath, dirnames)
+-        for fname in sorted(filenames):
+-            full_path = os.path.join(dirpath, fname)
+-            _assert_safe_legacy_entry(legacy_real, full_path)
+-            rel = os.path.relpath(full_path, legacy_real).replace(os.sep, "/")
+-            collected.append(rel)
++        collected.extend(_collect_dir_files(legacy_real, dirpath, filenames))
+     return tuple(sorted(collected))
+ 
+ 
+@@ -220,11 +251,32 @@
+     return "".join(diff)
+ 
+ 
+-def _read_file_hash_and_text(full_path: str) -> tuple[str, str]:
++def _decode_python_text(rel: str, raw: bytes) -> str:
++    if b"\x00" in raw:
++        raise ValueError(f"binary NUL byte in Python file: {rel}")
++    try:
++        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
++        return raw.decode(encoding)
++    except (SyntaxError, LookupError, UnicodeDecodeError) as exc:
++        raise ValueError(f"invalid encoding in Python file: {rel}") from exc
++
++
++def _decode_snapshot_text(rel: str, raw: bytes) -> str:
++    if rel.endswith(".py"):
++        return _decode_python_text(rel, raw)
++    if b"\x00" in raw:
++        return ""
++    try:
++        return raw.decode("utf-8")
++    except UnicodeDecodeError:
++        return ""
++
++
++def _read_file_hash_and_text(full_path: str, rel: str) -> tuple[str, str]:
+     with open(full_path, "rb") as handle:
+         raw = handle.read()
+     digest = compute_fingerprint(raw)
+-    text = raw.decode("utf-8", errors="replace")
++    text = _decode_snapshot_text(rel, raw)
+     return (digest, text)
+ 
+ 
+@@ -288,7 +340,7 @@
+     hashes: list[tuple[str, str]] = []
+     map_fp = ""
+     for rel in rel_files:
+-        digest, text = _read_file_hash_and_text(os.path.join(root_real, rel))
++        digest, text = _read_file_hash_and_text(os.path.join(root_real, rel), rel)
+         files.append((rel, text))
+         hashes.append((rel, digest))
+         if rel == "structure_map.md":
+@@ -303,10 +355,18 @@
+     )
+ 
+ 
++def _filter_listed_dirs(dirnames: list[str]) -> list[str]:
++    kept: list[str] = []
++    for name in sorted(dirnames):
++        if not _is_denied_dir(name):
++            kept.append(name)
++    return kept
++
++
+ def _collect_bounded_entries(root_real: str, start_dir: str, max_entries: int) -> tuple[str, ...]:
+     found: list[str] = []
+     for cur_root, dirnames, filenames in os.walk(start_dir, followlinks=False):
+-        dirnames[:] = sorted(d for d in dirnames if not _is_denied(d))
++        dirnames[:] = _filter_listed_dirs(dirnames)
+         for fname in sorted(filenames):
+             ok, rel = _is_safe_listed_entry(root_real, os.path.join(cur_root, fname))
+             if ok:
