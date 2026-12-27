@@ -81,16 +81,26 @@ This ledger tracks open-source Python repositories (installed on this host and e
 
 ---
 
-## ReHarn CLI & Host-Agent Backlog (Planned after Benchmark #2)
+## ReHarn CLI & Host-Agent To-Do List (Post-Benchmark #2)
 
-90% thin System Units (`units/`); Core (`pipeline_core`) only registers command/flag metadata:
+90% thin System Units (`units/`); Core (`pipeline_core`) only registers command/flag metadata and deterministic receipt schemas.
 
-| # | Command / Feature | Owner Tier | Purpose |
-|---|---|---|---|
-| C1 | `reharn scan --legacy-repo <path> [--test-paths ...] [--exclude-tests ...] [--json]` | `pipeline_core` + `stage_baseline_map` + `cli` | Zero-LLM standalone KP0 (`Map-to-Env` + `bwrap` Zone hotspot/DARK report + seal `SurfaceBaseline`), supporting custom test paths & exclusions (`test/test.py`, PTY tests). |
-| C2 | `reharn gate-map` / `reharn gate-design` / `reharn gate-build` | `pipeline_core` + `stage_baseline_map` + `stage_unit_verify` + `cli` | Host-Agent (Zero-API) mode entrypoints so Maintainer can feed zero-history subagent/CLI outputs directly into ReHarn's deterministic gates & overlay sealing without HTTP endpoints. |
-| C3 | `reharn init [--mode api\|host_agent]` | `pipeline_core` + `cli` + `repo_io` | Generate clean host-only `reharn.toml` template interactively or via flags. |
-| C4 | `reharn doctor --json` | `pipeline_core` + `cli` + `room_driver` | Pre-flight check for `bwrap`, `/dev/pts`, `pytest`/`pip`, `target_venv` base Python prefix mounts, and trust-root permissions. |
-| C5 | `reharn report --legacy-repo <path>` | `pipeline_core` + `stage_unit_verify` + `cli` | Emit a concise Markdown summary (hotspots, `DARK` spots, KP0–KP4 receipts, diff summary) for `benchmarks/` or mobile review. |
+### CLI Automation To-Do (For Maintainer)
+
+| # | Status | Command / Feature | Owner Tier | Purpose (Derived from Benchmark #2 `argcomplete`) |
+|---|---|---|---|---|
+| C1 | `[ ]` | `reharn gate kp1\|kp3\|kp4 [--unit <id>] [--json]` | `pipeline_core` + `stage_baseline_map` + `stage_unit_verify` + `cli` | One-shot deterministic Host-Agent gates (replaces ad-hoc Python one-liners): runs `parse_structure_map`, `parse_and_map`, `verify_static_env`, `PublicSurface`, `apply_overlay_as_patch`, and `pytest --import-mode=importlib` with `-B` (auto-strips `overlay/__pycache__`), returning a compact receipt JSON. |
+| C2 | `[ ]` | `reharn packet --role <kp1a\|kp1c\|kp2a\|kp2b\|kp3\|kp4> [--unit <id>]` | `pipeline_core` + `role_contract_core` + `cli` | Deterministically emits the exact read-only file list + blindness contract for each role; physically omits `test_blind.py` for `kp3` so Maintainer can never accidentally leak blind tests or omit required audit inputs. |
+| C3 | `[ ]` | `reharn scan --legacy-repo <path> [--test-cmd ...] [--test-paths ...] [--exclude-tests ...] [--json]` | `pipeline_core` + `stage_baseline_map` + `cli` | Zero-LLM standalone KP0 (`Map-to-Env` + `bwrap` Zone hotspot/DARK report + seal `SurfaceBaseline`); supports custom test runners (`unittest` / `test/test.py` / FD-safe runs) and explicit `PTY_SKIPPED` handling instead of 90s timeout. |
+| C4 | `[ ]` | `reharn export-patch` & `reharn report --legacy-repo <path>` | `pipeline_core` + `stage_unit_verify` + `repo_io` + `cli` | Exports clean unified `kp4.diff` + `.build_manifest.json` outside `overlay/`, and emits a phone-ready Markdown summary (hotspots, before/after table, KP0–KP4 receipts). |
+| C5 | `[ ]` | `reharn doctor --json` | `pipeline_core` + `cli` + `room_driver` | Pre-flight check for `bwrap`, `/dev/pts`, `pytest`/`pip`, system `/usr/bin/python3` venv compatibility (avoids standalone `uv` CPython `execvp` failure in `bwrap`), trust-root permissions, and clean `legacy_root` `git status`. |
+| C6 | `[ ]` | `reharn init [--mode api\|host_agent]` | `pipeline_core` + `cli` + `repo_io` | Generates a clean host-only `reharn.toml` template interactively or via flags (with role lineup slots). |
+
+### Human Judgement Checkpoints (Must Stay with Kai — Never Auto-Decided by CLI/AI)
+
+- `[ ]` **H1 — KP1b Map Cut & Ability-Zone Boundary**: Human approves `preserve` vs `reconstruct` split (e.g., keeping `lexers.py` in `preserve`) and locks what legitimate capabilities must NOT shrink.
+- `[ ]` **H2 — Security vs. Compatibility Trade-off Surfacing**: Whenever KP2b/KP4 flags a real edge-case trade-off (e.g., strict `basename == "zsh"` vs `zsh-*`, digit-leading module names, legacy rcfile rewrite vs append), CLI must surface 2–3 explicit options for human sign-off rather than letting models decide silently.
+- `[ ]` **H3 — Target & Risk Prioritization**: Human picks which repo from the queue (`wheel`, `jaraco.context`, `python-jose`, `starlette`, etc.) to run next and which hotspots are practically reachable.
+- `[ ]` **H4 — Delivery Decision**: Human decides whether a signed-off `kp4.diff` stays as a local hardened build, gets split/submitted as an upstream PR, or gets follow-up polish.
 
 
