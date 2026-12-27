@@ -1,4 +1,4 @@
-# ReHarn `0.4.1` Structure Map — Surgical Reconstruction Architecture
+# ReHarn `0.4.2` Structure Map — Surgical Reconstruction Architecture (23 Units)
 
 ## Architecture Synthesis (FCIS + Sans-I/O Gate Contracts + Single Layout)
 
@@ -78,7 +78,7 @@
 
 ```toml
 [map_meta]
-version = "0.4.1"
+version = "0.4.2"
 scenarios_sha256 = ""
 
 [target_policy]
@@ -286,6 +286,7 @@ public_signatures = [
   "def filter_role_artifacts(role_spec: RoleSpec, artifact_keys: tuple[str, ...]) -> tuple[str, ...]:",
   "def verify_cross_model_diversity(builder_family: str, auditor_family: str) -> tuple[bool, str]:",
   "def sanitize_display_output(raw_text: str) -> tuple[str, tuple[str, ...]]:",
+  "def build_role_packet_contract(role_alias: str, unit_id: str | None, candidate_files: tuple[tuple[str, str], ...]) -> tuple[RoleSpec, tuple[tuple[str, str], ...], tuple[str, ...]]:",
 ]
 
 [unit.map_core]
@@ -458,6 +459,7 @@ public_signatures = [
   "def route_unit_loop_outcome(probe_passed: bool, fault_origin: str, roundtrip: int, max_roundtrips: int) -> tuple[str, str]:",
   "def verify_kp3_audit_seal(slice_fp: str, design_fp: str, test_fp: str, audit_receipt: AuditReport) -> tuple[bool, str]:",
   "def plan_seam_roundtrip(impacted_units: tuple[str, ...], roundtrip_count: int, max_roundtrips: int) -> tuple[str, tuple[str, ...], bool]:",
+  "def format_cli_receipt(command: str, ok: bool, summary: str, details: tuple[tuple[str, str], ...], findings: tuple[Finding, ...], as_json: bool) -> str:",
 ]
 ```
 
@@ -590,7 +592,7 @@ public_signatures = [
 ]
 ```
 
-### Layer 3: `units` (Orders 15–21 — Thin I/O Shells)
+### Layer 3: `units` (Orders 15–23 — Porcelain + Zero-LLM Plumbing + Thin CLI)
 
 ```toml
 [unit.repo_io]
@@ -750,18 +752,69 @@ public_signatures = [
   "def run_status(legacy_root: str) -> tuple[FactEnvelope, str]:",
 ]
 
+[unit.local_gates]
+unit_id = "local_gates"
+order = 21
+file = "reharn/units/local_gates.py"
+zone = "unit"
+cut_scope = "reconstruct"
+depends_on = ["ir_core", "ports_core", "map_core", "map_to_env_core", "zone_chain_core", "pipeline_core", "adapter_registry", "repo_io", "trust_store_io"]
+allowed_env = []
+allowed_meta_imports = ["os", "pathlib", "shutil", "subprocess", "sys", "tempfile", "open"]
+responsibility = "Zero-LLM Host-Agent plumbing unit for C1 gate (kp1/kp3/kp4), C3 standalone scan (Map-to-Env + optional test runner with PTY_SKIPPED), and C4 export-patch & phone-ready report. Never imports model_gateway or room_runner."
+invariants = [
+  "Never modifies legacy_root under any code path",
+  "Strips __pycache__ under overlay_dir only after verifying overlay_dir and legacy_root are disjoint, and always invokes Python test runners with -B and pytest --import-mode=importlib",
+  "Supports both canonical WorkspaceLayout (trust_root) and explicit --run-dir / --map / --overlay overrides",
+  "Writes metadata/surface_baseline.json, kp4.diff, and .build_manifest.json strictly outside overlay_dir and never overwrites Porcelain trust_store_io surface_baseline.json",
+  "Formats compact receipt JSON (--json) or text via pipeline_core.format_cli_receipt",
+]
+max_cc = 6
+max_nesting = 3
+max_lines = 25
+public_signatures = [
+  "def run_local_scan(legacy_root: str, lang: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+  "def run_local_gate(stage: str, legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+  "def run_export_patch(legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+  "def run_local_report(legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+]
+
+[unit.host_ops]
+unit_id = "host_ops"
+order = 22
+file = "reharn/units/host_ops.py"
+zone = "unit"
+cut_scope = "reconstruct"
+depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "pipeline_core", "adapter_registry", "repo_io", "trust_store_io"]
+allowed_env = ["PATH"]
+allowed_meta_imports = ["os", "pathlib", "shutil", "subprocess", "sys"]
+responsibility = "Zero-LLM Host-Agent plumbing unit for C2 packet (deterministic role file lists with physical KP3 test_blind.py omission), C5 doctor (bwrap, /dev/pts, system Python venv check, trust-root permissions, clean legacy_root git status), and C6 init (host-only reharn.toml template). Physically isolated from local_gates, model_gateway, and room_runner."
+invariants = [
+  "run_role_packet delegates strictly to role_contract_core.build_role_packet_contract and physically omits test_blind.py (.pyc/bak/swp/symlinks) for kp3 and decisions.json for kp1c/kp2b/kp3/kp4",
+  "run_host_doctor checks bwrap availability, /dev/pts presence, target venv Python symlink, and legacy_root git cleanliness (--no-optional-locks -c core.fsmonitor=false) without mutating legacy_root",
+  "run_host_init writes host-only reharn.toml (never duplicating TargetPolicy keys) atomically via repo_io.write_atomic_text",
+]
+max_cc = 6
+max_nesting = 3
+max_lines = 25
+public_signatures = [
+  "def run_role_packet(role_alias: str, legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+  "def run_host_doctor(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+  "def run_host_init(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+]
+
 [unit.cli]
 unit_id = "cli"
-order = 21
+order = 23
 file = "reharn/units/cli.py"
 zone = "unit"
 cut_scope = "reconstruct"
-depends_on = ["ir_core", "role_contract_core", "pipeline_core", "stage_baseline_map", "stage_unit_verify"]
+depends_on = ["ir_core", "role_contract_core", "pipeline_core", "stage_baseline_map", "stage_unit_verify", "local_gates", "host_ops"]
 allowed_env = []
 allowed_meta_imports = ["sys"]
-responsibility = "Provide the 6-verb CLI entry point (scan-reconstruct, approve-audit-map, prepare-unit, build-unit, verify, status) with dual-tree flags (--legacy-repo, --target-repo, --unit, --lang), output secret redaction, and fail-closed exit codes."
+responsibility = "Provide the 13-verb CLI entry point (6 Porcelain All-API verbs + 7 Plumbing Host-Agent verbs: scan, gate, export-patch, report, packet, doctor, init) with JSON-safe secret redaction and fail-closed exit codes."
 invariants = [
-  "Redacts all output through sanitize_display_output before writing to stdout",
+  "Redacts all output through sanitize_display_output (recursively before JSON serialization for JSON receipts) before writing to stdout",
   "Maps FactEnvelope findings and non-empty unchecked_scope strictly to non-zero exit codes",
 ]
 max_cc = 6

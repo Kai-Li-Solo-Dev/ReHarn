@@ -1,4 +1,4 @@
-# ReHarn 0.4.1
+# ReHarn 0.4.2
 
 **Fail-closed surgical Clean-Room reconstruction harness** powered by **Map-to-Env** and **Zone + pytest/unittest**.
 
@@ -12,7 +12,8 @@ ReHarn scans real open-source Python repositories (`legacy_root` stays 100% read
 - **`kislyuk/argcomplete` (latest `main` @ `b3d7e03`)** — Surgical 4-unit security reconstruction (`_check_module.py`, `shell_integration.py`, `_check_console_script.py`, `activate_global_python_argcomplete.py`) with **11/11 `preserve` files byte-for-byte identical**, `0` PublicSurface breaks, all 4 reconstructed units at `CC <= 5`, `nesting <= 2`, `lines <= 18`, `0` load events, **`124` blind tests + `149` subtests PASS**, **`79` upstream unittest cases OK**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
   - Signed-off patch: [`benchmarks/patches/argcomplete_b3d7e03_kp4.diff`](benchmarks/patches/argcomplete_b3d7e03_kp4.diff)
   - Full ledger & metrics: [`benchmarks/open_repo_targets.md`](benchmarks/open_repo_targets.md)
-- **ReHarn `0.4.1` Self-Verification** — 21/21 units passing, real `bwrap` + `pytest` E2E open-repo suite (`tests/test_e2e_open_repo.py`), Claude Opus KP1 & KP4 `VERDICT: PASS`.
+- **ReHarn `0.4.2` Self-Upgrade & Verification** — Dogfooded ReHarn on itself (`b6374d4` → `0.4.2`, 23 units: 18 `preserve` units SHA-256 identical, 3 `adapt` + 2 new Zero-LLM Plumbing units `local_gates` & `host_ops`), shipping all **C1–C6 Host-Agent CLI verbs** (`doctor`, `init`, `scan`, `gate kp1|kp3|kp4`, `packet`, `export-patch`, `report`), **`303` blind tests + `61` subtests PASS**, **`3/3` real `bwrap` E2E tests OK**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
+  - Signed-off self-upgrade patch: [`benchmarks/patches/reharn_self_b6374d4_kp4.diff`](benchmarks/patches/reharn_self_b6374d4_kp4.diff)
 
 ---
 
@@ -57,6 +58,6 @@ cp reharn.toml.example /tmp/reharn.toml
 | [**AI Agent Playbook**](docs/agent-playbook.md) | **All AI Agents (Read First)** | Non-negotiable role boundaries, blindness rules, KP0–KP4 contract, bounce rules. |
 | [**Maintainer Runbook**](docs/maintainer.md) | **Host-Agent Maintainer** | Step-by-step KP0–KP4 operational SOP, human checkpoints H1–H4, real-world gotchas. |
 | [**Map Review Skill**](skills/reharn-map-review/SKILL.md) | **Maintainer (KP1a -> KP1b)** | 3-viewpoint triage (what the map tells, root causes, outcome effects) before locking `structure_map.md`. |
-| [**Architecture & 21-Unit Contract**](structure_map.md) | **Contributors / Auditors** | ReHarn's own Core / Adapters / System Units structure and invariants. |
+| [**Architecture & 23-Unit Contract**](structure_map.md) | **Contributors / Auditors** | ReHarn's own Core / Adapters / Porcelain + Plumbing Units structure and invariants. |
 | [**Acceptance Criteria**](acceptance.md) | **Auditors** | KP0–KP4 pass/fail acceptance definitions. |
 | [**Benchmarks & CLI To-Do**](benchmarks/open_repo_targets.md) | **Human & Maintainer** | Real-world scan ledger, signed-off receipts, and CLI C1–C6 backlog. |

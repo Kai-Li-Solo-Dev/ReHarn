@@ -126,6 +126,15 @@ _ROLE_DEFS: dict[tuple[str, str], tuple[bool, str, tuple[str, ...], tuple[str, .
     ),
 }
 
+_ROLE_ALIAS_MAP: dict[str, tuple[str, str]] = {
+    "kp1a": ("restructure_agent", "KP1a"),
+    "kp1c": ("overall_auditor", "KP1c"),
+    "kp2a": ("architect", "KP2a"),
+    "kp2b": ("cold_auditor", "KP2b"),
+    "kp3": ("code_builder", "KP3"),
+    "kp4": ("overall_auditor", "KP4"),
+}
+
 _SECRET_PATTERN_DEFS: tuple[tuple[str, str], ...] = (
     ("anthropic_key", r"sk-ant-[A-Za-z0-9_-]{16,}"),
     ("openai_key", r"sk-[A-Za-z0-9_-]{16,}"),
@@ -157,17 +166,68 @@ def _basename(key: str) -> str:
     return normalized
 
 
-def _is_role_hard_denied(role: str, base: str) -> bool:
-    if role == "code_builder" and base == "test_blind.py":
+def _effective_denied_names(role_spec: RoleSpec) -> tuple[str, ...]:
+    names: list[str] = list(role_spec.denied_artifacts)
+    if role_spec.role == "code_builder" and "test_blind.py" not in names:
+        names.append("test_blind.py")
+    if role_spec.role in ("code_builder", "cold_auditor", "overall_auditor"):
+        if "decisions.json" not in names:
+            names.append("decisions.json")
+    return tuple(names)
+
+
+def _is_compiled_py_variant(candidate: str, low_den: str) -> bool:
+    if not low_den.endswith(".py"):
+        return False
+    prefix = low_den[:-3] + "."
+    return candidate.startswith(prefix) and candidate.endswith((".pyc", ".pyo"))
+
+
+def _matches_denied_name(raw_seg: str, low_den: str) -> bool:
+    candidate = raw_seg.strip().lower().lstrip(".#")
+    if not candidate or not low_den:
+        return False
+    if candidate.startswith(low_den):
         return True
-    return role in ("code_builder", "cold_auditor", "overall_auditor") and base == "decisions.json"
+    return _is_compiled_py_variant(candidate, low_den)
+
+
+def _seg_denied_match(seg: str, denied_names: tuple[str, ...]) -> bool:
+    for denied in denied_names:
+        if _matches_denied_name(seg, denied.strip().lower()):
+            return True
+    return False
+
+
+def _find_denied_segment(raw_ref: str, denied_names: tuple[str, ...]) -> str | None:
+    normalized = raw_ref.replace("\\", "/")
+    for seg in normalized.split("/"):
+        if seg and _seg_denied_match(seg, denied_names):
+            return seg
+    return None
+
+
+def _resolve_denied_label(
+    role_spec: RoleSpec,
+    artifact_key: str,
+    file_path: str,
+) -> str | None:
+    if artifact_key in role_spec.denied_artifacts:
+        return artifact_key
+    if file_path in role_spec.denied_artifacts:
+        return file_path
+    denied_names = _effective_denied_names(role_spec)
+    key_hit = _find_denied_segment(artifact_key, denied_names)
+    if key_hit is not None:
+        return key_hit
+    return _find_denied_segment(file_path, denied_names)
 
 
 def _is_denied_artifact(role_spec: RoleSpec, key: str) -> bool:
-    base = _basename(key)
-    if key in role_spec.denied_artifacts or base in role_spec.denied_artifacts:
+    if key in role_spec.denied_artifacts:
         return True
-    return _is_role_hard_denied(role_spec.role, base)
+    denied_names = _effective_denied_names(role_spec)
+    return _find_denied_segment(key, denied_names) is not None
 
 
 def _is_allowed_artifact(role_spec: RoleSpec, key: str) -> bool:
@@ -255,3 +315,25 @@ def sanitize_display_output(raw_text: str) -> tuple[str, tuple[str, ...]]:
         if hit and label not in labels:
             labels.append(label)
     return (current, tuple(labels))
+
+
+def build_role_packet_contract(
+    role_alias: str,
+    unit_id: str | None,
+    candidate_files: tuple[tuple[str, str], ...],
+) -> tuple[RoleSpec, tuple[tuple[str, str], ...], tuple[str, ...]]:
+    entry = _ROLE_ALIAS_MAP.get(role_alias.strip().lower())
+    if entry is None:
+        raise ValueError(f"unknown role alias: {role_alias}")
+    role, stage = entry
+    role_spec = get_role_spec(role, stage, unit_id)
+    allowed: list[tuple[str, str]] = []
+    denied_set: set[str] = set()
+    for artifact_key, file_path in candidate_files:
+        hit = _resolve_denied_label(role_spec, artifact_key, file_path)
+        if hit is not None:
+            denied_set.add(hit)
+            continue
+        if _is_allowed_artifact(role_spec, artifact_key):
+            allowed.append((artifact_key, file_path))
+    return (role_spec, tuple(allowed), tuple(sorted(denied_set)))

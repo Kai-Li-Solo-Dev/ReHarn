@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from reharn.core.ir_core import (
     BLOCKING_SEVERITIES,
     AuditReport,
@@ -17,9 +19,65 @@ REGISTERED_COMMANDS: tuple[tuple[str, str, bool], ...] = (
     ("build-unit", "Run KP3 blind whole-unit builder + Zone probe", True),
     ("verify", "Run KP4 patch apply + System Gate + Cold Diff Audit", True),
     ("status", "Show read-only pipeline state and sealed units", False),
+    ("gate", "Run deterministic Host-Agent KP1/KP3/KP4 gate", False),
+    ("packet", "Emit read-only role file list and blindness contract", False),
+    ("scan", "Run standalone zero-LLM KP0 Map-to-Env and optional test scan", False),
+    ("export-patch", "Export clean kp4.diff and build manifest outside overlay", False),
+    ("report", "Render Markdown or JSON summary of KP0-KP4 receipts", False),
+    ("doctor", "Run pre-flight host, sandbox, venv, and git checks", False),
+    ("init", "Generate host-only reharn.toml template", False),
 )
 
-VALID_FLAGS: tuple[str, ...] = ("--legacy-repo", "--target-repo", "--unit", "--lang")
+BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)
+_PORCELAIN_COMMANDS: tuple[str, ...] = (
+    "scan-reconstruct",
+    "approve-audit-map",
+    "prepare-unit",
+    "build-unit",
+    "verify",
+    "status",
+)
+_PORCELAIN_VALUE_FLAGS: tuple[str, ...] = (
+    "--legacy-repo",
+    "--target-repo",
+    "--unit",
+    "--lang",
+)
+_PLUMBING_VALUE_FLAGS: tuple[str, ...] = (
+    "--stage",
+    "--role",
+    "--run-dir",
+    "--map",
+    "--overlay",
+    "--venv",
+    "--test-cmd",
+    "--test-paths",
+    "--exclude-tests",
+    "--output",
+    "--mode",
+)
+VALID_FLAGS: tuple[str, ...] = _PORCELAIN_VALUE_FLAGS + _PLUMBING_VALUE_FLAGS
+_REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]] = {
+    "scan-reconstruct": ("--legacy-repo",),
+    "approve-audit-map": ("--legacy-repo",),
+    "prepare-unit": ("--legacy-repo", "--unit"),
+    "build-unit": ("--legacy-repo", "--unit"),
+    "verify": ("--legacy-repo", "--target-repo"),
+    "status": ("--legacy-repo",),
+    "gate": ("--legacy-repo", "--stage"),
+    "packet": ("--legacy-repo", "--role"),
+    "scan": ("--legacy-repo",),
+    "export-patch": ("--legacy-repo",),
+    "report": ("--legacy-repo",),
+    "doctor": (),
+    "init": (),
+}
+_PACKET_UNIT_ROLES: tuple[str, ...] = ("kp2a", "kp2b", "kp3")
+_ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("gate", "--stage"): ("kp1", "kp3", "kp4"),
+    ("packet", "--role"): ("kp1a", "kp1c", "kp2a", "kp2b", "kp3", "kp4"),
+    ("init", "--mode"): ("api", "host_agent"),
+}
 REQUIRED_STAGE_GATES: dict[str, tuple[str, ...]] = {
     "KP0": ("zone_legacy",),
     "KP1a": ("kp1a_map",),
@@ -59,13 +117,50 @@ def _has_blocking_finding(findings: tuple[Finding, ...]) -> bool:
     return False
 
 
-def _parse_flag_pairs(tokens: tuple[str, ...]) -> tuple[dict[str, str], tuple[Finding, ...]]:
-    flags: dict[str, str] = {}
+def _extract_gate_positional(
+    cmd: str,
+    rest: tuple[str, ...],
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    if cmd == "gate" and rest and not rest[0].startswith("-"):
+        return ({"--stage": rest[0]}, rest[1:])
+    return ({}, rest)
+
+
+def _check_gate_stage_conflict(
+    initial_flags: dict[str, str],
+    tokens: tuple[str, ...],
+) -> tuple[Finding, ...]:
+    if "--stage" in initial_flags and "--stage" in tokens:
+        finding = _make_finding(
+            "CLI_CONFLICTING_FLAG",
+            "--stage",
+            "Conflicting positional stage and --stage flag",
+        )
+        return (finding,)
+    return ()
+
+
+def _allowed_value_flags(cmd: str) -> tuple[str, ...]:
+    if cmd in _PORCELAIN_COMMANDS:
+        return _PORCELAIN_VALUE_FLAGS
+    return VALID_FLAGS
+
+
+def _parse_flag_pairs(
+    tokens: tuple[str, ...],
+    initial_flags: dict[str, str],
+    allowed_flags: tuple[str, ...],
+) -> tuple[dict[str, str], tuple[Finding, ...]]:
+    flags = dict(initial_flags)
     findings: list[Finding] = []
     idx = 0
     while idx < len(tokens):
         flag = tokens[idx]
-        if flag not in VALID_FLAGS:
+        if flag in BOOLEAN_FLAGS:
+            flags[flag] = "true"
+            idx += 1
+            continue
+        if flag not in allowed_flags:
             findings.append(_make_finding("CLI_INVALID_FLAG", flag, f"Unknown flag: {flag}"))
             idx += 1
             continue
@@ -77,14 +172,31 @@ def _parse_flag_pairs(tokens: tuple[str, ...]) -> tuple[dict[str, str], tuple[Fi
     return (flags, tuple(findings))
 
 
+def _needs_packet_unit(cmd: str, flags: dict[str, str]) -> bool:
+    if cmd == "packet" and flags.get("--role") in _PACKET_UNIT_ROLES:
+        return True
+    return False
+
+
 def _check_required_flags(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]:
     findings: list[Finding] = []
-    if "--legacy-repo" not in flags:
-        findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--legacy-repo", "--legacy-repo required"))
-    if cmd in ("prepare-unit", "build-unit") and "--unit" not in flags:
+    for flag in _REQUIRED_FLAGS_BY_CMD.get(cmd, ()):
+        if flag not in flags:
+            findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", flag, f"{flag} required"))
+    if _needs_packet_unit(cmd, flags) and "--unit" not in flags:
         findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--unit", "--unit required"))
-    if cmd == "verify" and "--target-repo" not in flags:
-        findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--target-repo", "--target-repo required"))
+    return tuple(findings)
+
+
+def _check_flag_values(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]:
+    findings: list[Finding] = []
+    for (rule_cmd, flag), allowed in _ALLOWED_FLAG_VALUES.items():
+        if rule_cmd != cmd or flag not in flags:
+            continue
+        value = flags[flag]
+        if value not in allowed:
+            msg = f"Invalid value for {flag}: {value}"
+            findings.append(_make_finding("CLI_INVALID_FLAG_VALUE", flag, msg))
     return tuple(findings)
 
 
@@ -101,9 +213,13 @@ def parse_cli_args(
     valid_cmds = {entry[0] for entry in REGISTERED_COMMANDS}
     if cmd not in valid_cmds:
         return (cmd, (), (_make_finding("CLI_UNKNOWN_COMMAND", cmd, f"Unknown command: {cmd}"),))
-    flags, flag_findings = _parse_flag_pairs(argv[1:])
+    initial_flags, tokens = _extract_gate_positional(cmd, argv[1:])
+    conflict_findings = _check_gate_stage_conflict(initial_flags, tokens)
+    flags, flag_findings = _parse_flag_pairs(tokens, initial_flags, _allowed_value_flags(cmd))
     req_findings = _check_required_flags(cmd, flags)
-    return (cmd, tuple(sorted(flags.items())), flag_findings + req_findings)
+    val_findings = _check_flag_values(cmd, flags)
+    all_findings = conflict_findings + flag_findings + req_findings + val_findings
+    return (cmd, tuple(sorted(flags.items())), all_findings)
 
 
 def _normalize_trust_root(trust_root: str) -> str:
@@ -277,3 +393,62 @@ def plan_seam_roundtrip(
     if roundtrip_count < max_roundtrips:
         return ("rebuild_units", sorted_units, False)
     return ("human_card", sorted_units, True)
+
+
+def _finding_to_dict(finding: Finding) -> dict[str, str]:
+    return {
+        "code": finding.code,
+        "severity": finding.severity,
+        "pointer": finding.pointer,
+        "message": finding.message,
+    }
+
+
+def _escape_text_line(value: str) -> str:
+    return value.replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _format_receipt_text(
+    command: str,
+    ok: bool,
+    summary: str,
+    details: tuple[tuple[str, str], ...],
+    findings: tuple[Finding, ...],
+) -> str:
+    status = "PASS"
+    if not ok:
+        status = "FAIL"
+    lines = [
+        f"command={_escape_text_line(command)}",
+        f"status={status}",
+        f"summary={_escape_text_line(summary)}",
+    ]
+    for key, value in details:
+        lines.append(f"{_escape_text_line(key)}={_escape_text_line(value)}")
+    for item in findings:
+        sev = _escape_text_line(item.severity)
+        code = _escape_text_line(item.code)
+        ptr = _escape_text_line(item.pointer)
+        msg = _escape_text_line(item.message)
+        lines.append(f"[{sev}] {code} ({ptr}): {msg}")
+    return "\n".join(lines)
+
+
+def format_cli_receipt(
+    command: str,
+    ok: bool,
+    summary: str,
+    details: tuple[tuple[str, str], ...],
+    findings: tuple[Finding, ...],
+    as_json: bool,
+) -> str:
+    if as_json:
+        payload = {
+            "command": command,
+            "ok": bool(ok),
+            "summary": summary,
+            "details": dict(details),
+            "findings": [_finding_to_dict(item) for item in findings],
+        }
+        return json.dumps(payload, sort_keys=True)
+    return _format_receipt_text(command, ok, summary, details, findings)

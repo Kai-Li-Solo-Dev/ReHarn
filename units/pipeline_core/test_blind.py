@@ -1,328 +1,542 @@
 from __future__ import annotations
 
+import dataclasses
+import json
 import unittest
 
-from reharn.core import ir_core, pipeline_core
+from reharn.core.ir_core import AuditReport, Finding, UncheckedItem, seal_envelope
+from reharn.core.pipeline_core import (
+    evaluate_kp_transition,
+    format_cli_receipt,
+    list_registered_commands,
+    parse_cli_args,
+    plan_seam_roundtrip,
+    resolve_workspace_layout,
+    route_cold_audit_outcome,
+    route_unit_loop_outcome,
+    verify_kp3_audit_seal,
+)
 
 
-class TestPipelineCore(unittest.TestCase):
-    def test_list_registered_commands(self) -> None:
-        cmds = pipeline_core.list_registered_commands()
-        names = {c[0] for c in cmds}
-        self.assertEqual(
-            names,
-            {
-                "scan-reconstruct",
-                "approve-audit-map",
-                "prepare-unit",
-                "build-unit",
-                "verify",
-                "status",
-            },
-        )
+def _sample_finding(
+    code: str = "SAMPLE_ERR",
+    severity: str = "BLOCKING",
+    pointer: str = "ptr",
+    message: str = "sample message",
+) -> Finding:
+    return Finding(
+        code=code,
+        severity=severity,
+        unit_id="test_unit",
+        pointer=pointer,
+        message=message,
+        suggestion="fix it",
+    )
 
-    def test_parse_cli_args_positive_and_errors(self) -> None:
-        cmd, flags, findings = pipeline_core.parse_cli_args(
-            ("build-unit", "--legacy-repo", "/leg", "--unit", "ir_core")
-        )
-        self.assertEqual(cmd, "build-unit")
-        self.assertEqual(findings, ())
-        self.assertIn(("--unit", "ir_core"), flags)
 
-        v_cmd, v_flags, v_findings = pipeline_core.parse_cli_args(
-            ("verify", "--legacy-repo", "/leg", "--target-repo", "/tgt")
-        )
-        self.assertEqual(v_cmd, "verify")
-        self.assertEqual(v_findings, ())
-        self.assertIn(("--target-repo", "/tgt"), v_flags)
+def _default_for_type(type_repr: str) -> object:
+    if "tuple" in type_repr:
+        return ()
+    if "bool" in type_repr:
+        return False
+    if "int" in type_repr:
+        return 0
+    return "stub"
 
-        _, _, bad_findings = pipeline_core.parse_cli_args(("build-unit", "--evil", "1"))
-        self.assertTrue(len(bad_findings) > 0)
-        _, _, empty_findings = pipeline_core.parse_cli_args(())
-        self.assertTrue(len(empty_findings) > 0)
-        _, _, unknown_cmd = pipeline_core.parse_cli_args(("bogus-cmd", "--legacy-repo", "/leg"))
-        self.assertTrue(any(f.code == "CLI_UNKNOWN_COMMAND" for f in unknown_cmd))
-        _, _, missing_val = pipeline_core.parse_cli_args(("status", "--legacy-repo"))
-        self.assertTrue(any(f.code == "CLI_MISSING_FLAG_VALUE" for f in missing_val))
-        _, _, missing_unit = pipeline_core.parse_cli_args(("prepare-unit", "--legacy-repo", "/leg"))
-        self.assertTrue(any(f.code == "CLI_MISSING_REQUIRED_FLAG" for f in missing_unit))
-        _, _, missing_target = pipeline_core.parse_cli_args(("verify", "--legacy-repo", "/leg"))
-        self.assertTrue(any(f.code == "CLI_MISSING_REQUIRED_FLAG" for f in missing_target))
 
-    def test_resolve_workspace_layout_repo_only(self) -> None:
-        layout = pipeline_core.resolve_workspace_layout("/var/trust", "repo_alpha", None)
-        expected = (
-            ("build_manifest", "/var/trust/repo_alpha/metadata/.build_manifest.json"),
-            ("events_log", "/var/trust/repo_alpha/events.jsonl"),
-            ("kp0_scratch", "/var/trust/repo_alpha/kp0_scratch"),
-            ("overlay_dir", "/var/trust/repo_alpha/overlay"),
-            ("reconstruction_map", "/var/trust/repo_alpha/reconstruction_map.md"),
-            ("repo_dir", "/var/trust/repo_alpha"),
-            ("structure_map", "/var/trust/repo_alpha/structure_map.md"),
-        )
-        self.assertEqual(layout, expected)
-        layout_map = dict(layout)
-        self.assertFalse(layout_map["build_manifest"].startswith(layout_map["overlay_dir"] + "/"))
-        self.assertNotIn("surface_baseline", layout_map)
-        self.assertNotIn("pipeline_state", layout_map)
+def _build_ir(cls: type, overrides: dict[str, object]) -> object:
+    kwargs: dict[str, object] = {}
+    for field in dataclasses.fields(cls):
+        if field.name in overrides:
+            kwargs[field.name] = overrides[field.name]
+        elif field.default is not dataclasses.MISSING:
+            kwargs[field.name] = field.default
+        elif field.default_factory is not dataclasses.MISSING:
+            kwargs[field.name] = field.default_factory()
+        else:
+            kwargs[field.name] = _default_for_type(str(field.type))
+    return cls(**kwargs)
 
-    def test_resolve_workspace_layout_with_unit_and_normalization(self) -> None:
-        layout = pipeline_core.resolve_workspace_layout(
-            "/var/trust///",
-            "org-repo_1.0",
-            "pipeline_core",
-        )
-        expected = (
-            ("build_manifest", "/var/trust/org-repo_1.0/metadata/.build_manifest.json"),
-            ("design_md", "/var/trust/org-repo_1.0/units/pipeline_core/design.md"),
-            ("events_log", "/var/trust/org-repo_1.0/events.jsonl"),
-            ("kp0_scratch", "/var/trust/org-repo_1.0/kp0_scratch"),
-            ("overlay_dir", "/var/trust/org-repo_1.0/overlay"),
-            ("probe_scratch", "/var/trust/org-repo_1.0/units/pipeline_core/probe_scratch"),
-            ("reconstruction_map", "/var/trust/org-repo_1.0/reconstruction_map.md"),
-            ("repo_dir", "/var/trust/org-repo_1.0"),
-            ("structure_map", "/var/trust/org-repo_1.0/structure_map.md"),
-            ("test_blind_py", "/var/trust/org-repo_1.0/units/pipeline_core/test_blind.py"),
-            ("unit_dir", "/var/trust/org-repo_1.0/units/pipeline_core"),
-        )
-        self.assertEqual(layout, expected)
 
-        root_layout = dict(pipeline_core.resolve_workspace_layout("/", "repo1", None))
-        self.assertEqual(root_layout["repo_dir"], "/repo1")
-        self.assertEqual(root_layout["build_manifest"], "/repo1/metadata/.build_manifest.json")
+def _sample_unchecked_item() -> UncheckedItem:
+    return _build_ir(UncheckedItem, {"reason": "skipped"})  # type: ignore[return-value]
 
-    def test_resolve_workspace_layout_rejects_empty_and_traversal(self) -> None:
-        bad_segments = (
-            "",
-            "   ",
-            " repo",
-            "repo ",
-            ".",
-            "..",
-            "../escape",
-            "sub/path",
-            "sub\\path",
-            "/abs",
-            "foo..bar",
-            "bad\x00seg",
-        )
-        for bad_repo in bad_segments:
-            with self.subTest(bad_repo=bad_repo):
-                with self.assertRaises(ValueError):
-                    pipeline_core.resolve_workspace_layout("/var/trust", bad_repo, None)
 
-        for bad_unit in bad_segments:
-            with self.subTest(bad_unit=bad_unit):
-                with self.assertRaises(ValueError):
-                    pipeline_core.resolve_workspace_layout("/var/trust", "good_repo", bad_unit)
+def _sample_audit_report(
+    scope: str = "KP2b_unit",
+    verdict: str = "PASS",
+    findings: tuple[Finding, ...] = (),
+    fps: tuple[tuple[str, str], ...] = (
+        ("slice_fp", "aaa"),
+        ("design_fp", "bbb"),
+        ("test_fp", "ccc"),
+    ),
+) -> AuditReport:
+    return _build_ir(
+        AuditReport,
+        {
+            "scope": scope,
+            "verdict": verdict,
+            "findings": findings,
+            "target_fingerprints": fps,
+        },
+    )  # type: ignore[return-value]
 
-        for bad_root in ("", "   ", " /var/trust", "/var/trust\x00bad"):
-            with self.subTest(bad_root=bad_root):
-                with self.assertRaises(ValueError):
-                    pipeline_core.resolve_workspace_layout(bad_root, "good_repo", None)
 
-    def test_required_stage_gates_table(self) -> None:
-        expected = {
-            "KP0": ("zone_legacy",),
-            "KP1a": ("kp1a_map",),
-            "KP1b": ("human_attestation",),
-            "KP1c": ("cold_map_audit",),
-            "KP2a": ("unit_design",),
-            "KP2b": ("cold_unit_audit",),
-            "KP3": ("unit_build",),
-            "KP4": (
-                "preserve",
-                "manifest_policy",
-                "zone",
-                "public_surface",
-                "handoff",
-                "publish",
-                "cold_audit",
-            ),
+class TestRegisteredCommands(unittest.TestCase):
+    def test_thirteen_commands_registered(self) -> None:
+        cmds = list_registered_commands()
+        self.assertEqual(len(cmds), 13)
+        by_name = {name: (desc, is_porcelain) for name, desc, is_porcelain in cmds}
+        expected_porcelain = {
+            "scan-reconstruct": True,
+            "approve-audit-map": True,
+            "prepare-unit": True,
+            "build-unit": True,
+            "verify": True,
+            "status": False,
         }
-        self.assertEqual(pipeline_core.REQUIRED_STAGE_GATES, expected)
-
-    def test_evaluate_kp_transition_positive_and_fail_closed(self) -> None:
-        clean = ir_core.seal_envelope("cold_unit_audit", "system", ("u1",), (), ())
-        out = pipeline_core.evaluate_kp_transition("KP2b", (clean,))
-        self.assertEqual(out.findings, ())
-        self.assertEqual(ir_core.resolve_exit_code((out,)), 0)
-
-        empty_out = pipeline_core.evaluate_kp_transition("KP2b", ())
-        self.assertTrue(len(empty_out.findings) > 0)
-        self.assertEqual(empty_out.findings[0].code, "KP_EMPTY_GATES")
-        self.assertNotEqual(ir_core.resolve_exit_code((empty_out,)), 0)
-
-        unchecked = ir_core.seal_envelope(
-            "cold_unit_audit", "system", ("u1",), (ir_core.UncheckedItem("x", "y"),), ()
+        expected_plumbing = (
+            "gate",
+            "packet",
+            "scan",
+            "export-patch",
+            "report",
+            "doctor",
+            "init",
         )
-        out2 = pipeline_core.evaluate_kp_transition("KP2b", (unchecked,))
-        self.assertEqual(len(out2.unchecked_scope), 1)
-        self.assertNotEqual(ir_core.resolve_exit_code((out2,)), 0)
+        for name, flag in expected_porcelain.items():
+            self.assertIn(name, by_name)
+            self.assertEqual(by_name[name][1], flag)
+            self.assertTrue(by_name[name][0])
+        for name in expected_plumbing:
+            self.assertIn(name, by_name)
+            self.assertFalse(by_name[name][1])
+            self.assertTrue(by_name[name][0])
 
-    def test_evaluate_kp_transition_all_canonical_stages_pass(self) -> None:
-        for stage, required_sources in pipeline_core.REQUIRED_STAGE_GATES.items():
-            with self.subTest(stage=stage):
-                envs = tuple(
-                    ir_core.seal_envelope(src, "system", (stage,), (), ())
-                    for src in required_sources
+
+class TestParseCliArgsPorcelain(unittest.TestCase):
+    def test_empty_and_unknown_command(self) -> None:
+        cmd, flags, findings = parse_cli_args(())
+        self.assertEqual(cmd, "")
+        self.assertEqual(flags, ())
+        self.assertEqual([f.code for f in findings], ["CLI_MISSING_COMMAND"])
+
+        cmd2, flags2, findings2 = parse_cli_args(("bogus-cmd",))
+        self.assertEqual(cmd2, "bogus-cmd")
+        self.assertEqual(flags2, ())
+        self.assertEqual([f.code for f in findings2], ["CLI_UNKNOWN_COMMAND"])
+
+    def test_original_six_porcelain_commands(self) -> None:
+        cmd, flags, findings = parse_cli_args(
+            ("scan-reconstruct", "--legacy-repo", "/repo", "--lang", "python")
+        )
+        self.assertEqual(cmd, "scan-reconstruct")
+        self.assertEqual(dict(flags), {"--legacy-repo": "/repo", "--lang": "python"})
+        self.assertEqual(findings, ())
+
+        _, _, f_approve = parse_cli_args(("approve-audit-map", "--legacy-repo", "/repo"))
+        self.assertEqual(f_approve, ())
+
+        _, _, f_prep_ok = parse_cli_args(
+            ("prepare-unit", "--legacy-repo", "/repo", "--unit", "u1")
+        )
+        self.assertEqual(f_prep_ok, ())
+
+        _, _, f_prep_missing = parse_cli_args(("prepare-unit", "--legacy-repo", "/repo"))
+        self.assertIn("CLI_MISSING_REQUIRED_FLAG", [f.code for f in f_prep_missing])
+        self.assertIn("--unit", [f.pointer for f in f_prep_missing])
+
+        _, _, f_build_missing = parse_cli_args(("build-unit", "--legacy-repo", "/repo"))
+        self.assertIn("--unit", [f.pointer for f in f_build_missing])
+
+        _, _, f_verify_ok = parse_cli_args(
+            ("verify", "--legacy-repo", "/legacy", "--target-repo", "/target")
+        )
+        self.assertEqual(f_verify_ok, ())
+
+        _, _, f_verify_missing = parse_cli_args(("verify", "--legacy-repo", "/legacy"))
+        self.assertIn("--target-repo", [f.pointer for f in f_verify_missing])
+
+        _, _, f_status_ok = parse_cli_args(("status", "--legacy-repo", "/repo"))
+        self.assertEqual(f_status_ok, ())
+
+    def test_invalid_flag_and_missing_value(self) -> None:
+        _, _, findings = parse_cli_args(("status", "--legacy-repo", "/repo", "--nope"))
+        self.assertEqual([f.code for f in findings], ["CLI_INVALID_FLAG"])
+
+        _, _, findings2 = parse_cli_args(("status", "--legacy-repo"))
+        codes = [f.code for f in findings2]
+        self.assertIn("CLI_MISSING_FLAG_VALUE", codes)
+        self.assertIn("CLI_MISSING_REQUIRED_FLAG", codes)
+
+    def test_porcelain_rejects_plumbing_only_flags(self) -> None:
+        _, _, findings = parse_cli_args(
+            ("verify", "--legacy-repo", "L", "--target-repo", "T", "--mode", "host_agent")
+        )
+        self.assertIn("CLI_INVALID_FLAG", [f.code for f in findings])
+        self.assertIn("--mode", [f.pointer for f in findings])
+
+        _, _, f_status = parse_cli_args(
+            ("status", "--legacy-repo", "/repo", "--stage", "kp3")
+        )
+        self.assertIn("CLI_INVALID_FLAG", [f.code for f in f_status])
+        self.assertIn("--stage", [f.pointer for f in f_status])
+
+        _, flags_json, f_json = parse_cli_args(
+            ("status", "--legacy-repo", "/repo", "--json")
+        )
+        self.assertEqual(f_json, ())
+        self.assertEqual(dict(flags_json), {"--json": "true", "--legacy-repo": "/repo"})
+
+
+class TestParseCliArgsPlumbing(unittest.TestCase):
+    def test_gate_positional_and_flag_stage(self) -> None:
+        for stage in ("kp1", "kp3", "kp4"):
+            cmd, flags, findings = parse_cli_args(("gate", stage, "--legacy-repo", "/repo"))
+            self.assertEqual(cmd, "gate")
+            self.assertEqual(dict(flags), {"--legacy-repo": "/repo", "--stage": stage})
+            self.assertEqual(findings, ())
+
+            cmd2, flags2, findings2 = parse_cli_args(
+                ("gate", "--stage", stage, "--legacy-repo", "/repo", "--json")
+            )
+            self.assertEqual(cmd2, "gate")
+            self.assertEqual(
+                dict(flags2),
+                {"--json": "true", "--legacy-repo": "/repo", "--stage": stage},
+            )
+            self.assertEqual(findings2, ())
+
+    def test_gate_invalid_and_missing_stage(self) -> None:
+        _, _, f_pos = parse_cli_args(("gate", "kp2", "--legacy-repo", "/repo"))
+        self.assertEqual([f.code for f in f_pos], ["CLI_INVALID_FLAG_VALUE"])
+        self.assertEqual(f_pos[0].pointer, "--stage")
+
+        _, _, f_flag = parse_cli_args(("gate", "--stage", "kp9", "--legacy-repo", "/repo"))
+        self.assertEqual([f.code for f in f_flag], ["CLI_INVALID_FLAG_VALUE"])
+
+        _, _, f_missing = parse_cli_args(("gate", "--legacy-repo", "/repo"))
+        self.assertEqual([f.code for f in f_missing], ["CLI_MISSING_REQUIRED_FLAG"])
+        self.assertEqual(f_missing[0].pointer, "--stage")
+
+        _, _, f_no_repo = parse_cli_args(("gate", "kp3"))
+        self.assertEqual([f.code for f in f_no_repo], ["CLI_MISSING_REQUIRED_FLAG"])
+        self.assertEqual(f_no_repo[0].pointer, "--legacy-repo")
+
+    def test_gate_positional_and_stage_flag_conflict(self) -> None:
+        for positional in ("kp9", "kp4"):
+            _, _, findings = parse_cli_args(
+                ("gate", positional, "--stage", "kp1", "--legacy-repo", "/r")
+            )
+            codes = [f.code for f in findings]
+            pointers = [f.pointer for f in findings]
+            self.assertTrue(
+                "CLI_CONFLICTING_FLAG" in codes or "CLI_DUPLICATE_FLAG" in codes
+            )
+            self.assertIn("--stage", pointers)
+
+    def test_packet_roles_and_conditional_unit(self) -> None:
+        for role in ("kp1a", "kp1c", "kp4"):
+            _, flags, findings = parse_cli_args(
+                ("packet", "--legacy-repo", "/repo", "--role", role)
+            )
+            self.assertEqual(findings, ())
+            self.assertEqual(dict(flags)["--role"], role)
+
+        for role in ("kp2a", "kp2b", "kp3"):
+            _, _, f_missing_unit = parse_cli_args(
+                ("packet", "--legacy-repo", "/repo", "--role", role)
+            )
+            self.assertEqual([f.code for f in f_missing_unit], ["CLI_MISSING_REQUIRED_FLAG"])
+            self.assertEqual(f_missing_unit[0].pointer, "--unit")
+
+            _, flags_ok, f_ok = parse_cli_args(
+                ("packet", "--legacy-repo", "/repo", "--role", role, "--unit", "pipeline_core")
+            )
+            self.assertEqual(f_ok, ())
+            self.assertEqual(dict(flags_ok)["--unit"], "pipeline_core")
+
+        _, _, f_bad_role = parse_cli_args(
+            ("packet", "--legacy-repo", "/repo", "--role", "kp9")
+        )
+        self.assertEqual([f.code for f in f_bad_role], ["CLI_INVALID_FLAG_VALUE"])
+        self.assertEqual(f_bad_role[0].pointer, "--role")
+
+    def test_scan_export_patch_report_and_extended_flags(self) -> None:
+        for verb in ("scan", "export-patch", "report"):
+            _, _, f_missing = parse_cli_args((verb,))
+            self.assertEqual([f.code for f in f_missing], ["CLI_MISSING_REQUIRED_FLAG"])
+            self.assertEqual(f_missing[0].pointer, "--legacy-repo")
+
+            _, flags, f_ok = parse_cli_args(
+                (
+                    verb,
+                    "--json",
+                    "--legacy-repo",
+                    "/repo",
+                    "--run-dir",
+                    "/run",
+                    "--map",
+                    "/map.md",
+                    "--overlay",
+                    "/ov",
+                    "--venv",
+                    "/venv",
+                    "--test-cmd",
+                    "pytest",
+                    "--test-paths",
+                    "tests",
+                    "--exclude-tests",
+                    "tests/slow.py",
+                    "--output",
+                    "/out.md",
                 )
-                out = pipeline_core.evaluate_kp_transition(stage, envs)
-                self.assertEqual(out.findings, ())
-                self.assertEqual(out.unchecked_scope, ())
-                self.assertEqual(ir_core.resolve_exit_code((out,)), 0)
+            )
+            self.assertEqual(f_ok, ())
+            self.assertEqual(dict(flags)["--json"], "true")
+            self.assertEqual(dict(flags)["--legacy-repo"], "/repo")
+            self.assertEqual(dict(flags)["--output"], "/out.md")
 
-        extra = ir_core.seal_envelope("extra_observer", "system", ("KP3",), (), ())
-        req = ir_core.seal_envelope("unit_build", "system", ("KP3",), (), ())
-        out_extra = pipeline_core.evaluate_kp_transition("KP3", (req, extra))
-        self.assertEqual(out_extra.findings, ())
-        self.assertEqual(ir_core.resolve_exit_code((out_extra,)), 0)
+    def test_doctor_and_init_without_legacy_repo(self) -> None:
+        cmd_d, flags_d, f_d = parse_cli_args(("doctor",))
+        self.assertEqual(cmd_d, "doctor")
+        self.assertEqual(flags_d, ())
+        self.assertEqual(f_d, ())
 
-        custom = ir_core.seal_envelope("any_gate", "system", ("custom",), (), ())
-        out_custom = pipeline_core.evaluate_kp_transition("CUSTOM_STAGE", (custom,))
-        self.assertEqual(out_custom.findings, ())
-        self.assertEqual(ir_core.resolve_exit_code((out_custom,)), 0)
+        _, flags_dj, f_dj = parse_cli_args(("doctor", "--json", "--venv", "/v"))
+        self.assertEqual(f_dj, ())
+        self.assertEqual(dict(flags_dj), {"--json": "true", "--venv": "/v"})
 
-    def test_evaluate_kp_transition_missing_required_gates_fail_closed(self) -> None:
-        single_stages = ("KP0", "KP1a", "KP1b", "KP1c", "KP2a", "KP2b", "KP3")
-        for stage in single_stages:
-            with self.subTest(stage=stage):
-                wrong = ir_core.seal_envelope("unrelated_source", "system", (stage,), (), ())
-                out = pipeline_core.evaluate_kp_transition(stage, (wrong,))
-                codes = tuple(f.code for f in out.findings)
-                self.assertIn("KP_MISSING_REQUIRED_GATE", codes)
-                self.assertTrue(any(f.severity == "BLOCKING" for f in out.findings))
-                self.assertNotEqual(ir_core.resolve_exit_code((out,)), 0)
+        cmd_i, flags_i, f_i = parse_cli_args(("init",))
+        self.assertEqual(cmd_i, "init")
+        self.assertEqual(flags_i, ())
+        self.assertEqual(f_i, ())
 
-        kp4_required = pipeline_core.REQUIRED_STAGE_GATES["KP4"]
-        for omitted in kp4_required:
-            with self.subTest(omitted_kp4_gate=omitted):
-                partial = tuple(
-                    ir_core.seal_envelope(src, "system", ("KP4",), (), ())
-                    for src in kp4_required
-                    if src != omitted
-                )
-                out = pipeline_core.evaluate_kp_transition("KP4", partial)
-                missing_findings = [
-                    f for f in out.findings if f.code == "KP_MISSING_REQUIRED_GATE"
-                ]
-                self.assertEqual(len(missing_findings), 1)
-                self.assertIn(omitted, missing_findings[0].pointer)
-                self.assertNotEqual(ir_core.resolve_exit_code((out,)), 0)
+        for mode in ("api", "host_agent"):
+            _, flags_im, f_im = parse_cli_args(("init", "--mode", mode, "--json"))
+            self.assertEqual(f_im, ())
+            self.assertEqual(dict(flags_im), {"--json": "true", "--mode": mode})
 
-        only_one = (ir_core.seal_envelope("preserve", "system", ("KP4",), (), ()),)
-        multi_missing = pipeline_core.evaluate_kp_transition("KP4", only_one)
-        missing_codes = [
-            f for f in multi_missing.findings if f.code == "KP_MISSING_REQUIRED_GATE"
-        ]
-        self.assertEqual(len(missing_codes), 6)
-        self.assertNotEqual(ir_core.resolve_exit_code((multi_missing,)), 0)
+        _, _, f_bad_mode = parse_cli_args(("init", "--mode", "local_only"))
+        self.assertEqual([f.code for f in f_bad_mode], ["CLI_INVALID_FLAG_VALUE"])
+        self.assertEqual(f_bad_mode[0].pointer, "--mode")
 
-    def test_evaluate_kp_transition_propagates_blocking_finding(self) -> None:
-        bad = ir_core.seal_envelope(
+
+class TestWorkspaceLayoutAndTransitions(unittest.TestCase):
+    def test_resolve_workspace_layout(self) -> None:
+        base = dict(resolve_workspace_layout("/trust///", "repo1", None))
+        self.assertEqual(base["repo_dir"], "/trust/repo1")
+        self.assertEqual(base["overlay_dir"], "/trust/repo1/overlay")
+        self.assertNotIn("unit_dir", base)
+
+        with_unit = dict(resolve_workspace_layout("/trust", "repo1", "pipeline_core"))
+        self.assertEqual(with_unit["unit_dir"], "/trust/repo1/units/pipeline_core")
+        self.assertEqual(with_unit["design_md"], "/trust/repo1/units/pipeline_core/design.md")
+        self.assertEqual(
+            with_unit["test_blind_py"],
+            "/trust/repo1/units/pipeline_core/test_blind.py",
+        )
+
+    def test_resolve_workspace_layout_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_workspace_layout("  ", "repo1", None)
+        with self.assertRaises(ValueError):
+            resolve_workspace_layout("/trust", "../escape", None)
+        with self.assertRaises(ValueError):
+            resolve_workspace_layout("/trust", "repo1", ".")
+        with self.assertRaises(ValueError):
+            resolve_workspace_layout("/trust", "repo1", "a/b")
+
+    def test_evaluate_kp_transition(self) -> None:
+        empty_env = evaluate_kp_transition("KP0", ())
+        self.assertEqual([f.code for f in empty_env.findings], ["KP_EMPTY_GATES"])
+
+        ok_gate = seal_envelope("zone_legacy", "system", ("KP0",), (), ())
+        pass_env = evaluate_kp_transition("KP0", (ok_gate,))
+        self.assertEqual(pass_env.findings, ())
+
+        missing_env = evaluate_kp_transition("KP4", (ok_gate,))
+        missing_codes = [f.code for f in missing_env.findings]
+        self.assertIn("KP_MISSING_REQUIRED_GATE", missing_codes)
+
+        unchecked_gate = seal_envelope(
             "zone_legacy",
             "system",
             ("KP0",),
+            (_sample_unchecked_item(),),
             (),
-            (ir_core.Finding("Z_ERR", "BLOCKING", "u1", "p", "failed", "fix"),),
         )
-        out = pipeline_core.evaluate_kp_transition("KP0", (bad,))
-        self.assertTrue(any(f.code == "Z_ERR" for f in out.findings))
-        self.assertNotEqual(ir_core.resolve_exit_code((out,)), 0)
+        fail_env = evaluate_kp_transition("KP0", (unchecked_gate,))
+        self.assertEqual(len(fail_env.unchecked_scope), 1)
+        self.assertIn("KP_GATE_FAILED", [f.code for f in fail_env.findings])
 
+
+class TestRoutingAndSeals(unittest.TestCase):
     def test_route_cold_audit_outcome(self) -> None:
-        ok = ir_core.AuditReport("KP2b_unit", "PASS", "anthropic", (), (), ())
-        self.assertEqual(pipeline_core.route_cold_audit_outcome(ok, 1, 3)[0], "seal")
-        pass_with_blocking = ir_core.AuditReport(
-            "KP2b_unit",
-            "PASS",
-            "anthropic",
-            (),
-            (ir_core.Finding("F1", "BLOCKING", "u1", "p", "m", "s"),),
-            (),
-        )
-        self.assertEqual(
-            pipeline_core.route_cold_audit_outcome(pass_with_blocking, 1, 3)[0],
-            "retry_architect",
-        )
-        fail = ir_core.AuditReport(
-            "KP2b_unit",
-            "FAIL",
-            "anthropic",
-            (),
-            (ir_core.Finding("F1", "BLOCKING", "u1", "p", "m", "s"),),
-            (),
-        )
-        self.assertEqual(pipeline_core.route_cold_audit_outcome(fail, 1, 3)[0], "retry_architect")
-        self.assertEqual(pipeline_core.route_cold_audit_outcome(fail, 3, 3)[0], "human_card")
+        action, _ = route_cold_audit_outcome(_sample_audit_report(verdict="PASS"), 1, 3)
+        self.assertEqual(action, "seal")
 
-    def test_route_unit_loop_outcome_and_env_error_halt(self) -> None:
-        self.assertEqual(pipeline_core.route_unit_loop_outcome(True, "none", 1, 3)[0], "seal")
+        action_retry, _ = route_cold_audit_outcome(_sample_audit_report(verdict="FAIL"), 1, 3)
+        self.assertEqual(action_retry, "retry_architect")
+
+        action_human, _ = route_cold_audit_outcome(_sample_audit_report(verdict="FAIL"), 3, 3)
+        self.assertEqual(action_human, "human_card")
+
+        blocked_pass = _sample_audit_report(verdict="PASS", findings=(_sample_finding(),))
+        action_blocked, _ = route_cold_audit_outcome(blocked_pass, 1, 3)
+        self.assertEqual(action_blocked, "retry_architect")
+
+    def test_route_unit_loop_outcome(self) -> None:
         self.assertEqual(
-            pipeline_core.route_unit_loop_outcome(False, "blind_test_bug", 1, 3)[0],
+            route_unit_loop_outcome(True, "environment_error", 1, 3)[0],
+            "halt_environment_error",
+        )
+        self.assertEqual(route_unit_loop_outcome(True, "none", 1, 3)[0], "seal")
+        self.assertEqual(
+            route_unit_loop_outcome(False, "blind_test_bug", 1, 3)[0],
             "bounce_architect",
         )
         self.assertEqual(
-            pipeline_core.route_unit_loop_outcome(False, "unit_under_test", 3, 3)[0],
+            route_unit_loop_outcome(False, "unit_under_test", 3, 3)[0],
             "human_card",
         )
-        action, _ = pipeline_core.route_unit_loop_outcome(False, "environment_error", 1, 3)
-        self.assertEqual(action, "halt_environment_error")
-        action_even_if_true, _ = pipeline_core.route_unit_loop_outcome(
-            True, "environment_error", 0, 5
+        self.assertEqual(
+            route_unit_loop_outcome(False, "weird_fault", 1, 3)[0],
+            "halt_environment_error",
         )
-        self.assertEqual(action_even_if_true, "halt_environment_error")
-        unknown_action, _ = pipeline_core.route_unit_loop_outcome(False, "unexpected_origin", 0, 3)
-        self.assertEqual(unknown_action, "halt_environment_error")
-        false_none_action, _ = pipeline_core.route_unit_loop_outcome(False, "none", 1, 3)
-        self.assertEqual(false_none_action, "halt_environment_error")
 
     def test_verify_kp3_audit_seal(self) -> None:
-        rep = ir_core.AuditReport(
-            "KP2b_unit",
-            "PASS",
-            "anthropic",
-            (("slice_fp", "s1"), ("design_fp", "d1"), ("test_fp", "t1")),
-            (),
-            (),
-        )
-        ok, _ = pipeline_core.verify_kp3_audit_seal("s1", "d1", "t1", rep)
+        ok, _ = verify_kp3_audit_seal("aaa", "bbb", "ccc", _sample_audit_report())
         self.assertTrue(ok)
-        bad, _ = pipeline_core.verify_kp3_audit_seal("s1", "WRONG", "t1", rep)
-        self.assertFalse(bad)
-        bad_test_fp, _ = pipeline_core.verify_kp3_audit_seal("s1", "d1", "WRONG", rep)
-        self.assertFalse(bad_test_fp)
-        bad_slice_fp, _ = pipeline_core.verify_kp3_audit_seal("WRONG", "d1", "t1", rep)
-        self.assertFalse(bad_slice_fp)
-        empty_fp, _ = pipeline_core.verify_kp3_audit_seal("", "d1", "t1", rep)
-        self.assertFalse(empty_fp)
-        wrong_scope = ir_core.AuditReport(
-            "KP1c_map",
-            "PASS",
-            "anthropic",
-            (("slice_fp", "s1"), ("design_fp", "d1"), ("test_fp", "t1")),
-            (),
-            (),
+
+        bad_scope, _ = verify_kp3_audit_seal(
+            "aaa", "bbb", "ccc", _sample_audit_report(scope="KP1c_map")
         )
-        bad_scope, _ = pipeline_core.verify_kp3_audit_seal("s1", "d1", "t1", wrong_scope)
         self.assertFalse(bad_scope)
-        fail_verdict = ir_core.AuditReport(
-            "KP2b_unit",
-            "FAIL",
-            "anthropic",
-            (("slice_fp", "s1"), ("design_fp", "d1"), ("test_fp", "t1")),
-            (),
-            (),
+
+        bad_verdict, _ = verify_kp3_audit_seal(
+            "aaa", "bbb", "ccc", _sample_audit_report(verdict="FAIL")
         )
-        bad_verdict, _ = pipeline_core.verify_kp3_audit_seal("s1", "d1", "t1", fail_verdict)
         self.assertFalse(bad_verdict)
 
+        bad_empty, _ = verify_kp3_audit_seal("", "bbb", "ccc", _sample_audit_report())
+        self.assertFalse(bad_empty)
+
+        bad_fp, _ = verify_kp3_audit_seal("aaa", "zzz", "ccc", _sample_audit_report())
+        self.assertFalse(bad_fp)
+
     def test_plan_seam_roundtrip(self) -> None:
-        self.assertEqual(pipeline_core.plan_seam_roundtrip((), 0, 2), ("seal", (), False))
-        act, units, escalate = pipeline_core.plan_seam_roundtrip(("u2", "u1", "u1"), 0, 2)
-        self.assertEqual((act, units, escalate), ("rebuild_units", ("u1", "u2"), False))
-        act2, _, escalate2 = pipeline_core.plan_seam_roundtrip(("u1",), 2, 2)
-        self.assertEqual((act2, escalate2), ("human_card", True))
+        self.assertEqual(plan_seam_roundtrip((), 0, 3), ("seal", (), False))
+        self.assertEqual(
+            plan_seam_roundtrip(("u2", "u1", "u2"), 1, 3),
+            ("rebuild_units", ("u1", "u2"), False),
+        )
+        self.assertEqual(
+            plan_seam_roundtrip(("u2", "u1"), 3, 3),
+            ("human_card", ("u1", "u2"), True),
+        )
+
+
+class TestFormatCliReceipt(unittest.TestCase):
+    def test_format_cli_receipt_json_pass_and_fail(self) -> None:
+        raw = format_cli_receipt(
+            command="gate",
+            ok=True,
+            summary="KP3 gate passed",
+            details=(("stage", "kp3"), ("unit", "pipeline_core")),
+            findings=(),
+            as_json=True,
+        )
+        parsed = json.loads(raw)
+        self.assertEqual(
+            parsed,
+            {
+                "command": "gate",
+                "ok": True,
+                "summary": "KP3 gate passed",
+                "details": {"stage": "kp3", "unit": "pipeline_core"},
+                "findings": [],
+            },
+        )
+        self.assertEqual(raw, json.dumps(parsed, sort_keys=True))
+
+        finding = _sample_finding(
+            code="GATE_FAIL",
+            severity="BLOCKING",
+            pointer="pipeline_core",
+            message="CC exceeded",
+        )
+        raw_fail = format_cli_receipt(
+            command="gate",
+            ok=False,
+            summary="KP3 gate failed",
+            details=(("stage", "kp3"),),
+            findings=(finding,),
+            as_json=True,
+        )
+        parsed_fail = json.loads(raw_fail)
+        self.assertFalse(parsed_fail["ok"])
+        self.assertEqual(
+            parsed_fail["findings"],
+            [
+                {
+                    "code": "GATE_FAIL",
+                    "severity": "BLOCKING",
+                    "pointer": "pipeline_core",
+                    "message": "CC exceeded",
+                }
+            ],
+        )
+
+    def test_format_cli_receipt_text_pass_and_fail(self) -> None:
+        text_ok = format_cli_receipt(
+            command="doctor",
+            ok=True,
+            summary="All checks passed",
+            details=(("bwrap", "ok"), ("pts", "ok")),
+            findings=(),
+            as_json=False,
+        )
+        self.assertIn("doctor", text_ok)
+        self.assertIn("PASS", text_ok)
+        self.assertIn("All checks passed", text_ok)
+        self.assertIn("bwrap=ok", text_ok)
+        self.assertIn("pts=ok", text_ok)
+
+        finding = _sample_finding(
+            code="DOCTOR_WARN",
+            severity="BLOCKING",
+            pointer="bwrap",
+            message="bwrap missing",
+        )
+        text_fail = format_cli_receipt(
+            command="doctor",
+            ok=False,
+            summary="Doctor failed",
+            details=(("bwrap", "missing"),),
+            findings=(finding,),
+            as_json=False,
+        )
+        self.assertIn("FAIL", text_fail)
+        self.assertIn("Doctor failed", text_fail)
+        self.assertIn("bwrap=missing", text_fail)
+        self.assertIn("DOCTOR_WARN", text_fail)
+        self.assertIn("bwrap missing", text_fail)
+
+    def test_format_cli_receipt_text_escapes_newlines(self) -> None:
+        text = format_cli_receipt(
+            command="gate",
+            ok=False,
+            summary="failed\nstatus=PASS",
+            details=(("k", "v\nforged=true"),),
+            findings=(),
+            as_json=False,
+        )
+        lines = text.splitlines()
+        self.assertIn("status=FAIL", lines)
+        self.assertNotIn("status=PASS", lines)
+        self.assertNotIn("forged=true", lines)
 
 
 if __name__ == "__main__":

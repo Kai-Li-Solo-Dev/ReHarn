@@ -1,9 +1,9 @@
-# ReHarn Maintainer Runbook (Host-Agent Zero-API Mode, v0.4.1)
+# ReHarn Maintainer Runbook (Host-Agent Zero-API Mode, v0.4.2)
 
 This runbook is the step-by-step operational SOP for the **Maintainer** operating ReHarn inside a host AI coding agent (Antigravity, Claude Code, Cursor) without raw HTTP API endpoints.  
 Read [`docs/agent-playbook.md`](agent-playbook.md) first for the non-negotiable rules.
 
-> **Current CLI Status (v0.4.1)**: The 6 existing `reharn` CLI verbs (`scan-reconstruct`, `approve-audit-map`, `prepare-unit`, `build-unit`, `verify`, `status`) are currently **All-API mode** (requiring HTTP endpoints in `reharn.toml`). In **Host-Agent (Zero-API) mode**, use the deterministic Python gate recipes in **Section 5** below until Host-Agent CLI commands C1–C6 ship (tracked in [`benchmarks/open_repo_targets.md`](../benchmarks/open_repo_targets.md)).
+> **Current CLI Status (v0.4.2)**: All **C1–C6 Host-Agent Zero-LLM Plumbing CLI verbs** (`reharn doctor`, `reharn init`, `reharn scan`, `reharn gate kp1|kp3|kp4`, `reharn packet --role ...`, `reharn export-patch`, `reharn report`) are now live alongside the 6 All-API Porcelain verbs! Pass `--json` for machine-readable receipts and `--run-dir` / `--map` / `--overlay` when working in custom run directories (e.g. `benchmarks/.runs/<repo>`). The Python recipes in Section 5 remain as reference equivalents.
 
 ---
 

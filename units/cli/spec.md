@@ -1,11 +1,11 @@
 # Unit Spec: `cli`
 
 - **unit_id**: `cli`
-- **order**: `21`
+- **order**: `23`
 - **file**: `reharn/units/cli.py`
 - **zone**: `unit`
 - **cut_scope**: `reconstruct`
-- **depends_on**: `["ir_core", "role_contract_core", "pipeline_core", "stage_baseline_map", "stage_unit_verify"]`
+- **depends_on**: `["ir_core", "role_contract_core", "pipeline_core", "stage_baseline_map", "stage_unit_verify", "local_gates", "host_ops"]`
 - **allowed_env**: `[]`
 - **allowed_meta_imports**: `["sys"]`
 - **complexity_ceilings**: `max_cc = 6`, `max_nesting = 3`, `max_lines = 25`
@@ -13,7 +13,7 @@
 
 ## Responsibility
 
-Provide the 6-verb CLI entry point (`scan-reconstruct`, `approve-audit-map`, `prepare-unit`, `build-unit`, `verify`, `status`) with dual-tree flags (`--legacy-repo`, `--target-repo`, `--unit`, `--lang`), output secret redaction, and fail-closed exit codes.
+Provide the 13-verb CLI entry point (6 Porcelain All-API verbs + 7 Plumbing Host-Agent verbs: `scan`, `gate`, `export-patch`, `report`, `packet`, `doctor`, `init`) with JSON-safe output secret redaction and fail-closed exit codes.
 
 ## Invariants
 

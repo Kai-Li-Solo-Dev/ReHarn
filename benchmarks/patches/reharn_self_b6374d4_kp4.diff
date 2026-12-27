@@ -1,0 +1,2232 @@
+--- a/reharn/core/pipeline_core.py
++++ b/reharn/core/pipeline_core.py
+@@ -1,4 +1,6 @@
+ from __future__ import annotations
++
++import json
+ 
+ from reharn.core.ir_core import (
+     BLOCKING_SEVERITIES,
+@@ -17,9 +19,65 @@
+     ("build-unit", "Run KP3 blind whole-unit builder + Zone probe", True),
+     ("verify", "Run KP4 patch apply + System Gate + Cold Diff Audit", True),
+     ("status", "Show read-only pipeline state and sealed units", False),
++    ("gate", "Run deterministic Host-Agent KP1/KP3/KP4 gate", False),
++    ("packet", "Emit read-only role file list and blindness contract", False),
++    ("scan", "Run standalone zero-LLM KP0 Map-to-Env and optional test scan", False),
++    ("export-patch", "Export clean kp4.diff and build manifest outside overlay", False),
++    ("report", "Render Markdown or JSON summary of KP0-KP4 receipts", False),
++    ("doctor", "Run pre-flight host, sandbox, venv, and git checks", False),
++    ("init", "Generate host-only reharn.toml template", False),
+ )
+ 
+-VALID_FLAGS: tuple[str, ...] = ("--legacy-repo", "--target-repo", "--unit", "--lang")
++BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)
++_PORCELAIN_COMMANDS: tuple[str, ...] = (
++    "scan-reconstruct",
++    "approve-audit-map",
++    "prepare-unit",
++    "build-unit",
++    "verify",
++    "status",
++)
++_PORCELAIN_VALUE_FLAGS: tuple[str, ...] = (
++    "--legacy-repo",
++    "--target-repo",
++    "--unit",
++    "--lang",
++)
++_PLUMBING_VALUE_FLAGS: tuple[str, ...] = (
++    "--stage",
++    "--role",
++    "--run-dir",
++    "--map",
++    "--overlay",
++    "--venv",
++    "--test-cmd",
++    "--test-paths",
++    "--exclude-tests",
++    "--output",
++    "--mode",
++)
++VALID_FLAGS: tuple[str, ...] = _PORCELAIN_VALUE_FLAGS + _PLUMBING_VALUE_FLAGS
++_REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]] = {
++    "scan-reconstruct": ("--legacy-repo",),
++    "approve-audit-map": ("--legacy-repo",),
++    "prepare-unit": ("--legacy-repo", "--unit"),
++    "build-unit": ("--legacy-repo", "--unit"),
++    "verify": ("--legacy-repo", "--target-repo"),
++    "status": ("--legacy-repo",),
++    "gate": ("--legacy-repo", "--stage"),
++    "packet": ("--legacy-repo", "--role"),
++    "scan": ("--legacy-repo",),
++    "export-patch": ("--legacy-repo",),
++    "report": ("--legacy-repo",),
++    "doctor": (),
++    "init": (),
++}
++_PACKET_UNIT_ROLES: tuple[str, ...] = ("kp2a", "kp2b", "kp3")
++_ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
++    ("gate", "--stage"): ("kp1", "kp3", "kp4"),
++    ("packet", "--role"): ("kp1a", "kp1c", "kp2a", "kp2b", "kp3", "kp4"),
++    ("init", "--mode"): ("api", "host_agent"),
++}
+ REQUIRED_STAGE_GATES: dict[str, tuple[str, ...]] = {
+     "KP0": ("zone_legacy",),
+     "KP1a": ("kp1a_map",),
+@@ -59,13 +117,50 @@
+     return False
+ 
+ 
+-def _parse_flag_pairs(tokens: tuple[str, ...]) -> tuple[dict[str, str], tuple[Finding, ...]]:
+-    flags: dict[str, str] = {}
++def _extract_gate_positional(
++    cmd: str,
++    rest: tuple[str, ...],
++) -> tuple[dict[str, str], tuple[str, ...]]:
++    if cmd == "gate" and rest and not rest[0].startswith("-"):
++        return ({"--stage": rest[0]}, rest[1:])
++    return ({}, rest)
++
++
++def _check_gate_stage_conflict(
++    initial_flags: dict[str, str],
++    tokens: tuple[str, ...],
++) -> tuple[Finding, ...]:
++    if "--stage" in initial_flags and "--stage" in tokens:
++        finding = _make_finding(
++            "CLI_CONFLICTING_FLAG",
++            "--stage",
++            "Conflicting positional stage and --stage flag",
++        )
++        return (finding,)
++    return ()
++
++
++def _allowed_value_flags(cmd: str) -> tuple[str, ...]:
++    if cmd in _PORCELAIN_COMMANDS:
++        return _PORCELAIN_VALUE_FLAGS
++    return VALID_FLAGS
++
++
++def _parse_flag_pairs(
++    tokens: tuple[str, ...],
++    initial_flags: dict[str, str],
++    allowed_flags: tuple[str, ...],
++) -> tuple[dict[str, str], tuple[Finding, ...]]:
++    flags = dict(initial_flags)
+     findings: list[Finding] = []
+     idx = 0
+     while idx < len(tokens):
+         flag = tokens[idx]
+-        if flag not in VALID_FLAGS:
++        if flag in BOOLEAN_FLAGS:
++            flags[flag] = "true"
++            idx += 1
++            continue
++        if flag not in allowed_flags:
+             findings.append(_make_finding("CLI_INVALID_FLAG", flag, f"Unknown flag: {flag}"))
+             idx += 1
+             continue
+@@ -77,14 +172,31 @@
+     return (flags, tuple(findings))
+ 
+ 
++def _needs_packet_unit(cmd: str, flags: dict[str, str]) -> bool:
++    if cmd == "packet" and flags.get("--role") in _PACKET_UNIT_ROLES:
++        return True
++    return False
++
++
+ def _check_required_flags(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]:
+     findings: list[Finding] = []
+-    if "--legacy-repo" not in flags:
+-        findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--legacy-repo", "--legacy-repo required"))
+-    if cmd in ("prepare-unit", "build-unit") and "--unit" not in flags:
++    for flag in _REQUIRED_FLAGS_BY_CMD.get(cmd, ()):
++        if flag not in flags:
++            findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", flag, f"{flag} required"))
++    if _needs_packet_unit(cmd, flags) and "--unit" not in flags:
+         findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--unit", "--unit required"))
+-    if cmd == "verify" and "--target-repo" not in flags:
+-        findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--target-repo", "--target-repo required"))
++    return tuple(findings)
++
++
++def _check_flag_values(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]:
++    findings: list[Finding] = []
++    for (rule_cmd, flag), allowed in _ALLOWED_FLAG_VALUES.items():
++        if rule_cmd != cmd or flag not in flags:
++            continue
++        value = flags[flag]
++        if value not in allowed:
++            msg = f"Invalid value for {flag}: {value}"
++            findings.append(_make_finding("CLI_INVALID_FLAG_VALUE", flag, msg))
+     return tuple(findings)
+ 
+ 
+@@ -101,9 +213,13 @@
+     valid_cmds = {entry[0] for entry in REGISTERED_COMMANDS}
+     if cmd not in valid_cmds:
+         return (cmd, (), (_make_finding("CLI_UNKNOWN_COMMAND", cmd, f"Unknown command: {cmd}"),))
+-    flags, flag_findings = _parse_flag_pairs(argv[1:])
++    initial_flags, tokens = _extract_gate_positional(cmd, argv[1:])
++    conflict_findings = _check_gate_stage_conflict(initial_flags, tokens)
++    flags, flag_findings = _parse_flag_pairs(tokens, initial_flags, _allowed_value_flags(cmd))
+     req_findings = _check_required_flags(cmd, flags)
+-    return (cmd, tuple(sorted(flags.items())), flag_findings + req_findings)
++    val_findings = _check_flag_values(cmd, flags)
++    all_findings = conflict_findings + flag_findings + req_findings + val_findings
++    return (cmd, tuple(sorted(flags.items())), all_findings)
+ 
+ 
+ def _normalize_trust_root(trust_root: str) -> str:
+@@ -277,3 +393,62 @@
+     if roundtrip_count < max_roundtrips:
+         return ("rebuild_units", sorted_units, False)
+     return ("human_card", sorted_units, True)
++
++
++def _finding_to_dict(finding: Finding) -> dict[str, str]:
++    return {
++        "code": finding.code,
++        "severity": finding.severity,
++        "pointer": finding.pointer,
++        "message": finding.message,
++    }
++
++
++def _escape_text_line(value: str) -> str:
++    return value.replace("\r", "\\r").replace("\n", "\\n")
++
++
++def _format_receipt_text(
++    command: str,
++    ok: bool,
++    summary: str,
++    details: tuple[tuple[str, str], ...],
++    findings: tuple[Finding, ...],
++) -> str:
++    status = "PASS"
++    if not ok:
++        status = "FAIL"
++    lines = [
++        f"command={_escape_text_line(command)}",
++        f"status={status}",
++        f"summary={_escape_text_line(summary)}",
++    ]
++    for key, value in details:
++        lines.append(f"{_escape_text_line(key)}={_escape_text_line(value)}")
++    for item in findings:
++        sev = _escape_text_line(item.severity)
++        code = _escape_text_line(item.code)
++        ptr = _escape_text_line(item.pointer)
++        msg = _escape_text_line(item.message)
++        lines.append(f"[{sev}] {code} ({ptr}): {msg}")
++    return "\n".join(lines)
++
++
++def format_cli_receipt(
++    command: str,
++    ok: bool,
++    summary: str,
++    details: tuple[tuple[str, str], ...],
++    findings: tuple[Finding, ...],
++    as_json: bool,
++) -> str:
++    if as_json:
++        payload = {
++            "command": command,
++            "ok": bool(ok),
++            "summary": summary,
++            "details": dict(details),
++            "findings": [_finding_to_dict(item) for item in findings],
++        }
++        return json.dumps(payload, sort_keys=True)
++    return _format_receipt_text(command, ok, summary, details, findings)
+--- a/reharn/core/role_contract_core.py
++++ b/reharn/core/role_contract_core.py
+@@ -126,6 +126,15 @@
+     ),
+ }
+ 
++_ROLE_ALIAS_MAP: dict[str, tuple[str, str]] = {
++    "kp1a": ("restructure_agent", "KP1a"),
++    "kp1c": ("overall_auditor", "KP1c"),
++    "kp2a": ("architect", "KP2a"),
++    "kp2b": ("cold_auditor", "KP2b"),
++    "kp3": ("code_builder", "KP3"),
++    "kp4": ("overall_auditor", "KP4"),
++}
++
+ _SECRET_PATTERN_DEFS: tuple[tuple[str, str], ...] = (
+     ("anthropic_key", r"sk-ant-[A-Za-z0-9_-]{16,}"),
+     ("openai_key", r"sk-[A-Za-z0-9_-]{16,}"),
+@@ -157,17 +166,68 @@
+     return normalized
+ 
+ 
+-def _is_role_hard_denied(role: str, base: str) -> bool:
+-    if role == "code_builder" and base == "test_blind.py":
++def _effective_denied_names(role_spec: RoleSpec) -> tuple[str, ...]:
++    names: list[str] = list(role_spec.denied_artifacts)
++    if role_spec.role == "code_builder" and "test_blind.py" not in names:
++        names.append("test_blind.py")
++    if role_spec.role in ("code_builder", "cold_auditor", "overall_auditor"):
++        if "decisions.json" not in names:
++            names.append("decisions.json")
++    return tuple(names)
++
++
++def _is_compiled_py_variant(candidate: str, low_den: str) -> bool:
++    if not low_den.endswith(".py"):
++        return False
++    prefix = low_den[:-3] + "."
++    return candidate.startswith(prefix) and candidate.endswith((".pyc", ".pyo"))
++
++
++def _matches_denied_name(raw_seg: str, low_den: str) -> bool:
++    candidate = raw_seg.strip().lower().lstrip(".#")
++    if not candidate or not low_den:
++        return False
++    if candidate.startswith(low_den):
+         return True
+-    return role in ("code_builder", "cold_auditor", "overall_auditor") and base == "decisions.json"
++    return _is_compiled_py_variant(candidate, low_den)
++
++
++def _seg_denied_match(seg: str, denied_names: tuple[str, ...]) -> bool:
++    for denied in denied_names:
++        if _matches_denied_name(seg, denied.strip().lower()):
++            return True
++    return False
++
++
++def _find_denied_segment(raw_ref: str, denied_names: tuple[str, ...]) -> str | None:
++    normalized = raw_ref.replace("\\", "/")
++    for seg in normalized.split("/"):
++        if seg and _seg_denied_match(seg, denied_names):
++            return seg
++    return None
++
++
++def _resolve_denied_label(
++    role_spec: RoleSpec,
++    artifact_key: str,
++    file_path: str,
++) -> str | None:
++    if artifact_key in role_spec.denied_artifacts:
++        return artifact_key
++    if file_path in role_spec.denied_artifacts:
++        return file_path
++    denied_names = _effective_denied_names(role_spec)
++    key_hit = _find_denied_segment(artifact_key, denied_names)
++    if key_hit is not None:
++        return key_hit
++    return _find_denied_segment(file_path, denied_names)
+ 
+ 
+ def _is_denied_artifact(role_spec: RoleSpec, key: str) -> bool:
+-    base = _basename(key)
+-    if key in role_spec.denied_artifacts or base in role_spec.denied_artifacts:
++    if key in role_spec.denied_artifacts:
+         return True
+-    return _is_role_hard_denied(role_spec.role, base)
++    denied_names = _effective_denied_names(role_spec)
++    return _find_denied_segment(key, denied_names) is not None
+ 
+ 
+ def _is_allowed_artifact(role_spec: RoleSpec, key: str) -> bool:
+@@ -255,3 +315,25 @@
+         if hit and label not in labels:
+             labels.append(label)
+     return (current, tuple(labels))
++
++
++def build_role_packet_contract(
++    role_alias: str,
++    unit_id: str | None,
++    candidate_files: tuple[tuple[str, str], ...],
++) -> tuple[RoleSpec, tuple[tuple[str, str], ...], tuple[str, ...]]:
++    entry = _ROLE_ALIAS_MAP.get(role_alias.strip().lower())
++    if entry is None:
++        raise ValueError(f"unknown role alias: {role_alias}")
++    role, stage = entry
++    role_spec = get_role_spec(role, stage, unit_id)
++    allowed: list[tuple[str, str]] = []
++    denied_set: set[str] = set()
++    for artifact_key, file_path in candidate_files:
++        hit = _resolve_denied_label(role_spec, artifact_key, file_path)
++        if hit is not None:
++            denied_set.add(hit)
++            continue
++        if _is_allowed_artifact(role_spec, artifact_key):
++            allowed.append((artifact_key, file_path))
++    return (role_spec, tuple(allowed), tuple(sorted(denied_set)))
+--- a/reharn/units/cli.py
++++ b/reharn/units/cli.py
+@@ -1,19 +1,21 @@
+ from __future__ import annotations
+ 
++import json
+ import sys
+ 
+-from reharn.core.ir_core import FactEnvelope, Finding, resolve_exit_code
+-from reharn.core.pipeline_core import parse_cli_args
++from reharn.core.ir_core import (
++    FactEnvelope,
++    Finding,
++    resolve_exit_code,
++    seal_envelope,
++)
++from reharn.core.pipeline_core import format_cli_receipt, parse_cli_args
+ from reharn.core.role_contract_core import sanitize_display_output
+-from reharn.units.stage_baseline_map import (
+-    run_approve_and_audit_map,
+-    run_scan_and_reconstruct,
+-)
+-from reharn.units.stage_unit_verify import (
+-    run_build_unit,
+-    run_prepare_and_audit_unit,
+-    run_status,
+-    run_verify_system,
++from reharn.units import (
++    host_ops,
++    local_gates,
++    stage_baseline_map,
++    stage_unit_verify,
+ )
+ 
+ 
+@@ -21,19 +23,173 @@
+     return opts.get(key, default)
+ 
+ 
+-def _dispatch_verb(verb: str, opts: dict[str, str]) -> tuple[FactEnvelope, str]:
++def _opt_either(opts: dict[str, str], primary: str, fallback: str) -> str:
++    if primary in opts:
++        return opts[primary]
++    return opts.get(fallback, "")
++
++
++def _is_json_mode(argv: tuple[str, ...], raw_opts: tuple[tuple[str, str], ...]) -> bool:
++    if "--json" in argv or dict(raw_opts).get("--json", "") == "true":
++        return True
++    return False
++
++
++def _dispatch_porcelain_map(
++    verb: str,
++    legacy: str,
++    opts: dict[str, str],
++) -> tuple[FactEnvelope, str] | None:
++    if verb == "scan-reconstruct":
++        return stage_baseline_map.run_scan_and_reconstruct(legacy, _opt(opts, "--lang", "python"))
++    if verb == "approve-audit-map":
++        return stage_baseline_map.run_approve_and_audit_map(legacy)
++    return None
++
++
++def _dispatch_porcelain_unit(
++    verb: str,
++    legacy: str,
++    opts: dict[str, str],
++) -> tuple[FactEnvelope, str] | None:
++    if verb == "prepare-unit":
++        return stage_unit_verify.run_prepare_and_audit_unit(legacy, _opt(opts, "--unit", ""))
++    if verb == "build-unit":
++        return stage_unit_verify.run_build_unit(legacy, _opt(opts, "--unit", ""))
++    if verb == "verify":
++        return stage_unit_verify.run_verify_system(legacy, _opt(opts, "--target-repo", ""))
++    if verb == "status":
++        return stage_unit_verify.run_status(legacy)
++    return None
++
++
++def _dispatch_porcelain(
++    verb: str,
++    legacy: str,
++    opts: dict[str, str],
++) -> tuple[FactEnvelope, str] | None:
++    result = _dispatch_porcelain_map(verb, legacy, opts)
++    if result is not None:
++        return result
++    return _dispatch_porcelain_unit(verb, legacy, opts)
++
++
++def _dispatch_local_gates(
++    verb: str,
++    legacy: str,
++    opts: dict[str, str],
++    raw_opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str] | None:
++    if verb == "scan":
++        return local_gates.run_local_scan(legacy, _opt(opts, "--lang", "python"), raw_opts)
++    if verb == "gate":
++        return local_gates.run_local_gate(_opt_either(opts, "--stage", "stage"), legacy, raw_opts)
++    if verb == "export-patch":
++        return local_gates.run_export_patch(legacy, raw_opts)
++    if verb == "report":
++        return local_gates.run_local_report(legacy, raw_opts)
++    return None
++
++
++def _dispatch_host_ops(
++    verb: str,
++    legacy: str,
++    opts: dict[str, str],
++    raw_opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str] | None:
++    if verb == "packet":
++        return host_ops.run_role_packet(_opt_either(opts, "--role", "role"), legacy, raw_opts)
++    if verb == "doctor":
++        return host_ops.run_host_doctor(raw_opts)
++    if verb == "init":
++        return host_ops.run_host_init(raw_opts)
++    return None
++
++
++def _dispatch_plumbing(
++    verb: str,
++    legacy: str,
++    opts: dict[str, str],
++    raw_opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str] | None:
++    result = _dispatch_local_gates(verb, legacy, opts, raw_opts)
++    if result is not None:
++        return result
++    return _dispatch_host_ops(verb, legacy, opts, raw_opts)
++
++
++def _dispatch_verb(verb: str, raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
++    opts = dict(raw_opts)
+     legacy = _opt(opts, "--legacy-repo", "")
+-    if verb == "scan-reconstruct":
+-        return run_scan_and_reconstruct(legacy, _opt(opts, "--lang", "python"))
+-    if verb == "approve-audit-map":
+-        return run_approve_and_audit_map(legacy)
+-    if verb == "prepare-unit":
+-        return run_prepare_and_audit_unit(legacy, _opt(opts, "--unit", ""))
+-    if verb == "build-unit":
+-        return run_build_unit(legacy, _opt(opts, "--unit", ""))
+-    if verb == "verify":
+-        return run_verify_system(legacy, _opt(opts, "--target-repo", ""))
+-    return run_status(legacy)
++    result = _dispatch_porcelain(verb, legacy, opts)
++    if result is not None:
++        return result
++    result = _dispatch_plumbing(verb, legacy, opts, raw_opts)
++    if result is not None:
++        return result
++    finding = Finding(
++        code="CLI_UNKNOWN_VERB",
++        severity="BLOCKING",
++        unit_id="cli",
++        pointer=verb,
++        message=f"Unknown command: {verb}",
++        suggestion="Run with a registered command.",
++    )
++    envelope = seal_envelope("cli", "deterministic", (), (), (finding,))
++    return (envelope, "")
++
++
++def _redact(text: str) -> str:
++    redacted, _labels = sanitize_display_output(text)
++    return redacted
++
++
++def _redact_finding(item: Finding) -> Finding:
++    return Finding(
++        code=item.code,
++        severity=item.severity,
++        unit_id=item.unit_id,
++        pointer=_redact(item.pointer),
++        message=_redact(item.message),
++        suggestion=_redact(item.suggestion),
++    )
++
++
++def _redact_findings(findings: tuple[Finding, ...]) -> tuple[Finding, ...]:
++    return tuple(_redact_finding(item) for item in findings)
++
++
++def _redact_json_list(items: list[object]) -> list[object]:
++    cleaned: list[object] = []
++    for item in items:
++        cleaned.append(_redact_json_value(item))
++    return cleaned
++
++
++def _redact_json_dict(mapping: dict[object, object]) -> dict[str, object]:
++    cleaned: dict[str, object] = {}
++    for key, val in mapping.items():
++        cleaned[_redact(str(key))] = _redact_json_value(val)
++    return cleaned
++
++
++def _redact_json_value(value: object) -> object:
++    if isinstance(value, str):
++        return _redact(value)
++    if isinstance(value, list):
++        return _redact_json_list(value)
++    if isinstance(value, dict):
++        return _redact_json_dict(value)
++    return value
++
++
++def _redact_json_text(text: str) -> str:
++    try:
++        parsed = json.loads(text)
++    except ValueError:
++        return _redact(text)
++    cleaned = _redact_json_value(parsed)
++    return json.dumps(cleaned, sort_keys=True)
+ 
+ 
+ def _format_findings(findings: tuple[Finding, ...]) -> str:
+@@ -43,23 +199,75 @@
+     return "\n".join(lines)
+ 
+ 
+-def _redact(text: str) -> str:
+-    redacted, _labels = sanitize_display_output(text)
+-    return redacted
+-
+-
+-def run_cli(argv: tuple[str, ...]) -> tuple[int, str]:
+-    verb, raw_opts, findings = parse_cli_args(argv)
+-    if findings:
+-        return (1, _redact(_format_findings(findings)))
+-    envelope, summary = _dispatch_verb(verb, dict(raw_opts))
+-    exit_code = resolve_exit_code((envelope,))
++def _missing_findings(summary: str, findings: tuple[Finding, ...]) -> tuple[Finding, ...]:
++    missing: list[Finding] = []
++    for item in findings:
++        if item.code not in summary:
++            missing.append(item)
++    return tuple(missing)
++
++
++def _format_parse_error(
++    verb: str,
++    findings: tuple[Finding, ...],
++    as_json: bool,
++) -> str:
++    safe_findings = _redact_findings(findings)
++    if as_json:
++        cmd = _redact(verb)
++        if not cmd:
++            cmd = "cli"
++        return format_cli_receipt(cmd, False, "cli_parse_error", (), safe_findings, True)
++    return _redact(_format_findings(safe_findings))
++
++
++def _format_json_output(
++    verb: str,
++    exit_code: int,
++    envelope: FactEnvelope,
++    summary: str,
++) -> str:
++    if summary.lstrip().startswith("{"):
++        return _redact_json_text(summary)
++    cmd = _redact(verb)
++    if not cmd:
++        cmd = "cli"
++    safe_summary = _redact(summary)
++    safe_findings = _redact_findings(envelope.findings)
++    return format_cli_receipt(cmd, exit_code == 0, safe_summary, (), safe_findings, True)
++
++
++def _format_text_output(envelope: FactEnvelope, summary: str) -> str:
+     parts: list[str] = []
+     if summary:
+         parts.append(summary)
+-    if envelope.findings:
+-        parts.append(_format_findings(envelope.findings))
+-    return (exit_code, _redact("\n".join(parts)))
++    missing = _missing_findings(summary, envelope.findings)
++    if missing:
++        parts.append(_format_findings(missing))
++    return _redact("\n".join(parts))
++
++
++def _format_dispatch_output(
++    verb: str,
++    exit_code: int,
++    envelope: FactEnvelope,
++    summary: str,
++    as_json: bool,
++) -> str:
++    if as_json or summary.lstrip().startswith("{"):
++        return _format_json_output(verb, exit_code, envelope, summary)
++    return _format_text_output(envelope, summary)
++
++
++def run_cli(argv: tuple[str, ...]) -> tuple[int, str]:
++    verb, raw_opts, findings = parse_cli_args(argv)
++    as_json = _is_json_mode(argv, raw_opts)
++    if findings:
++        return (1, _format_parse_error(verb, findings, as_json))
++    envelope, summary = _dispatch_verb(verb, raw_opts)
++    exit_code = resolve_exit_code((envelope,))
++    output = _format_dispatch_output(verb, exit_code, envelope, summary, as_json)
++    return (exit_code, output)
+ 
+ 
+ def main() -> int:
+--- a/reharn/units/host_ops.py
++++ b/reharn/units/host_ops.py
+@@ -0,0 +1,529 @@
++from __future__ import annotations
++
++import json
++import os
++import pathlib
++import subprocess
++
++from reharn.adapters.registry import get_sandbox_driver
++from reharn.core.ir_core import (
++    BLOCKING_SEVERITIES,
++    FactEnvelope,
++    Finding,
++    seal_envelope,
++)
++from reharn.core.map_core import parse_structure_map
++from reharn.core.pipeline_core import format_cli_receipt, resolve_workspace_layout
++from reharn.core.role_contract_core import build_role_packet_contract
++from reharn.units.repo_io import write_atomic_text
++from reharn.units.trust_store_io import resolve_trust_root
++
++_UNIT_ID = "host_ops"
++_TRUST_TIER = "HOST_PLUMBING"
++_VALID_INIT_MODES = ("host_agent", "api")
++_FORBIDDEN_UNIT_TOKENS = ("/", "\\", "..", "\x00")
++_DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")
++_REPO_ARTIFACT_KEYS = (
++    ("structure_map.md", "structure_map"),
++    ("surface_baseline.json", "surface_baseline"),
++    ("decisions.json", "decisions"),
++    ("metadata/kp4.diff", "kp4_diff"),
++)
++
++_HOST_AGENT_TEMPLATE = """[harness]
++mode = "host_agent"
++room_driver = "bwrap"
++network_mode = "offline"
++max_audit_attempts = 3
++max_unit_roundtrips = 3
++max_seam_roundtrips = 2
++max_room_steps = 20
++http_timeout_sec = 60
++
++[host_agent]
++zero_history = true
++cross_model_audit = true
++"""
++
++_API_TEMPLATE = """[harness]
++mode = "api"
++room_driver = "bwrap"
++network_mode = "offline"
++max_audit_attempts = 3
++max_unit_roundtrips = 3
++max_seam_roundtrips = 2
++max_room_steps = 20
++http_timeout_sec = 60
++
++[[harness.endpoints]]
++role = "code_builder"
++family = "openai"
++endpoint = "https://api.openai.com/v1/chat/completions"
++model = "gpt-4.1"
++api_key_env = "REHARN_BUILDER_API_KEY"
++
++[[harness.endpoints]]
++role = "overall_auditor"
++family = "anthropic"
++endpoint = "https://api.anthropic.com/v1/messages"
++model = "claude-sonnet-4-20250514"
++api_key_env = "REHARN_AUDITOR_API_KEY"
++
++[[harness.endpoints]]
++role = "cold_auditor"
++family = "anthropic"
++endpoint = "https://api.anthropic.com/v1/messages"
++model = "claude-sonnet-4-20250514"
++api_key_env = "REHARN_AUDITOR_API_KEY"
++"""
++
++
++def _make_finding(
++    code: str,
++    severity: str,
++    pointer: str,
++    message: str,
++    suggestion: str,
++) -> Finding:
++    return Finding(
++        code=code,
++        severity=severity,
++        unit_id=_UNIT_ID,
++        pointer=pointer,
++        message=message,
++        suggestion=suggestion,
++    )
++
++
++def _opt_get(opts: tuple[tuple[str, str], ...], name: str) -> str | None:
++    target = name.lstrip("-")
++    for key, value in opts:
++        if key.lstrip("-") == target:
++            return value
++    return None
++
++
++def _opt_bool(opts: tuple[tuple[str, str], ...], name: str) -> bool:
++    raw = _opt_get(opts, name)
++    if raw is None:
++        return False
++    low = raw.strip().lower()
++    if low in ("true", "1", "yes", ""):
++        return True
++    return False
++
++
++def _is_blocking(findings: list[Finding] | tuple[Finding, ...]) -> bool:
++    for item in findings:
++        if item.severity.upper() in BLOCKING_SEVERITIES:
++            return True
++    return False
++
++
++def _validate_unit_id(unit_id: str) -> Finding | None:
++    if not unit_id or not unit_id.strip() or unit_id.startswith("."):
++        return _make_finding(
++            "PACKET_INVALID_UNIT_ID",
++            "BLOCKING",
++            unit_id,
++            "invalid unit_id path component",
++            "pass a plain unit identifier without path separators or '..'",
++        )
++    for token in _FORBIDDEN_UNIT_TOKENS:
++        if token in unit_id:
++            return _make_finding(
++                "PACKET_INVALID_UNIT_ID",
++                "BLOCKING",
++                unit_id,
++                "invalid unit_id path component",
++                "pass a plain unit identifier without path separators or '..'",
++            )
++    return None
++
++
++def _derive_repo_artifacts(repo_dir: str) -> dict[str, str]:
++    meta_base = os.path.join(repo_dir, "metadata", "surface_baseline.json")
++    baseline_path = os.path.join(repo_dir, "surface_baseline.json")
++    if os.path.isfile(meta_base):
++        baseline_path = meta_base
++    return {
++        "surface_baseline": baseline_path,
++        "decisions": os.path.join(repo_dir, "decisions.json"),
++        "kp4_diff": os.path.join(repo_dir, "metadata", "kp4.diff"),
++    }
++
++
++def _resolve_packet_paths(
++    legacy_root: str,
++    unit_id: str | None,
++    opts: tuple[tuple[str, str], ...],
++) -> dict[str, str]:
++    run_dir = _opt_get(opts, "run-dir")
++    if run_dir is not None:
++        paths = {"structure_map": os.path.join(run_dir, "structure_map.md")}
++        paths.update(_derive_repo_artifacts(run_dir))
++        if unit_id is not None:
++            paths["unit_dir"] = os.path.join(run_dir, "units", unit_id)
++    else:
++        trust_root, repo_id = resolve_trust_root(legacy_root)
++        paths = dict(resolve_workspace_layout(trust_root, repo_id, unit_id))
++        paths.update(_derive_repo_artifacts(paths["repo_dir"]))
++    map_override = _opt_get(opts, "map")
++    if map_override is not None:
++        paths["structure_map"] = map_override
++    return paths
++
++
++def _find_unit_legacy_file(
++    legacy_root: str,
++    map_path: str,
++    unit_id: str,
++) -> tuple[str, str] | None:
++    if not os.path.isfile(map_path):
++        return None
++    try:
++        map_text = pathlib.Path(map_path).read_text(encoding="utf-8")
++        _tp, _tier, _cut, _surf, units = parse_structure_map(map_text)
++    except Exception:
++        return None
++    for unit in units:
++        if unit.unit_id == unit_id:
++            abs_path = os.path.join(legacy_root, unit.file)
++            if os.path.isfile(abs_path):
++                return (unit.file, os.path.realpath(abs_path))
++    return None
++
++
++def _collect_unit_candidates(
++    role_alias: str,
++    unit_dir: str,
++) -> list[tuple[str, str]]:
++    found: list[tuple[str, str]] = []
++    names: tuple[str, ...] = ("design.md", "test_blind.py")
++    if role_alias.strip().lower() == "kp3":
++        names = ("design.md",)
++    for fname in names:
++        candidate = os.path.join(unit_dir, fname)
++        if os.path.isfile(candidate):
++            found.append((fname, os.path.realpath(candidate)))
++    return found
++
++
++def _collect_repo_candidates(paths: dict[str, str]) -> list[tuple[str, str]]:
++    candidates: list[tuple[str, str]] = []
++    for art_key, path_key in _REPO_ARTIFACT_KEYS:
++        path = paths.get(path_key, "")
++        if path and os.path.isfile(path):
++            candidates.append((art_key, os.path.realpath(path)))
++    return candidates
++
++
++def _collect_packet_candidates(
++    role_alias: str,
++    legacy_root: str,
++    unit_id: str | None,
++    paths: dict[str, str],
++) -> tuple[tuple[str, str], ...]:
++    candidates = _collect_repo_candidates(paths)
++    if unit_id is None:
++        return tuple(candidates)
++    legacy_pair = _find_unit_legacy_file(legacy_root, paths["structure_map"], unit_id)
++    if legacy_pair is not None:
++        candidates.append(legacy_pair)
++    unit_dir = paths.get("unit_dir", "")
++    if unit_dir:
++        candidates.extend(_collect_unit_candidates(role_alias, unit_dir))
++    return tuple(candidates)
++
++
++def _base_has_token(key: str, path: str, token: str) -> bool:
++    key_base = os.path.basename(key.replace("\\", "/")).lower()
++    real_base = os.path.basename(os.path.realpath(path)).lower()
++    return token in key_base or token in real_base
++
++
++def _is_physically_denied(role: str, key: str, path: str) -> bool:
++    if role == "code_builder" and _base_has_token(key, path, "test_blind"):
++        return True
++    if role in _DECISIONS_DENIED_ROLES and _base_has_token(key, path, "decisions.json"):
++        return True
++    return False
++
++
++def _filter_physical_files(
++    role: str,
++    files: tuple[tuple[str, str], ...],
++) -> tuple[tuple[str, str], ...]:
++    kept: list[tuple[str, str]] = []
++    for key, path in files:
++        if not _is_physically_denied(role, key, path):
++            kept.append((key, path))
++    return tuple(kept)
++
++
++def _fail_packet(
++    as_json: bool,
++    finding: Finding,
++    summary: str,
++) -> tuple[FactEnvelope, str]:
++    findings = (finding,)
++    env = seal_envelope("host_ops.packet", _TRUST_TIER, ("host_ops.packet",), (), findings)
++    receipt = format_cli_receipt("packet", False, summary, (), findings, as_json)
++    return (env, receipt)
++
++
++def _build_packet_ok(
++    role_alias: str,
++    role_spec: object,
++    filtered: tuple[tuple[str, str], ...],
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    details = (
++        ("role", role_spec.role),
++        ("stage", role_spec.stage),
++        ("read_only_files", json.dumps([p for _k, p in filtered])),
++        ("denied_artifacts", ",".join(role_spec.denied_artifacts)),
++        ("blindness_contract", f"{role_spec.role}@{role_spec.stage}: read-only allowlist enforced"),
++    )
++    env = seal_envelope("host_ops.packet", _TRUST_TIER, (f"packet:{role_alias}",), (), ())
++    receipt = format_cli_receipt("packet", True, "role packet assembled", details, (), as_json)
++    return (env, receipt)
++
++
++def run_role_packet(
++    role_alias: str,
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    unit_id = _opt_get(opts, "unit")
++    if unit_id is not None:
++        bad = _validate_unit_id(unit_id)
++        if bad is not None:
++            return _fail_packet(as_json, bad, "invalid unit_id")
++    try:
++        paths = _resolve_packet_paths(legacy_root, unit_id, opts)
++    except ValueError as exc:
++        err = _make_finding("PACKET_LAYOUT_ERROR", "BLOCKING", legacy_root, str(exc), "verify legacy_root and --unit paths are valid")
++        return _fail_packet(as_json, err, "workspace layout error")
++    candidates = _collect_packet_candidates(role_alias, legacy_root, unit_id, paths)
++    try:
++        role_spec, allowed, _stripped = build_role_packet_contract(role_alias, unit_id, candidates)
++    except ValueError as exc:
++        err = _make_finding("PACKET_CONTRACT_ERROR", "BLOCKING", role_alias, str(exc), "verify role alias (kp1a/kp1c/kp2a/kp2b/kp3/kp4) and --unit requirement")
++        return _fail_packet(as_json, err, "role contract error")
++    return _build_packet_ok(role_alias, role_spec, _filter_physical_files(role_spec.role, allowed), as_json)
++
++
++def _check_bwrap_driver() -> tuple[str, list[Finding]]:
++    try:
++        driver = get_sandbox_driver("bwrap")
++        probe_env = driver.probe_driver("bwrap")
++    except Exception as exc:
++        finding = _make_finding(
++            "DOCTOR_BWRAP_UNAVAILABLE",
++            "BLOCKING",
++            "bwrap",
++            str(exc),
++            "install bubblewrap (bwrap) and ensure it is on PATH",
++        )
++        return ("missing", [finding])
++    findings = [f for f in probe_env.findings if f.severity.upper() in BLOCKING_SEVERITIES]
++    status = "ok"
++    if findings:
++        status = "missing"
++    return (status, findings)
++
++
++def _check_dev_pts() -> tuple[str, list[Finding]]:
++    if os.path.isdir("/dev/pts"):
++        return ("ok", [])
++    finding = _make_finding(
++        "DOCTOR_DEVPTS_MISSING",
++        "WARNING",
++        "/dev/pts",
++        "/dev/pts directory not found; PTY tests may skip inside sandbox",
++        "mount devpts on /dev/pts if PTY test coverage is required",
++    )
++    return ("missing", [finding])
++
++
++def _locate_venv_python(venv_path: str) -> str | None:
++    primary = os.path.join(venv_path, "bin", "python")
++    if os.path.exists(primary):
++        return primary
++    fallback = os.path.join(venv_path, "bin", "python3")
++    if os.path.exists(fallback):
++        return fallback
++    return None
++
++
++def _check_target_venv(venv_path: str) -> tuple[str, list[Finding]]:
++    py_path = _locate_venv_python(venv_path)
++    if py_path is None:
++        finding = _make_finding(
++            "DOCTOR_VENV_MISSING",
++            "BLOCKING",
++            venv_path,
++            "target venv python executable not found",
++            "create a virtualenv with uv venv --python /usr/bin/python3",
++        )
++        return ("missing", [finding])
++    real_py = os.path.realpath(py_path)
++    findings: list[Finding] = []
++    if ".local/share/uv/" in real_py.replace("\\", "/"):
++        findings.append(
++            _make_finding(
++                "DOCTOR_UV_STANDALONE_PYTHON",
++                "WARNING",
++                real_py,
++                "standalone uv CPython fails execvp inside bwrap",
++                "recreate target venv with: uv venv --python /usr/bin/python3",
++            )
++        )
++    return (real_py, findings)
++
++
++def _nearest_existing_dir(path: str) -> str:
++    current = os.path.abspath(path)
++    while not os.path.exists(current):
++        parent = os.path.dirname(current)
++        if parent == current:
++            return current
++        current = parent
++    return current
++
++
++def _check_trust_root_writable(legacy_root: str | None) -> tuple[str, list[Finding]]:
++    target = os.path.expanduser("~/.local/state")
++    if legacy_root is not None and os.path.isdir(legacy_root):
++        try:
++            target, _repo_id = resolve_trust_root(legacy_root)
++        except ValueError as exc:
++            err = _make_finding(
++                "DOCTOR_TRUST_ROOT_INVALID",
++                "BLOCKING",
++                legacy_root,
++                str(exc),
++                "pass a valid legacy_root path and writable XDG_STATE_HOME",
++            )
++            return ("false", [err])
++    checked_dir = _nearest_existing_dir(target)
++    if os.access(checked_dir, os.W_OK):
++        return ("true", [])
++    err = _make_finding(
++        "DOCTOR_TRUST_ROOT_UNWRITABLE",
++        "BLOCKING",
++        checked_dir,
++        "trust root directory is not writable",
++        "set XDG_STATE_HOME to a writable directory or fix permissions",
++    )
++    return ("false", [err])
++
++
++def _run_git_status(legacy_root: str) -> tuple[str, list[Finding]]:
++    cmd = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", legacy_root, "status", "--porcelain"]
++    try:
++        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
++    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
++        err = _make_finding("DOCTOR_GIT_STATUS_FAILED", "BLOCKING", legacy_root, f"git status failed: {exc}", "ensure git is installed on PATH and repository is accessible")
++        return ("false", [err])
++    if proc.returncode != 0:
++        err = _make_finding("DOCTOR_GIT_STATUS_FAILED", "BLOCKING", legacy_root, "git status exited non-zero", "inspect git repository health in legacy_root")
++        return ("false", [err])
++    if proc.stdout.strip():
++        err = _make_finding("DOCTOR_LEGACY_DIRTY", "BLOCKING", legacy_root, "legacy_root has uncommitted changes", "commit or stash changes in legacy_root before running ReHarn")
++        return ("false", [err])
++    return ("true", [])
++
++
++def _check_legacy_git_clean(legacy_root: str) -> tuple[str, list[Finding]]:
++    if not os.path.isdir(legacy_root):
++        err = _make_finding(
++            "DOCTOR_LEGACY_MISSING",
++            "BLOCKING",
++            legacy_root,
++            "legacy_root directory does not exist",
++            "pass an existing repository path to --legacy-repo",
++        )
++        return ("false", [err])
++    if not os.path.exists(os.path.join(legacy_root, ".git")):
++        return ("true", [])
++    return _run_git_status(legacy_root)
++
++
++def run_host_doctor(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    legacy_root = _opt_get(opts, "legacy-repo")
++    venv_path = _opt_get(opts, "venv")
++    findings: list[Finding] = []
++    bwrap_status, bwrap_f = _check_bwrap_driver()
++    pts_status, pts_f = _check_dev_pts()
++    trust_status, trust_f = _check_trust_root_writable(legacy_root)
++    findings.extend(bwrap_f + pts_f + trust_f)
++    details: list[tuple[str, str]] = [("bwrap", bwrap_status), ("dev_pts", pts_status), ("trust_root_writable", trust_status)]
++    if venv_path is not None:
++        venv_status, venv_f = _check_target_venv(venv_path)
++        findings.extend(venv_f)
++        details.append(("venv_python", venv_status))
++    if legacy_root is not None:
++        git_status, git_f = _check_legacy_git_clean(legacy_root)
++        findings.extend(git_f)
++        details.append(("legacy_git_clean", git_status))
++    ok = not _is_blocking(findings)
++    summary = "doctor checks passed"
++    if not ok:
++        summary = "doctor checks failed"
++    env = seal_envelope("host_ops.doctor", _TRUST_TIER, ("host_ops.doctor",), (), tuple(findings))
++    receipt = format_cli_receipt("doctor", ok, summary, tuple(details), tuple(findings), as_json)
++    return (env, receipt)
++
++
++def _render_init_template(mode: str) -> str:
++    if mode == "api":
++        return _API_TEMPLATE
++    return _HOST_AGENT_TEMPLATE
++
++
++def _handle_init_output(
++    mode: str,
++    output: str | None,
++    template: str,
++) -> tuple[bool, tuple[tuple[str, str], ...], tuple[Finding, ...], str]:
++    if output is None:
++        return (True, (("mode", mode), ("written", "false"), ("template", template)), (), "init template rendered")
++    if os.path.exists(output):
++        err = _make_finding(
++            "INIT_TARGET_EXISTS",
++            "BLOCKING",
++            output,
++            "target file already exists; refusing to overwrite",
++            "remove the existing file or pass a new --output path",
++        )
++        return (False, (("mode", mode), ("output", output), ("written", "false")), (err,), "init target already exists")
++    write_atomic_text(output, template)
++    return (True, (("mode", mode), ("output", output), ("written", "true")), (), "init template written")
++
++
++def run_host_init(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    mode = _opt_get(opts, "mode")
++    if mode is None:
++        mode = "host_agent"
++    if mode not in _VALID_INIT_MODES:
++        err = _make_finding(
++            "INIT_INVALID_MODE",
++            "BLOCKING",
++            mode,
++            f"unsupported init mode: {mode}",
++            "use --mode host_agent or --mode api",
++        )
++        env = seal_envelope("host_ops.init", _TRUST_TIER, ("host_ops.init",), (), (err,))
++        receipt = format_cli_receipt("init", False, "invalid init mode", (), (err,), as_json)
++        return (env, receipt)
++    template = _render_init_template(mode)
++    output = _opt_get(opts, "output")
++    ok, details, findings, summary = _handle_init_output(mode, output, template)
++    env = seal_envelope("host_ops.init", _TRUST_TIER, ("host_ops.init",), (), findings)
++    receipt = format_cli_receipt("init", ok, summary, details, findings, as_json)
++    return (env, receipt)
+--- a/reharn/units/local_gates.py
++++ b/reharn/units/local_gates.py
+@@ -0,0 +1,1021 @@
++from __future__ import annotations
++
++import json
++import os
++import shlex
++import shutil
++import subprocess
++import sys
++import tempfile
++
++from reharn.adapters import registry as adapter_registry
++from reharn.core import ir_core, map_core, map_to_env_core, pipeline_core
++from reharn.core.ir_core import (
++    BLOCKING_SEVERITIES,
++    FactEnvelope,
++    Finding,
++    RepoCutPlan,
++    TargetPolicy,
++    UnitContract,
++)
++from reharn.units import repo_io, trust_store_io
++
++_SUBPROCESS_TIMEOUT_SEC = 60
++_DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
++_SKIP_COPY_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache"})
++_ACTIVE_SCOPES = ("adapt", "reconstruct")
++
++
++def _blocking_finding(code: str, pointer: str, message: str, suggestion: str) -> Finding:
++    return Finding(
++        code=code,
++        severity="BLOCKING",
++        unit_id="local_gates",
++        pointer=pointer,
++        message=message,
++        suggestion=suggestion,
++    )
++
++
++def _has_blocking(findings: tuple[Finding, ...]) -> bool:
++    for item in findings:
++        if item.severity.upper() in BLOCKING_SEVERITIES:
++            return True
++    return False
++
++
++def _fail_receipt(
++    command: str,
++    source: str,
++    finding: Finding,
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    env = ir_core.seal_envelope(source, "deterministic", (), (), (finding,))
++    text = pipeline_core.format_cli_receipt(command, False, finding.message, (), (finding,), as_json)
++    return (env, text)
++
++
++def _normalize_opt_key(key: str) -> str:
++    return key.lstrip("-").replace("-", "_").lower()
++
++
++def _get_opt(opts: tuple[tuple[str, str], ...], name: str, default: str = "") -> str:
++    target = _normalize_opt_key(name)
++    value = default
++    for key, val in opts:
++        if _normalize_opt_key(key) == target:
++            value = val
++    return value
++
++
++def _opt_bool(opts: tuple[tuple[str, str], ...], name: str) -> bool:
++    return _get_opt(opts, name).strip().lower() in ("true", "1", "yes")
++
++
++def _split_csv(value: str) -> tuple[str, ...]:
++    items: list[str] = []
++    for part in value.split(","):
++        cleaned = part.strip()
++        if cleaned:
++            items.append(cleaned)
++    return tuple(items)
++
++
++def _resolve_python_exe(venv_dir: str) -> str:
++    if not venv_dir:
++        return sys.executable
++    cand_py = os.path.join(venv_dir, "bin", "python")
++    if os.path.isfile(cand_py):
++        return cand_py
++    cand_py3 = os.path.join(venv_dir, "bin", "python3")
++    if os.path.isfile(cand_py3):
++        return cand_py3
++    return sys.executable
++
++
++def _resolve_map_path(
++    base_dir: str,
++    layout: dict[str, str],
++    opts: tuple[tuple[str, str], ...],
++    use_run_dir: bool,
++) -> str:
++    map_opt = _get_opt(opts, "map")
++    if map_opt:
++        return os.path.realpath(map_opt)
++    default_map = os.path.join(base_dir, "structure_map.md")
++    if use_run_dir:
++        return default_map
++    return layout.get("structure_map", default_map)
++
++
++def _resolve_paths(legacy_root: str, opts: tuple[tuple[str, str], ...]) -> dict[str, str]:
++    trust_root, repo_id = trust_store_io.resolve_trust_root(legacy_root)
++    unit_opt = _get_opt(opts, "unit") or None
++    layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, unit_opt))
++    run_dir_opt = _get_opt(opts, "run_dir")
++    use_run_dir = bool(run_dir_opt)
++    base_dir = layout["repo_dir"]
++    if use_run_dir:
++        base_dir = os.path.realpath(run_dir_opt)
++    overlay_opt = _get_opt(opts, "overlay")
++    overlay_dir = os.path.join(base_dir, "overlay")
++    if overlay_opt:
++        overlay_dir = os.path.realpath(overlay_opt)
++    return _build_paths_dict(trust_root, repo_id, base_dir, overlay_dir, layout, opts, use_run_dir)
++
++
++def _optional_realpath(path_str: str) -> str:
++    if path_str:
++        return os.path.realpath(path_str)
++    return ""
++
++
++def _build_paths_dict(
++    trust_root: str,
++    repo_id: str,
++    base_dir: str,
++    overlay_dir: str,
++    layout: dict[str, str],
++    opts: tuple[tuple[str, str], ...],
++    use_run_dir: bool,
++) -> dict[str, str]:
++    run_dir_flag = "false"
++    if use_run_dir:
++        run_dir_flag = "true"
++    return {
++        "trust_root": trust_root,
++        "repo_id": repo_id,
++        "use_run_dir": run_dir_flag,
++        "base_dir": base_dir,
++        "metadata_dir": os.path.join(base_dir, "metadata"),
++        "units_dir": os.path.join(base_dir, "units"),
++        "map_path": _resolve_map_path(base_dir, layout, opts, use_run_dir),
++        "overlay_dir": overlay_dir,
++        "target_repo": _optional_realpath(_get_opt(opts, "target_repo")),
++        "python_exe": _resolve_python_exe(_get_opt(opts, "venv")),
++    }
++
++
++def _is_inside(parent: str, child: str) -> bool:
++    try:
++        p_real = os.path.realpath(parent)
++        c_real = os.path.realpath(child)
++        return os.path.commonpath([p_real, c_real]) == p_real
++    except ValueError:
++        return False
++
++
++def _are_disjoint(path_a: str, path_b: str) -> bool:
++    return not _is_inside(path_a, path_b) and not _is_inside(path_b, path_a)
++
++
++def _unlink_pyc_files(dirpath: str, filenames: list[str]) -> int:
++    removed = 0
++    for fname in filenames:
++        if fname.endswith(".pyc"):
++            os.unlink(os.path.join(dirpath, fname))
++            removed += 1
++    return removed
++
++
++def _remove_pycache_dirs(dirpath: str, dirnames: list[str]) -> int:
++    removed = 0
++    kept: list[str] = []
++    for dname in dirnames:
++        if dname == "__pycache__":
++            shutil.rmtree(os.path.join(dirpath, dname))
++            removed += 1
++        else:
++            kept.append(dname)
++    dirnames[:] = kept
++    return removed
++
++
++def _strip_pycache_safe(overlay_dir: str, legacy_root: str) -> tuple[int, Finding | None]:
++    if not _are_disjoint(overlay_dir, legacy_root):
++        finding = _blocking_finding(
++            "OVERLAY_DISJOINT_VIOLATION",
++            overlay_dir,
++            "overlay_dir must be disjoint from legacy_root",
++            "Pass an --overlay directory outside legacy_root",
++        )
++        return (0, finding)
++    if not os.path.isdir(overlay_dir):
++        return (0, None)
++    removed = 0
++    for dirpath, dirnames, filenames in os.walk(overlay_dir, followlinks=False):
++        removed += _remove_pycache_dirs(dirpath, dirnames)
++        removed += _unlink_pyc_files(dirpath, filenames)
++    return (removed, None)
++
++
++def _read_text_file(path: str) -> str:
++    with open(path, "r", encoding="utf-8", errors="replace") as handle:
++        return handle.read()
++
++
++def _filter_py_files(files: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
++    return tuple((rel, text) for rel, text in files if rel.endswith(".py"))
++
++
++def _find_pyproject_text(files: tuple[tuple[str, str], ...]) -> str:
++    for rel, text in files:
++        if rel == "pyproject.toml":
++            return text
++    return ""
++
++
++def _copy_ignore(_dirpath: str, names: list[str]) -> set[str]:
++    return {name for name in names if name in _SKIP_COPY_DIRS}
++
++
++def _copy_tree_isolated(src_root: str, dst_root: str) -> None:
++    shutil.copytree(src_root, dst_root, symlinks=False, ignore=_copy_ignore, dirs_exist_ok=True)
++
++
++def _hash_applied_files(target_dir: str, rel_files: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
++    pairs: list[tuple[str, str]] = []
++    for rel in rel_files:
++        full_path = os.path.join(target_dir, rel)
++        with open(full_path, "rb") as handle:
++            pairs.append((rel, ir_core.compute_fingerprint(handle.read())))
++    return tuple(sorted(pairs))
++
++
++def _build_py_env(pythonpath: str) -> dict[str, str]:
++    return {
++        "PYTHONPATH": os.path.realpath(pythonpath),
++        "PYTHONDONTWRITEBYTECODE": "1",
++        "PATH": _DEFAULT_PATH,
++    }
++
++
++def _exec_subprocess(cmd: list[str], cwd: str, env: dict[str, str]) -> tuple[int, str, str]:
++    try:
++        proc = subprocess.run(
++            cmd,
++            cwd=cwd,
++            env=env,
++            capture_output=True,
++            text=True,
++            check=False,
++            timeout=_SUBPROCESS_TIMEOUT_SEC,
++        )
++        return (proc.returncode, proc.stdout, proc.stderr)
++    except subprocess.TimeoutExpired:
++        return (124, "", "timeout")
++
++
++def _normalize_test_rc(rc: int, stdout: str, stderr: str) -> int:
++    if rc == 5:
++        return 5
++    if "Ran 0 tests" in stderr or "Ran 0 tests" in stdout:
++        return 5
++    return rc
++
++
++def _run_unittest_file(
++    python_exe: str,
++    work_dir: str,
++    test_file: str,
++    env: dict[str, str],
++) -> int:
++    test_dir = os.path.dirname(os.path.realpath(test_file))
++    pattern = os.path.basename(test_file)
++    cmd = [python_exe, "-B", "-m", "unittest", "discover", "-s", test_dir, "-p", pattern]
++    rc, out, err = _exec_subprocess(cmd, work_dir, env)
++    return _normalize_test_rc(rc, out, err)
++
++
++def _run_blind_test_file(python_exe: str, work_dir: str, test_file: str) -> tuple[int, int, int]:
++    env = _build_py_env(work_dir)
++    cmd = [
++        python_exe,
++        "-B",
++        "-m",
++        "pytest",
++        "-q",
++        "-p",
++        "no:cacheprovider",
++        "--import-mode=importlib",
++        test_file,
++    ]
++    rc, out, err = _exec_subprocess(cmd, work_dir, env)
++    if "No module named pytest" in err:
++        rc = _run_unittest_file(python_exe, work_dir, test_file, env)
++    else:
++        rc = _normalize_test_rc(rc, out, err)
++    if rc == 0:
++        return (0, 1, 0)
++    return (rc, 0, 1)
++
++
++def _build_baseline_json(
++    lang_id: str,
++    py_file_count: int,
++    symbols: tuple[str, ...],
++    env_signal_count: int,
++) -> str:
++    core_obj = {
++        "lang": lang_id,
++        "py_file_count": py_file_count,
++        "symbols": list(symbols),
++        "env_signal_count": env_signal_count,
++    }
++    raw = json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
++    core_obj["baseline_fp"] = ir_core.compute_fingerprint(raw)
++    return json.dumps(core_obj, indent=2, sort_keys=True) + "\n"
++
++
++def _write_baseline_artifact(
++    paths: dict[str, str],
++    legacy_root: str,
++    baseline_json: str,
++) -> Finding | None:
++    meta_dir = paths["metadata_dir"]
++    if _is_inside(legacy_root, meta_dir):
++        return _blocking_finding(
++            "INVALID_METADATA_PATH",
++            meta_dir,
++            "metadata_dir must be outside legacy_root",
++            "Choose a --run-dir outside legacy_root",
++        )
++    repo_io.write_atomic_text(os.path.join(meta_dir, "surface_baseline.json"), baseline_json)
++    return None
++
++
++def _rewrite_test_cmd(test_cmd: str, python_exe: str) -> list[str]:
++    tokens = shlex.split(test_cmd)
++    if not tokens:
++        return []
++    head = tokens[0]
++    if head == "pytest":
++        return [
++            python_exe,
++            "-B",
++            "-m",
++            "pytest",
++            "-p",
++            "no:cacheprovider",
++            "--import-mode=importlib",
++            *tokens[1:],
++        ]
++    if head in ("python", "python3"):
++        return [python_exe, "-B", *tokens[1:]]
++    return tokens
++
++
++def _run_scan_test_paths(
++    python_exe: str,
++    work_dir: str,
++    selected: tuple[str, ...],
++) -> int:
++    if not selected:
++        return 0
++    env = _build_py_env(work_dir)
++    cmd = [
++        python_exe,
++        "-B",
++        "-m",
++        "pytest",
++        "-q",
++        "-p",
++        "no:cacheprovider",
++        "--import-mode=importlib",
++        *selected,
++    ]
++    rc, out, err = _exec_subprocess(cmd, work_dir, env)
++    if "No module named pytest" in err:
++        cmd = [python_exe, "-B", "-m", "unittest", "discover", "-s", work_dir]
++        rc, out, err = _exec_subprocess(cmd, work_dir, env)
++    return _normalize_test_rc(rc, out, err)
++
++
++def _scan_rc_to_finding(rc: int) -> Finding | None:
++    if rc == 0:
++        return None
++    if rc == 124:
++        return _blocking_finding(
++            "SCAN_TESTS_TIMEOUT",
++            "scan",
++            "Scan tests timed out",
++            "Check slow or hanging tests in isolated run",
++        )
++    return _blocking_finding(
++        "SCAN_TESTS_FAILED",
++        "scan",
++        f"Scan tests failed with exit code {rc}",
++        "Inspect failing tests locally before proceeding",
++    )
++
++
++def _run_scan_tests(
++    legacy_root: str,
++    python_exe: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[Finding | None, str]:
++    test_cmd = _get_opt(opts, "test_cmd")
++    test_paths_raw = _get_opt(opts, "test_paths")
++    exclude_raw = _get_opt(opts, "exclude_tests")
++    if not test_cmd and not test_paths_raw:
++        return (None, exclude_raw)
++    excluded = set(_split_csv(exclude_raw))
++    with tempfile.TemporaryDirectory() as tmp_dir:
++        _copy_tree_isolated(legacy_root, tmp_dir)
++        rc = _dispatch_scan_exec(python_exe, tmp_dir, test_cmd, test_paths_raw, excluded)
++    return (_scan_rc_to_finding(rc), exclude_raw)
++
++
++def _dispatch_scan_exec(
++    python_exe: str,
++    tmp_dir: str,
++    test_cmd: str,
++    test_paths_raw: str,
++    excluded: set[str],
++) -> int:
++    if test_cmd:
++        cmd = _rewrite_test_cmd(test_cmd, python_exe)
++        rc, out, err = _exec_subprocess(cmd, tmp_dir, _build_py_env(tmp_dir))
++        return _normalize_test_rc(rc, out, err)
++    selected = tuple(p for p in _split_csv(test_paths_raw) if p not in excluded)
++    return _run_scan_test_paths(python_exe, tmp_dir, selected)
++
++
++def run_local_scan(
++    legacy_root: str,
++    lang: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    if not os.path.isdir(legacy_root):
++        missing = _blocking_finding(
++            "LEGACY_ROOT_NOT_FOUND", legacy_root, "legacy_root not found", "Pass an existing repo"
++        )
++        return _fail_receipt("scan", "local_gates.scan", missing, as_json)
++    return _execute_local_scan(legacy_root, lang or "python", opts, as_json)
++
++
++def _execute_local_scan(
++    legacy_root: str,
++    lang_id: str,
++    opts: tuple[tuple[str, str], ...],
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    paths = _resolve_paths(legacy_root, opts)
++    adapter = adapter_registry.get_language_adapter(lang_id)
++    snapshot = repo_io.read_repo_snapshot(legacy_root, None)
++    code_files = _filter_py_files(snapshot.files)
++    _, _, _, unchecked = adapter.observe_legacy(code_files)
++    inv = adapter.extract_public_surface(code_files, _find_pyproject_text(snapshot.files))
++    env_signals = adapter.extract_static_env(code_files, ())
++    baseline_json = _build_baseline_json(lang_id, len(code_files), inv.exports, len(env_signals))
++    findings = _collect_scan_findings(paths, legacy_root, baseline_json, opts)
++    details = (
++        ("lang", lang_id),
++        ("py_file_count", str(len(code_files))),
++        ("env_signal_count", str(len(env_signals))),
++        ("pty_skipped", _get_opt(opts, "exclude_tests")),
++    )
++    return _seal_and_format("scan", "local_gates.scan", details, unchecked, findings, as_json)
++
++
++def _collect_scan_findings(
++    paths: dict[str, str],
++    legacy_root: str,
++    baseline_json: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[Finding, ...]:
++    findings: list[Finding] = []
++    write_err = _write_baseline_artifact(paths, legacy_root, baseline_json)
++    if write_err is not None:
++        findings.append(write_err)
++    test_err, _ = _run_scan_tests(legacy_root, paths["python_exe"], opts)
++    if test_err is not None:
++        findings.append(test_err)
++    return tuple(findings)
++
++
++def _seal_and_format(
++    command: str,
++    source: str,
++    details: tuple[tuple[str, str], ...],
++    unchecked: tuple[ir_core.UncheckedItem, ...],
++    findings: tuple[Finding, ...],
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    env = ir_core.seal_envelope(source, "deterministic", (command,), unchecked, findings)
++    ok = ir_core.resolve_exit_code((env,)) == 0
++    summary = f"{command} passed"
++    if not ok:
++        summary = f"{command} failed"
++    text = pipeline_core.format_cli_receipt(command, ok, summary, details, findings, as_json)
++    return (env, text)
++
++
++def _load_parsed_map(
++    map_path: str,
++) -> tuple[tuple[TargetPolicy, object, RepoCutPlan, tuple[object, ...], tuple[UnitContract, ...]] | None, Finding | None]:
++    if not os.path.isfile(map_path):
++        finding = _blocking_finding(
++            "MAP_NOT_FOUND", map_path, "structure_map.md not found", "Provide valid --map path"
++        )
++        return (None, finding)
++    try:
++        parsed = map_core.parse_structure_map(_read_text_file(map_path))
++        return (parsed, None)
++    except Exception as exc:
++        finding = _blocking_finding(
++            "MAP_PARSE_ERROR", map_path, str(exc), "Fix structure_map.md syntax"
++        )
++        return (None, finding)
++
++
++def _check_unit_static(
++    adapter: object,
++    unit: UnitContract,
++    policy: TargetPolicy,
++    src_root: str,
++) -> tuple[Finding, ...]:
++    src_path = os.path.join(src_root, unit.file)
++    if not os.path.isfile(src_path):
++        return (_blocking_finding("UNIT_FILE_MISSING", unit.file, "unit file missing", "Build unit"),)
++    code_files = ((unit.file, _read_text_file(src_path)),)
++    whitelists = ((unit.file, unit.allowed_meta_imports),)
++    _, metrics, load_events, parse_findings = adapter.parse_and_map(code_files, whitelists, policy)
++    comp_findings = map_to_env_core.check_complexity_and_purity(metrics, load_events, unit, policy)
++    env_signals = adapter.extract_static_env(code_files, ())
++    env_findings = map_to_env_core.verify_static_env((unit,), env_signals)
++    return parse_findings + comp_findings + env_findings
++
++
++def _is_cut_unit_in_overlay(unit: UnitContract, overlay_dir: str) -> bool:
++    if unit.cut_scope not in _ACTIVE_SCOPES:
++        return False
++    return os.path.isfile(os.path.join(overlay_dir, unit.file))
++
++
++def _find_unit_by_id(units: tuple[UnitContract, ...], unit_id: str) -> tuple[UnitContract, ...]:
++    for unit in units:
++        if unit.unit_id == unit_id:
++            return (unit,)
++    return ()
++
++
++def _select_kp3_units(
++    units: tuple[UnitContract, ...],
++    unit_opt: str,
++    overlay_dir: str,
++) -> tuple[tuple[UnitContract, ...], Finding | None]:
++    if unit_opt:
++        matched = _find_unit_by_id(units, unit_opt)
++        if matched:
++            return (matched, None)
++        return ((), _blocking_finding("UNKNOWN_UNIT", unit_opt, "unit not in map", "Check --unit"))
++    present = tuple(u for u in units if _is_cut_unit_in_overlay(u, overlay_dir))
++    if present:
++        return (present, None)
++    err = _blocking_finding("NO_OVERLAY_UNITS", overlay_dir, "no cut units in overlay", "Check --overlay")
++    return ((), err)
++
++
++def _run_blind_check_in_dir(
++    python_exe: str,
++    work_dir: str,
++    unit_id: str,
++    units_dir: str,
++) -> tuple[tuple[Finding, ...], int, int]:
++    blind_path = os.path.join(units_dir, unit_id, "test_blind.py")
++    if not os.path.isfile(blind_path):
++        finding = _blocking_finding(
++            "MISSING_BLIND_SUITE",
++            unit_id,
++            "blind test suite missing",
++            f"Create units/{unit_id}/test_blind.py",
++        )
++        return ((finding,), 0, 0)
++    rc, passed, failed = _run_blind_test_file(python_exe, work_dir, blind_path)
++    if rc == 0:
++        return ((), passed, failed)
++    finding = _blocking_finding(
++        "BLIND_TEST_FAILED",
++        unit_id,
++        f"blind suite failed with exit code {rc}",
++        "Inspect unit implementation against design.md",
++    )
++    return ((finding,), passed, failed)
++
++
++def _run_kp3_unit_check(
++    adapter: object,
++    unit: UnitContract,
++    policy: TargetPolicy,
++    legacy_root: str,
++    paths: dict[str, str],
++) -> tuple[tuple[Finding, ...], int, int]:
++    static_f = _check_unit_static(adapter, unit, policy, paths["overlay_dir"])
++    with tempfile.TemporaryDirectory() as merged_dir:
++        _copy_tree_isolated(legacy_root, merged_dir)
++        _copy_tree_isolated(paths["overlay_dir"], merged_dir)
++        blind_f, passed, failed = _run_blind_check_in_dir(
++            paths["python_exe"], merged_dir, unit.unit_id, paths["units_dir"]
++        )
++    return (static_f + blind_f, passed, failed)
++
++
++def _gate_kp1(
++    _legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++    paths: dict[str, str],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    parsed, err = _load_parsed_map(paths["map_path"])
++    if err is not None:
++        return _fail_receipt("gate", "local_gates.gate.kp1", err, as_json)
++    _, tier_policy, _, _, units = parsed
++    dag_findings = map_core.validate_unit_dag(tier_policy, units)
++    active_ids = [u.unit_id for u in units if u.cut_scope in _ACTIVE_SCOPES]
++    details = (
++        ("stage", "kp1"),
++        ("unit_count", str(len(units))),
++        ("active_units", ",".join(active_ids)),
++    )
++    return _seal_and_format("gate", "local_gates.gate.kp1", details, (), dag_findings, as_json)
++
++
++def _gate_kp3(
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++    paths: dict[str, str],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    stripped, strip_err = _strip_pycache_safe(paths["overlay_dir"], legacy_root)
++    if strip_err is not None:
++        return _fail_receipt("gate", "local_gates.gate.kp3", strip_err, as_json)
++    parsed, map_err = _load_parsed_map(paths["map_path"])
++    if map_err is not None:
++        return _fail_receipt("gate", "local_gates.gate.kp3", map_err, as_json)
++    policy, _, _, _, units = parsed
++    selected, sel_err = _select_kp3_units(units, _get_opt(opts, "unit"), paths["overlay_dir"])
++    if sel_err is not None:
++        return _fail_receipt("gate", "local_gates.gate.kp3", sel_err, as_json)
++    return _execute_kp3_units(legacy_root, policy, selected, paths, stripped, as_json)
++
++
++def _execute_kp3_units(
++    legacy_root: str,
++    policy: TargetPolicy,
++    selected: tuple[UnitContract, ...],
++    paths: dict[str, str],
++    stripped: int,
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    adapter = adapter_registry.get_language_adapter(policy.lang or "python")
++    findings: list[Finding] = []
++    passed = 0
++    failed = 0
++    for unit in selected:
++        u_findings, u_pass, u_fail = _run_kp3_unit_check(adapter, unit, policy, legacy_root, paths)
++        findings.extend(u_findings)
++        passed += u_pass
++        failed += u_fail
++    details = (
++        ("stage", "kp3"),
++        ("checked_units", ",".join(u.unit_id for u in selected)),
++        ("blind_passed", str(passed)),
++        ("blind_failed", str(failed)),
++        ("pycache_stripped", str(stripped)),
++    )
++    return _seal_and_format("gate", "local_gates.gate.kp3", details, (), tuple(findings), as_json)
++
++
++def _check_kp4_surface(
++    adapter: object,
++    legacy_root: str,
++    target_root: str,
++    cut_plan: RepoCutPlan,
++    surfaces: tuple[object, ...],
++) -> tuple[Finding, ...]:
++    leg_snap = repo_io.read_repo_snapshot(legacy_root, None)
++    tgt_snap = repo_io.read_repo_snapshot(target_root, None)
++    leg_inv = adapter.extract_public_surface(
++        _filter_py_files(leg_snap.files), _find_pyproject_text(leg_snap.files)
++    )
++    tgt_inv = adapter.extract_public_surface(
++        _filter_py_files(tgt_snap.files), _find_pyproject_text(tgt_snap.files)
++    )
++    diff = map_to_env_core.compute_public_surface_diff(leg_inv, tgt_inv)
++    return map_to_env_core.verify_public_surface_diff(diff, cut_plan, surfaces)
++
++
++def _run_kp4_unit_checks(
++    adapter: object,
++    units: tuple[UnitContract, ...],
++    policy: TargetPolicy,
++    target_root: str,
++    paths: dict[str, str],
++) -> tuple[tuple[Finding, ...], int, int]:
++    findings: list[Finding] = []
++    passed = 0
++    failed = 0
++    for unit in units:
++        if unit.cut_scope not in _ACTIVE_SCOPES:
++            continue
++        findings.extend(_check_unit_static(adapter, unit, policy, target_root))
++        b_findings, b_pass, b_fail = _run_blind_check_in_dir(
++            paths["python_exe"], target_root, unit.unit_id, paths["units_dir"]
++        )
++        findings.extend(b_findings)
++        passed += b_pass
++        failed += b_fail
++    return (tuple(findings), passed, failed)
++
++
++def _execute_kp4_in_target(
++    legacy_root: str,
++    target_root: str,
++    parsed: tuple,
++    paths: dict[str, str],
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    policy, _, cut_plan, surfaces, units = parsed
++    try:
++        patch_res = repo_io.apply_overlay_as_patch(
++            legacy_root, paths["overlay_dir"], target_root, cut_plan
++        )
++    except (ValueError, FileExistsError, OSError) as exc:
++        err = _blocking_finding("PATCH_APPLY_FAILED", target_root, str(exc), "Fix overlay/target")
++        return _fail_receipt("gate", "local_gates.gate.kp4", err, as_json)
++    return _evaluate_kp4_target(legacy_root, target_root, patch_res, parsed, paths, as_json)
++
++
++def _bool_str(flag: bool) -> str:
++    if flag:
++        return "true"
++    return "false"
++
++
++def _kp4_details(preserve_ok: bool, passed: int, failed: int) -> tuple[tuple[str, str], ...]:
++    return (
++        ("stage", "kp4"),
++        ("preserve_verified", _bool_str(preserve_ok)),
++        ("deterministic_gates_only", "true"),
++        ("cold_audit_required", "true"),
++        ("blind_passed", str(passed)),
++        ("blind_failed", str(failed)),
++    )
++
++
++def _evaluate_kp4_target(
++    legacy_root: str,
++    target_root: str,
++    patch_res: ir_core.PatchApplyResult,
++    parsed: tuple,
++    paths: dict[str, str],
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    policy, _, cut_plan, surfaces, units = parsed
++    findings: list[Finding] = []
++    if not patch_res.preserve_verified:
++        findings.append(
++            _blocking_finding(
++                "PRESERVE_HASH_MISMATCH", target_root, "preserve hash mismatch", "Restore preserved files"
++            )
++        )
++    adapter = adapter_registry.get_language_adapter(policy.lang or "python")
++    findings.extend(_check_kp4_surface(adapter, legacy_root, target_root, cut_plan, surfaces))
++    u_findings, passed, failed = _run_kp4_unit_checks(adapter, units, policy, target_root, paths)
++    findings.extend(u_findings)
++    details = _kp4_details(patch_res.preserve_verified, passed, failed)
++    return _seal_and_format("gate", "local_gates.gate.kp4", details, (), tuple(findings), as_json)
++
++
++def _run_kp4_with_target(
++    legacy_root: str,
++    target_opt: str,
++    parsed: tuple,
++    paths: dict[str, str],
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    if not target_opt:
++        with tempfile.TemporaryDirectory() as tmp_target:
++            return _execute_kp4_in_target(legacy_root, tmp_target, parsed, paths, as_json)
++    disjoint = _are_disjoint(target_opt, legacy_root) and _are_disjoint(target_opt, paths["overlay_dir"])
++    if not disjoint:
++        err = _blocking_finding(
++            "TARGET_DISJOINT_VIOLATION", target_opt, "target must be disjoint", "Use clean target"
++        )
++        return _fail_receipt("gate", "local_gates.gate.kp4", err, as_json)
++    return _execute_kp4_in_target(legacy_root, target_opt, parsed, paths, as_json)
++
++
++def _gate_kp4(
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++    paths: dict[str, str],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    _, strip_err = _strip_pycache_safe(paths["overlay_dir"], legacy_root)
++    if strip_err is not None:
++        return _fail_receipt("gate", "local_gates.gate.kp4", strip_err, as_json)
++    parsed, map_err = _load_parsed_map(paths["map_path"])
++    if map_err is not None:
++        return _fail_receipt("gate", "local_gates.gate.kp4", map_err, as_json)
++    return _run_kp4_with_target(legacy_root, paths["target_repo"], parsed, paths, as_json)
++
++
++_GATE_HANDLERS = {
++    "kp1": _gate_kp1,
++    "kp3": _gate_kp3,
++    "kp4": _gate_kp4,
++}
++
++
++def run_local_gate(
++    stage: str,
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    handler = _GATE_HANDLERS.get(stage)
++    if handler is None:
++        err = _blocking_finding(
++            "UNKNOWN_GATE_STAGE", stage, f"Unknown gate stage: {stage}", "Use kp1, kp3, or kp4"
++        )
++        return _fail_receipt("gate", "local_gates.gate", err, as_json)
++    if not os.path.isdir(legacy_root):
++        err = _blocking_finding(
++            "LEGACY_ROOT_NOT_FOUND", legacy_root, "legacy_root not found", "Pass an existing repo"
++        )
++        return _fail_receipt("gate", "local_gates.gate", err, as_json)
++    paths = _resolve_paths(legacy_root, opts)
++    return handler(legacy_root, opts, paths)
++
++
++def _validate_export_paths(
++    diff_path: str,
++    manifest_path: str,
++    overlay_dir: str,
++    legacy_root: str,
++) -> Finding | None:
++    for label, path in (("diff_path", diff_path), ("manifest_path", manifest_path)):
++        if _is_inside(overlay_dir, path) or _is_inside(legacy_root, path):
++            return _blocking_finding(
++                "INVALID_EXPORT_PATH",
++                path,
++                f"{label} must be outside overlay_dir and legacy_root",
++                "Pass --output or --run-dir outside overlay_dir and legacy_root",
++            )
++    return None
++
++
++def _export_into_target(
++    legacy_root: str,
++    target_dir: str,
++    cut_plan: RepoCutPlan,
++    baseline_fp: str,
++    diff_path: str,
++    manifest_path: str,
++    overlay_dir: str,
++) -> tuple[tuple[Finding, ...], int, bool]:
++    try:
++        patch_res = repo_io.apply_overlay_as_patch(legacy_root, overlay_dir, target_dir, cut_plan)
++    except (ValueError, FileExistsError, OSError) as exc:
++        err = _blocking_finding("PATCH_APPLY_FAILED", target_dir, str(exc), "Fix overlay/target")
++        return ((err,), 0, False)
++    if not patch_res.preserve_verified:
++        err = _blocking_finding(
++            "PRESERVE_HASH_MISMATCH", target_dir, "preserve hash mismatch", "Restore preserved files"
++        )
++        return ((err,), len(patch_res.applied_files), False)
++    repo_io.write_atomic_text(diff_path, patch_res.diff_text)
++    file_hashes = _hash_applied_files(target_dir, patch_res.applied_files)
++    repo_io.write_build_manifest(manifest_path, file_hashes, baseline_fp)
++    return ((), len(patch_res.applied_files), True)
++
++
++def run_export_patch(
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    paths = _resolve_paths(legacy_root, opts)
++    _, strip_err = _strip_pycache_safe(paths["overlay_dir"], legacy_root)
++    if strip_err is not None:
++        return _fail_receipt("export-patch", "local_gates.export_patch", strip_err, as_json)
++    parsed, map_err = _load_parsed_map(paths["map_path"])
++    if map_err is not None:
++        return _fail_receipt("export-patch", "local_gates.export_patch", map_err, as_json)
++    return _execute_export_patch(legacy_root, parsed[2], paths, opts, as_json)
++
++
++def _run_export_with_target(
++    legacy_root: str,
++    cut_plan: RepoCutPlan,
++    baseline_fp: str,
++    diff_path: str,
++    manifest_path: str,
++    paths: dict[str, str],
++) -> tuple[tuple[Finding, ...], int, bool]:
++    overlay_dir = paths["overlay_dir"]
++    target_opt = paths["target_repo"]
++    if target_opt:
++        return _export_into_target(
++            legacy_root, target_opt, cut_plan, baseline_fp, diff_path, manifest_path, overlay_dir
++        )
++    with tempfile.TemporaryDirectory() as tmp_target:
++        return _export_into_target(
++            legacy_root, tmp_target, cut_plan, baseline_fp, diff_path, manifest_path, overlay_dir
++        )
++
++
++def _execute_export_patch(
++    legacy_root: str,
++    cut_plan: RepoCutPlan,
++    paths: dict[str, str],
++    opts: tuple[tuple[str, str], ...],
++    as_json: bool,
++) -> tuple[FactEnvelope, str]:
++    diff_path = _optional_realpath(_get_opt(opts, "output"))
++    if not diff_path:
++        diff_path = os.path.join(paths["metadata_dir"], "kp4.diff")
++    manifest_path = os.path.join(paths["metadata_dir"], ".build_manifest.json")
++    path_err = _validate_export_paths(diff_path, manifest_path, paths["overlay_dir"], legacy_root)
++    if path_err is not None:
++        return _fail_receipt("export-patch", "local_gates.export_patch", path_err, as_json)
++    baseline_fp = ir_core.compute_fingerprint(_read_text_file(paths["map_path"]).encode("utf-8"))
++    findings, count, preserve_ok = _run_export_with_target(
++        legacy_root, cut_plan, baseline_fp, diff_path, manifest_path, paths
++    )
++    details = (
++        ("diff_path", diff_path),
++        ("manifest_path", manifest_path),
++        ("applied_count", str(count)),
++        ("preserve_verified", _bool_str(preserve_ok)),
++    )
++    return _seal_and_format("export-patch", "local_gates.export_patch", details, (), findings, as_json)
++
++
++def _read_map_summary(map_path: str) -> tuple[str, str]:
++    parsed, err = _load_parsed_map(map_path)
++    if err is not None:
++        return ("missing", "0")
++    units = parsed[4]
++    active = sum(1 for u in units if u.cut_scope in _ACTIVE_SCOPES)
++    return (str(len(units)), str(active))
++
++
++def _read_baseline_summary(paths: dict[str, str]) -> str:
++    bpath = os.path.join(paths["metadata_dir"], "surface_baseline.json")
++    if os.path.isfile(bpath):
++        return "present"
++    raw = trust_store_io.read_surface_baseline(paths["trust_root"], paths["repo_id"])
++    if raw:
++        return "present"
++    return "missing"
++
++
++def _read_manifest_summary(metadata_dir: str) -> str:
++    mpath = os.path.join(metadata_dir, ".build_manifest.json")
++    if not os.path.isfile(mpath):
++        return "missing"
++    data = json.loads(_read_text_file(mpath))
++    files = data.get("files", {})
++    fp = str(data.get("baseline_fp", ""))[:12]
++    return f"files={len(files)},fp={fp}"
++
++
++def _read_diff_summary(metadata_dir: str) -> str:
++    dpath = os.path.join(metadata_dir, "kp4.diff")
++    if not os.path.isfile(dpath):
++        return "missing"
++    text = _read_text_file(dpath)
++    lines = len(text.splitlines())
++    return f"lines={lines},bytes={len(text.encode('utf-8'))}"
++
++
++def _format_markdown_report(details: tuple[tuple[str, str], ...]) -> str:
++    lines = ["# ReHarn Report", ""]
++    for key, val in details:
++        lines.append(f"- **{key}**: {val}")
++    return "\n".join(lines) + "\n"
++
++
++def run_local_report(
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    paths = _resolve_paths(legacy_root, opts)
++    unit_count, active_count = _read_map_summary(paths["map_path"])
++    details = (
++        ("map_units", unit_count),
++        ("active_units", active_count),
++        ("baseline", _read_baseline_summary(paths)),
++        ("manifest", _read_manifest_summary(paths["metadata_dir"])),
++        ("diff", _read_diff_summary(paths["metadata_dir"])),
++    )
++    env = ir_core.seal_envelope("local_gates.report", "deterministic", ("report",), (), ())
++    if as_json:
++        text = pipeline_core.format_cli_receipt("report", True, "report generated", details, (), True)
++        return (env, text)
++    return (env, _format_markdown_report(details))

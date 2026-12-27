@@ -1,141 +1,171 @@
-# Unit Design: `pipeline_core`
+# Design Specification: `pipeline_core` (`reharn/core/pipeline_core.py`)
 
-## Exact Imports (`unit_preamble`)
+## 1. Unit Contract & Scope
+
+- **Unit ID**: `pipeline_core` (order `9`, zone `core`, `cut_scope = "adapt"`).
+- **Dependencies**: `ir_core` (`reharn.core.ir_core`) + Python stdlib (`__future__`, `json`).
+- **TCB Purity**:
+  - Pure stdlib, zero I/O, `allowed_env = []`, `allowed_meta_imports = []`.
+  - `0` load events (only immutable module-level constants and function definitions).
+  - Every function satisfies `CC <= 6`, `nesting <= 3`, `lines <= 25`, and `0 ast.IfExp` (no inline conditional expressions).
+- **Backward Compatibility**:
+  - Retain all 8 existing public function signatures unchanged and preserve 100% behavior for the original 6 Porcelain verbs, `resolve_workspace_layout`, `evaluate_kp_transition`, `route_cold_audit_outcome`, `route_unit_loop_outcome`, `verify_kp3_audit_seal`, and `plan_seam_roundtrip`.
+  - Add 7 Plumbing Host-Agent CLI verbs, extended CLI flag grammar (including boolean `--json` and optional positional stage for `gate`), and the pure `format_cli_receipt` function.
+
+## 2. Public Signatures (9 Functions)
+
 ```python
-from __future__ import annotations
-
-from reharn.core.ir_core import (
-    AuditReport,
-    FactEnvelope,
-    Finding,
-    UncheckedItem,
-    resolve_exit_code,
-    seal_envelope,
-)
-```
-Pure stdlib only. Zero I/O, zero `ast.IfExp`, zero controlled-module imports (`os`, `pathlib`, etc.).
-
-## Constants
-```python
-REGISTERED_COMMANDS: tuple[tuple[str, str, bool], ...] = (
-    ("scan-reconstruct", "Run KP0 baseline + KP1a cut map reconstruction", True),
-    ("approve-audit-map", "Run KP1b TTY attestation + KP1c cold map audit", True),
-    ("prepare-unit", "Run KP2a architect + KP2b cold unit audit", True),
-    ("build-unit", "Run KP3 blind whole-unit builder + Zone probe", True),
-    ("verify", "Run KP4 patch apply + System Gate + Cold Diff Audit", True),
-    ("status", "Show read-only pipeline state and sealed units", False),
-)
-VALID_FLAGS: tuple[str, ...] = ("--legacy-repo", "--target-repo", "--unit", "--lang")
-REQUIRED_STAGE_GATES: dict[str, tuple[str, ...]] = {
-    "KP0": ("zone_legacy",),
-    "KP1a": ("kp1a_map",),
-    "KP1b": ("human_attestation",),
-    "KP1c": ("cold_map_audit",),
-    "KP2a": ("unit_design",),
-    "KP2b": ("cold_unit_audit",),
-    "KP3": ("unit_build",),
-    "KP4": (
-        "preserve",
-        "manifest_policy",
-        "zone",
-        "public_surface",
-        "handoff",
-        "publish",
-        "cold_audit",
-    ),
-}
-_FORBIDDEN_SEGMENT_TOKENS: tuple[str, ...] = ("/", "\\", "..", "\x00")
+def list_registered_commands() -> tuple[tuple[str, str, bool], ...]: ...
+def parse_cli_args(argv: tuple[str, ...]) -> tuple[str, tuple[tuple[str, str], ...], tuple[Finding, ...]]: ...
+def resolve_workspace_layout(trust_root: str, repo_id: str, unit_id: str | None) -> tuple[tuple[str, str], ...]: ...
+def evaluate_kp_transition(stage: str, gate_envelopes: tuple[FactEnvelope, ...]) -> FactEnvelope: ...
+def route_cold_audit_outcome(report: AuditReport, attempt: int, max_attempts: int) -> tuple[str, str]: ...
+def route_unit_loop_outcome(probe_passed: bool, fault_origin: str, roundtrip: int, max_roundtrips: int) -> tuple[str, str]: ...
+def verify_kp3_audit_seal(slice_fp: str, design_fp: str, test_fp: str, audit_receipt: AuditReport) -> tuple[bool, str]: ...
+def plan_seam_roundtrip(impacted_units: tuple[str, ...], roundtrip_count: int, max_roundtrips: int) -> tuple[str, tuple[str, ...], bool]: ...
+def format_cli_receipt(command: str, ok: bool, summary: str, details: tuple[tuple[str, str], ...], findings: tuple[Finding, ...], as_json: bool) -> str: ...
 ```
 
-## Function Specifications
+## 3. Declarative Tables & Constants
 
-### 1. `list_registered_commands() -> tuple[tuple[str, str, bool], ...]`
-- Return `REGISTERED_COMMANDS`.
+### 3.1 `REGISTERED_COMMANDS` (13 Commands)
 
-### 2. `parse_cli_args(argv: tuple[str, ...]) -> tuple[str, tuple[tuple[str, str], ...], tuple[Finding, ...]]`
-- If `not argv`: return `("", (), (blocking CLI_MISSING_COMMAND,))`.
-- First token `cmd = argv[0]`; validate `cmd` is in `[c[0] for c in REGISTERED_COMMANDS]` (else return `(cmd, (), (blocking CLI_UNKNOWN_COMMAND,))`).
-- Parse remaining tokens strictly as `--flag value` pairs where flag is in `VALID_FLAGS` (reject unknown flags or missing values with blocking `CLI_INVALID_FLAG` / `CLI_MISSING_FLAG_VALUE`).
-- Check command-specific required flags:
-  - Always require `--legacy-repo` (else blocking `CLI_MISSING_REQUIRED_FLAG`).
-  - `prepare-unit` and `build-unit` require `--unit`.
-  - `verify` requires `--target-repo`.
-- Return `(cmd, tuple(sorted(flags.items())), tuple(findings))`.
+Each entry is `(command_name, description, requires_llm_porcelain)`:
 
-### 3. `resolve_workspace_layout(trust_root: str, repo_id: str, unit_id: str | None) -> tuple[tuple[str, str], ...]`
-- Pure single-root path contract under `<trust_root>/<repo_id>` (zero filesystem I/O, pure string joining without `os`/`pathlib`).
-- Normalize `trust_root` via `_normalize_trust_root(trust_root)`:
-  - Reject empty, whitespace-only, untrimmed, or null-byte `trust_root` with `ValueError`.
-  - Strip trailing `"/"` (`trust_root.rstrip("/")`; for `"/"`, becomes `""` so `f"{root}/{repo_id}"` produces `f"/{repo_id}"`).
-- Validate `repo_id` via `_validate_path_segment(repo_id, "repo_id")`:
-  - Reject empty, whitespace-only, untrimmed strings, `"."`, or any string containing `"/"`, `"\\"`, `".."`, or `"\x00"` with `ValueError`.
-- Build base entries under `repo_dir = f"{root}/{clean_repo}"`:
-  - `build_manifest`: `f"{repo_dir}/metadata/.build_manifest.json"` (strictly outside `overlay_dir`)
-  - `events_log`: `f"{repo_dir}/events.jsonl"`
-  - `kp0_scratch`: `f"{repo_dir}/kp0_scratch"`
-  - `overlay_dir`: `f"{repo_dir}/overlay"`
-  - `reconstruction_map`: `f"{repo_dir}/reconstruction_map.md"`
-  - `repo_dir`: `repo_dir`
-  - `structure_map`: `f"{repo_dir}/structure_map.md"`
-- If `unit_id is not None`:
-  - Validate `unit_id` via `_validate_path_segment(unit_id, "unit_id")` (rejecting empty `""`, whitespace, `"."`, or traversal/separator/null-byte strings with `ValueError`).
-  - Add unit entries under `unit_dir = f"{repo_dir}/units/{clean_unit}"`:
-    - `design_md`: `f"{unit_dir}/design.md"`
-    - `probe_scratch`: `f"{unit_dir}/probe_scratch"`
-    - `test_blind_py`: `f"{unit_dir}/test_blind.py"`
-    - `unit_dir`: `unit_dir`
-- Return `tuple(sorted(entries.items()))` (exact deterministic sorted `(key, path)` pairs).
-- Does NOT include `trust_store_io`-owned privileged state files (`surface_baseline.json`, `approved_map_root.json`, `pipeline_state.json`, `receipts/`).
+1. `("scan-reconstruct", "Run KP0 baseline + KP1a cut map reconstruction", True)`
+2. `("approve-audit-map", "Run KP1b TTY attestation + KP1c cold map audit", True)`
+3. `("prepare-unit", "Run KP2a architect + KP2b cold unit audit", True)`
+4. `("build-unit", "Run KP3 blind whole-unit builder + Zone probe", True)`
+5. `("verify", "Run KP4 patch apply + System Gate + Cold Diff Audit", True)`
+6. `("status", "Show read-only pipeline state and sealed units", False)`
+7. `("gate", "Run deterministic Host-Agent KP1/KP3/KP4 gate", False)`
+8. `("packet", "Emit read-only role file list and blindness contract", False)`
+9. `("scan", "Run standalone zero-LLM KP0 Map-to-Env and optional test scan", False)`
+10. `("export-patch", "Export clean kp4.diff and build manifest outside overlay", False)`
+11. `("report", "Render Markdown or JSON summary of KP0-KP4 receipts", False)`
+12. `("doctor", "Run pre-flight host, sandbox, venv, and git checks", False)`
+13. `("init", "Generate host-only reharn.toml template", False)`
 
-### 4. `evaluate_kp_transition(stage: str, gate_envelopes: tuple[FactEnvelope, ...]) -> FactEnvelope`
-- If `not gate_envelopes`: return `seal_envelope("pipeline_core", "system", (stage,), (), (blocking KP_EMPTY_GATES,))`.
-- Collect all `unchecked_scope` items and `findings` across `gate_envelopes` via `_collect_envelope_facts(gate_envelopes)`.
-- Enforce `REQUIRED_STAGE_GATES` via `_missing_stage_gate_findings(stage, gate_envelopes)`:
-  - Look up `required = REQUIRED_STAGE_GATES.get(stage, ())`.
-  - Compute `present = {env.source for env in gate_envelopes}`.
-  - For each `gate_source` in `required`, if `gate_source not in present`, append a blocking `Finding` with code `"KP_MISSING_REQUIRED_GATE"`, pointer `f"{stage}:{gate_source}"`, and descriptive message/suggestion.
-- If `resolve_exit_code(gate_envelopes) != 0` and no blocking finding is present in `all_findings`, append blocking `KP_GATE_FAILED`.
-- Return `seal_envelope("pipeline_core", "system", (stage,), tuple(all_unchecked), tuple(all_findings))`.
+### 3.2 CLI Flag Registry
 
-### 5. `route_cold_audit_outcome(report: AuditReport, attempt: int, max_attempts: int) -> tuple[str, str]`
-- If `report.verdict.upper() == "PASS"` and no blocking finding in `report.findings`: return `("seal", f"{report.scope} audit passed")`.
-- If `attempt < max_attempts`: return `("retry_architect", f"{report.scope} audit failed; attempt {attempt}/{max_attempts}")`.
-- Otherwise return `("human_card", f"{report.scope} audit exhausted {max_attempts} attempts")`.
+- `BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)`
+  - Consumes no following argument; stored as `("--json", "true")`. Allowed on all 13 commands (both Porcelain and Plumbing).
+- `_PORCELAIN_COMMANDS: tuple[str, ...] = ("scan-reconstruct", "approve-audit-map", "prepare-unit", "build-unit", "verify", "status")`
+- `_PORCELAIN_VALUE_FLAGS: tuple[str, ...] = ("--legacy-repo", "--target-repo", "--unit", "--lang")`
+- `_PLUMBING_VALUE_FLAGS: tuple[str, ...] = ("--stage", "--role", "--run-dir", "--map", "--overlay", "--venv", "--test-cmd", "--test-paths", "--exclude-tests", "--output", "--mode")`
+- `VALID_FLAGS: tuple[str, ...] = _PORCELAIN_VALUE_FLAGS + _PLUMBING_VALUE_FLAGS`
+- **Porcelain Backward Compatibility Rule**:
+  - The 6 original Porcelain verbs ONLY accept `_PORCELAIN_VALUE_FLAGS` (`--legacy-repo`, `--target-repo`, `--unit`, `--lang`) plus `BOOLEAN_FLAGS` (`--json`).
+  - Any Plumbing-only flag (`--stage`, `--role`, `--run-dir`, `--map`, `--overlay`, `--venv`, `--test-cmd`, `--test-paths`, `--exclude-tests`, `--output`, `--mode`) passed to a Porcelain verb MUST be rejected with `CLI_INVALID_FLAG`.
+  - The 7 Plumbing verbs accept all `VALID_FLAGS` plus `BOOLEAN_FLAGS`.
+- `_REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]]`:
+  - `"scan-reconstruct"`: `("--legacy-repo",)`
+  - `"approve-audit-map"`: `("--legacy-repo",)`
+  - `"prepare-unit"`: `("--legacy-repo", "--unit")`
+  - `"build-unit"`: `("--legacy-repo", "--unit")`
+  - `"verify"`: `("--legacy-repo", "--target-repo")`
+  - `"status"`: `("--legacy-repo",)`
+  - `"gate"`: `("--legacy-repo", "--stage")`
+  - `"packet"`: `("--legacy-repo", "--role")`
+  - `"scan"`: `("--legacy-repo",)`
+  - `"export-patch"`: `("--legacy-repo",)`
+  - `"report"`: `("--legacy-repo",)`
+  - `"doctor"`: `()`
+  - `"init"`: `()`
+- `_PACKET_UNIT_ROLES: tuple[str, ...] = ("kp2a", "kp2b", "kp3")`
+- `_ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]]`:
+  - `("gate", "--stage")`: `("kp1", "kp3", "kp4")`
+  - `("packet", "--role")`: `("kp1a", "kp1c", "kp2a", "kp2b", "kp3", "kp4")`
+  - `("init", "--mode")`: `("api", "host_agent")`
 
-### 6. `route_unit_loop_outcome(probe_passed: bool, fault_origin: str, roundtrip: int, max_roundtrips: int) -> tuple[str, str]`
-**CRITICAL INVARIANT — `environment_error` passthrough**:
-1. **FIRST CHECK (highest priority, unmasked)**:
-   - If `fault_origin == "environment_error"`: return `("halt_environment_error", "environment error halted unit loop; never route to architect or code_builder")`.
-   - This check runs **even if `probe_passed` is `True`** or `roundtrip < max_roundtrips`.
-2. If `probe_passed and fault_origin == "none"`: return `("seal", "unit passed Map-to-Env and Zone probe")`.
-3. If `fault_origin in ("blind_test_bug", "unit_under_test")`:
-   - If `roundtrip < max_roundtrips`: return `("bounce_architect", f"{fault_origin} on roundtrip {roundtrip}/{max_roundtrips}")`.
-   - Otherwise return `("human_card", f"{fault_origin} exhausted {max_roundtrips} roundtrips")`.
-4. Any unknown `fault_origin` (fail-closed): return `("halt_environment_error", f"unknown fault_origin: {fault_origin}")`.
+### 3.3 `REQUIRED_STAGE_GATES` & `_FORBIDDEN_SEGMENT_TOKENS`
 
-### 7. `verify_kp3_audit_seal(slice_fp: str, design_fp: str, test_fp: str, audit_receipt: AuditReport) -> tuple[bool, str]`
-- Verify `audit_receipt.scope == "KP2b_unit"` and `audit_receipt.verdict.upper() == "PASS"`.
-- Build map from `audit_receipt.target_fingerprints`.
-- Verify `slice_fp`, `design_fp`, and `test_fp` are all non-empty and match their corresponding entries (`slice_fp`, `design_fp`, `test_fp`) in `audit_receipt.target_fingerprints`.
-  - Exact matching rule: check keys `("slice_fp", slice_fp)`, `("design_fp", design_fp)`, `("test_fp", test_fp)`.
-- Return `(True, "KP3 audit seal verified")` if all checks pass, else `(False, "<reason>")`.
+Preserved unchanged from 0.4.1:
+- `KP0`: `("zone_legacy",)`
+- `KP1a`: `("kp1a_map",)`
+- `KP1b`: `("human_attestation",)`
+- `KP1c`: `("cold_map_audit",)`
+- `KP2a`: `("unit_design",)`
+- `KP2b`: `("cold_unit_audit",)`
+- `KP3`: `("unit_build",)`
+- `KP4`: `("preserve", "manifest_policy", "zone", "public_surface", "handoff", "publish", "cold_audit")`
+- `_FORBIDDEN_SEGMENT_TOKENS = ("/", "\\", "..", "\x00")`
 
-### 8. `plan_seam_roundtrip(impacted_units: tuple[str, ...], roundtrip_count: int, max_roundtrips: int) -> tuple[str, tuple[str, ...], bool]`
-- If `not impacted_units`: return `("seal", (), False)`.
-- Deduplicate and sort `impacted_units`.
-- If `roundtrip_count < max_roundtrips`: return `("rebuild_units", sorted_units, False)`.
-- Otherwise return `("human_card", sorted_units, True)`.
+## 4. Behavioral Design & Helper Decomposition
 
-## Helper Decomposition
-- `_parse_flag_pairs(tokens: tuple[str, ...]) -> tuple[dict[str, str], tuple[Finding, ...]]`
-- `_check_required_flags(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]`
-- `_normalize_trust_root(trust_root: str) -> str`
-- `_validate_path_segment(value: str, label: str) -> str`
-- `_base_workspace_entries(repo_dir: str) -> dict[str, str]`
-- `_unit_workspace_entries(repo_dir: str, unit_id: str) -> dict[str, str]`
-- `_collect_envelope_facts(gate_envelopes: tuple[FactEnvelope, ...]) -> tuple[list[UncheckedItem], list[Finding]]`
-- `_missing_stage_gate_findings(stage: str, gate_envelopes: tuple[FactEnvelope, ...]) -> tuple[Finding, ...]`
-- `_make_finding(code: str, pointer: str, message: str) -> Finding`
-- `_has_blocking_finding(findings: tuple[Finding, ...]) -> bool`
+All findings emitted by `pipeline_core` use `_make_finding(code, pointer, message)` with `severity="BLOCKING"` and `unit_id="pipeline_core"`.
 
-Every function stays strictly within `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`, zero `ast.IfExp`, and pure stdlib.
+### 4.1 CLI Parsing (`parse_cli_args`)
+
+1. Empty `argv` -> `("", (), (Finding(code="CLI_MISSING_COMMAND", ...),))`.
+2. `argv[0]` not in `REGISTERED_COMMANDS` -> `(cmd, (), (Finding(code="CLI_UNKNOWN_COMMAND", ...),))`.
+3. `_extract_gate_positional(cmd, rest)`:
+   - If `cmd == "gate"` and `rest` and `not rest[0].startswith("-")`:
+     returns `({"--stage": rest[0]}, rest[1:])`.
+   - Otherwise returns `({}, rest)`.
+4. `_check_gate_stage_conflict(initial_flags, tokens)`:
+   - Fail-closed guard against duplicate/conflicting stage specification: if `"--stage" in initial_flags and "--stage" in tokens`, returns `(Finding(code="CLI_CONFLICTING_FLAG", pointer="--stage", message="Conflicting positional stage and --stage flag"),)`.
+   - Otherwise returns `()`.
+5. `_allowed_value_flags(cmd)`:
+   - Returns `_PORCELAIN_VALUE_FLAGS` if `cmd in _PORCELAIN_COMMANDS`, else `VALID_FLAGS`.
+6. `_parse_flag_pairs(tokens, initial_flags, allowed_flags)`:
+   - Copies `initial_flags` into `flags: dict[str, str]`.
+   - Iterates with `idx`:
+     - If `flag in BOOLEAN_FLAGS`: sets `flags[flag] = "true"`, `idx += 1`, `continue`.
+     - If `flag not in allowed_flags`: appends `CLI_INVALID_FLAG`, `idx += 1`, `continue`.
+     - If `idx + 1 >= len(tokens)`: appends `CLI_MISSING_FLAG_VALUE`, `break`.
+     - Sets `flags[flag] = tokens[idx + 1]`, `idx += 2`.
+7. `_check_required_flags(cmd, flags)`:
+   - Iterates `_REQUIRED_FLAGS_BY_CMD.get(cmd, ())`; missing flag appends `CLI_MISSING_REQUIRED_FLAG`.
+   - Uses helper `_needs_packet_unit(cmd, flags)` (`cmd == "packet"` and `flags.get("--role") in _PACKET_UNIT_ROLES`): if True and `"--unit" not in flags`, appends `CLI_MISSING_REQUIRED_FLAG` for `"--unit"`.
+8. `_check_flag_values(cmd, flags)`:
+   - Iterates `_ALLOWED_FLAG_VALUES.items()`; if `rule_cmd == cmd` and `flag in flags` and `flags[flag] not in allowed`, appends `CLI_INVALID_FLAG_VALUE`.
+9. Returns `(cmd, tuple(sorted(flags.items())), conflict_findings + flag_findings + req_findings + val_findings)`.
+
+### 4.2 Preserved Core Functions (Unchanged Semantics)
+
+- `list_registered_commands()`: returns `REGISTERED_COMMANDS`.
+- `resolve_workspace_layout(trust_root, repo_id, unit_id)`: validates `trust_root` via `_normalize_trust_root` and `repo_id`/`unit_id` via `_validate_path_segment`, returning sorted `(key, path)` tuples for base entries plus optional unit entries.
+- `evaluate_kp_transition(stage, gate_envelopes)`: fails closed on empty envelopes (`KP_EMPTY_GATES`), collects `unchecked_scope` and `findings`, checks `REQUIRED_STAGE_GATES` (`KP_MISSING_REQUIRED_GATE`), and adds `KP_GATE_FAILED` if `resolve_exit_code(gate_envelopes) != 0` without a blocking finding.
+- `route_cold_audit_outcome(report, attempt, max_attempts)`: returns `"seal"`, `"retry_architect"`, or `"human_card"`.
+- `route_unit_loop_outcome(probe_passed, fault_origin, roundtrip, max_roundtrips)`: halts on `"environment_error"` or unknown `fault_origin`, seals on `probe_passed and fault_origin == "none"`, otherwise bounces architect or emits `"human_card"`.
+- `verify_kp3_audit_seal(slice_fp, design_fp, test_fp, audit_receipt)`: checks `scope == "KP2b_unit"`, `verdict.upper() == "PASS"`, non-empty fingerprints, and exact match in `target_fingerprints`.
+- `plan_seam_roundtrip(impacted_units, roundtrip_count, max_roundtrips)`: seals when empty; otherwise returns sorted unique `impacted_units` with `"rebuild_units"` (`False`) or `"human_card"` (`True`).
+
+### 4.3 Receipt Formatting (`format_cli_receipt`)
+
+- Helper `_finding_to_dict(finding: Finding) -> dict[str, str]`:
+  returns `{"code": finding.code, "severity": finding.severity, "pointer": finding.pointer, "message": finding.message}`.
+- Helper `_escape_text_line(value: str) -> str`:
+  escapes carriage returns and newlines (`value.replace("\r", "\\r").replace("\n", "\\n")`) so untrusted values/summaries/messages cannot inject forged lines such as `status=PASS` in text mode.
+- Helper `_format_receipt_text(command, ok, summary, details, findings) -> str`:
+  - Sets `status = "PASS"`, and `if not ok: status = "FAIL"` (avoiding `ast.IfExp`).
+  - Builds lines (escaping every interpolated string with `_escape_text_line`):
+    - `f"command={_escape_text_line(command)}"`
+    - `f"status={status}"`
+    - `f"summary={_escape_text_line(summary)}"`
+    - For each `(key, value)` in `details`: `f"{_escape_text_line(key)}={_escape_text_line(value)}"`
+    - For each `item` in `findings`: `f"[{_escape_text_line(item.severity)}] {_escape_text_line(item.code)} ({_escape_text_line(item.pointer)}): {_escape_text_line(item.message)}"`
+  - Returns `"\n".join(lines)`.
+- `format_cli_receipt(command, ok, summary, details, findings, as_json)`:
+  - When `as_json` is True: builds `payload = {"command": command, "ok": bool(ok), "summary": summary, "details": dict(details), "findings": [_finding_to_dict(item) for item in findings]}` and returns `json.dumps(payload, sort_keys=True)`.
+  - When `as_json` is False: returns `_format_receipt_text(command, ok, summary, details, findings)`.
+
+## 5. Complexity & Constraint Verification
+
+| Function | Est. CC | Est. Nesting | Est. Lines | `ast.IfExp` |
+|---|---|---|---|---|
+| `_extract_gate_positional` | 3 | 1 | 5 | 0 |
+| `_check_gate_stage_conflict` | 3 | 1 | 10 | 0 |
+| `_allowed_value_flags` | 2 | 1 | 4 | 0 |
+| `_parse_flag_pairs` | 5 | 2 | 17 | 0 |
+| `_needs_packet_unit` | 2 | 1 | 4 | 0 |
+| `_check_required_flags` | 5 | 2 | 10 | 0 |
+| `_check_flag_values` | 5 | 3 | 11 | 0 |
+| `parse_cli_args` | 4 | 1 | 16 | 0 |
+| `_finding_to_dict` | 1 | 0 | 7 | 0 |
+| `_escape_text_line` | 1 | 0 | 2 | 0 |
+| `_format_receipt_text` | 4 | 1 | 15 | 0 |
+| `format_cli_receipt` | 3 | 1 | 17 | 0 |
+
+All preserved functions already satisfy `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0 ast.IfExp`.
