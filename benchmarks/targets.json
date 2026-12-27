@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0.0",
+  "targets": [
+    {
+      "id": "argcomplete",
+      "scale": 1,
+      "repo_url": "https://github.com/kislyuk/argcomplete.git",
+      "ref": "b3d7e037537b7428675eb7ab38ad33ed76d324a0",
+      "host_version": "3.7.2",
+      "test_deps": ["pytest", "pexpect", "wheel"],
+      "notes": "Shell tab-completion surface; KP0 scanned 2026-12-27"
+    },
+    {
+      "id": "jaraco.context-v6.0.1",
+      "scale": 1,
+      "repo_url": "https://github.com/jaraco/jaraco.context.git",
+      "ref": "v6.0.1",
+      "cve": "CVE-2026-23949",
+      "test_deps": ["pytest"],
+      "notes": "Zip Slip path traversal in tarball()/strip_first_component"
+    },
+    {
+      "id": "python-jose-3.5.0",
+      "scale": 1,
+      "repo_url": "https://github.com/mpdavis/python-jose.git",
+      "ref": "3.5.0",
+      "cve": "CVE-2026-85394,CVE-2026-120459",
+      "test_deps": ["pytest", "cryptography", "ecdsa", "pyasn1", "rsa"],
+      "notes": "Unpatched upstream JWT algorithm confusion & zero-length HMAC"
+    },
+    {
+      "id": "starlette-1.0.0",
+      "scale": 2,
+      "repo_url": "https://github.com/encode/starlette.git",
+      "ref": "1.0.0",
+      "cve": "CVE-2026-48710,CVE-2026-54282,CVE-2026-54283",
+      "test_deps": ["pytest", "anyio", "httpx", "python-multipart"],
+      "notes": "FastAPI/vLLM core: BadHost auth bypass & form parser DoS"
+    }
+  ]
+}

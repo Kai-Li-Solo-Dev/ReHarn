@@ -1,0 +1,96 @@
+# ReHarn Real-World Open-Source Audit & Reconstruction Log
+
+This ledger tracks open-source Python repositories (installed on this host and external CVE benchmarks) scanned and/or reconstructed with **ReHarn `0.4.1`** (`Map-to-Env` + `Zone + pytest/unittest`).
+
+- **Scale 1**: `100 - 3,000` Python LOC (fast end-to-end verification & localized security backbones)
+- **Scale 2**: `3,001 - 25,000` Python LOC (surgical reconstruction: `preserve` ~90%+ untouched, `reconstruct` security core)
+
+---
+
+## Queue — Installed Host Packages (Latest Versions Scanned by `py_static` Map-to-Env)
+
+### Scale 1 (`100 - 3,000` LOC)
+
+| # | Package | Host Ver | LOC | Files | Max CC | Meta Imports | Meta Builtins | Env (Static/Dyn) | Load Events | Status | Result / Notes |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|---|---|
+| 1 | `wheel` | 0.48.0 | 2,621 | 15 | 26 | 21 | 12 | 1 / 2 | 7 | `pending` | `.whl` archive pack/unpack surface |
+| 2 | `argcomplete` | 3.7.2 | 2,191 | 15 | 74 | 21 | 9 | 16 / 4 | 7 | `kp4_pass` | Surgical 4-unit reconstruction (`check_module`, `shell_integration`, `check_console_script`, `activate_global`; 11/11 preserve identical); 124 blind + 149 subtests PASS, 79 upstream tests OK, Claude Opus KP1c & KP4 `VERDICT: PASS` |
+| 3 | `nanobind` | 3.1.0 | 1,837 | 4 | 48 | 10 | 3 | 1 / 0 | 8 | `pending` | C++ binding build helper |
+| 4 | `shtab` | 1.12.1 | 1,754 | 4 | 40 | 6 | 0 | 0 / 0 | 5 | `pending` | Shell completion generator |
+| 5 | `tldr` | 3.4.4 | 843 | 1 | 34 | 7 | 0 | 21 / 1 | 7 | `pending` | Single-file CLI (network + local cache + 22 env reads) |
+| 6 | `jaraco.context` | 6.1.3.dev0 | ~500 | - | - | - | - | - | - | `pending` | Latest (`tarball()` post-CVE-2026-23949 check) |
+
+### Scale 2 (`3,001 - 25,000` LOC)
+
+| # | Package | Host Ver | LOC | Files | Max CC | Meta Imports | Meta Builtins | Env (Static/Dyn) | Load Events | Status | Result / Notes |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|---|---|
+| 7 | `pipx` | 1.15.0 | 8,672 | 38 | 20 | 94 | 8 | 12 / 5 | 74 | `pending` | Heavy `os`/`subprocess`/`shutil` CLI installer |
+| 8 | `Jinja2` | 3.1.6 | 14,425 | 25 | 43 | 14 | 13 | 0 / 0 | 71 | `pending` | Template compiler + `sandbox.py` (`eval`/`exec`/`compile`) |
+| 9 | `click` | 8.5.0 | 12,674 | 17 | 33 | 52 | 6 | 12 / 13 | 43 | `pending` | CLI framework (13 dynamic env reads) |
+| 10 | `eventlet` | 0.41.2 | 19,495 | 93 | 54 | 64 | 29 | 4 / 1 | 138 | `pending` | Heavy monkey-patching & load side effects |
+| 11 | `lit` | 23.1.3.dev0 | 9,756 | 33 | 83 | 63 | 22 | 19 / 5 | 15 | `pending` | LLVM test runner (`max_cc=83`, subprocess heavy) |
+| 12 | `curl_cffi` | 0.16.3 | 11,462 | 28 | 115 | 26 | 10 | 8 / 1 | 17 | `pending` | HTTP client (`max_cc=115`) |
+| 13 | `urllib3` | 2.8.0 | 12,299 | 36 | - | - | - | - | - | `pending` | Core HTTP pool & redirect/chunk parser |
+
+---
+
+## Queue — Known-CVE Benchmark Targets (Pinned Vulnerable / Unpatched Releases)
+
+| # | Repo / Tag | Scale | Known CVE(s) | Status | Result / Notes |
+|---|---|---|---|---|---|
+| B1 | `jaraco/jaraco.context@v6.0.1` | Scale 1 | CVE-2026-23949 (Zip Slip path traversal) | `pending` | Minimal end-to-end PoC reproduction & fix |
+| B2 | `mpdavis/python-jose@3.5.0` | Scale 1 | CVE-2026-85394 (CVSS 9.3 alg confusion), CVE-2026-120459 (zero-len HMAC) | `pending` | Unpatched upstream; JWT verification backbone |
+| B3 | `encode/starlette@1.0.0` | Scale 2 | CVE-2026-48710/54282 (BadHost), CVE-2026-54283 (Form DoS) | `pending` | FastAPI/vLLM core surgical cut |
+
+---
+
+## Run Records
+
+### Record #2 — `kislyuk/argcomplete` (latest `main`, host ver `3.7.2`, Scale 1)
+- **Date**: 2026-12-27
+- **Target**: `https://github.com/kislyuk/argcomplete` (shallow clone, read-only `legacy_root`)
+- **Map-to-Env (`py_static`)**:
+  - `15` package `.py` files, `79` spots, `36` public exports, `2` CLI scripts (`activate-global-python-argcomplete`, `register-python-argcomplete`), `7` load events, `0` unchecked syntax items.
+  - `12` static env keys (`_ARGCOMPLETE*`, `COMP_LINE`, `COMP_POINT`, `SHELL`, `ZDOTDIR`, `BASH_COMPLETION_COMPAT_DIR`) + `4` files with dynamic `os.environ` access (`completers.py`, `finders.py`, `io.py`, `scripts/activate_global_python_argcomplete.py`).
+  - `9` controlled `open()` calls (`_check_console_script.py`, `finders.py`, `io.py`, `packages/_shlex.py`, `scripts/activate_global_python_argcomplete.py`).
+- **Real `bwrap` Zone Probe (`pytest` + `pexpect` venv)**:
+  - Full `test/test.py` hit `rc=124` timeout (90s) inside `bwrap` due to interactive PTY `pexpect.spawn` tests (`--dev /dev` lacks `/dev/pts`).
+  - Targeted Python suites (`TestArgcomplete`, `TestSplitLine`, `TestCheckModule`) hit **`33/79` live spots (`37 DARK`)** in real `bwrap` (exited `rc=1` due to `argcomplete` internal `sys.exit`/FD completion behavior).
+- **Invisible Risk Hotspots Surfaced (High-CC / Security Surface × `DARK`)**:
+  1. `argcomplete/shell_integration.py:shellcode` (`[DARK]`, `CC=15`, `nest=5`, `76` lines) — generates shell code eval'd by user shells (`eval "$(register-python-argcomplete ...)"`).
+  2. `argcomplete/scripts/activate_global_python_argcomplete.py:main` (`[DARK]`, `CC=11`, `3` `open()` calls + dynamic env) — writes global/user shell completion files.
+  3. `argcomplete/_check_module.py:find` (`[DARK]`, `CC=11`) & `_check_console_script.py` (`2` `open()` calls) — reads arbitrary target files for `PYTHON_ARGCOMPLETE_OK`.
+  4. `argcomplete/packages/_shlex.py:read_token` (`[HIT]`, `CC=74`, `nest=14`, `152` lines) & `argcomplete/finders.py:quote_completions` (`[HIT]`, `CC=18`, `nest=5`, `70` lines) — shell quoting/tokenization boundary.
+- **ReHarn Real-World Findings Discovered**:
+  1. `discover_legacy_tests` missed `test/test.py` (non-`test_*.py` filename) and picked up fixture `test/test_package/test_module.py`.
+  2. `bwrap --dev /dev` lacks `/dev/pts` for repos whose tests spawn interactive `pexpect` PTYs.
+  3. Repos whose tests invoke `os._exit()` or close/redirect FDs can bypass `pytest`'s `finally` FD-3 writer.
+- **Surgical Reconstruction & KP1–KP4 Sign-Off (`kp4_pass`)**:
+  - **Baseline Commit**: `b3d7e037537b7428675eb7ab38ad33ed76d324a0` (read-only `legacy_root` `git status` clean).
+  - **Cut Plan**: `11` `preserve` files (byte-for-byte SHA-256 identical) / `4` `reconstruct` units (`check_module`, `shell_integration`, `check_console_script`, `activate_global`).
+  - **Artifacts**: `benchmarks/argcomplete_reconstruction_map.md` (KP1a Neon), `benchmarks/argcomplete_structure_map.md` (KP1b + Claude Opus KP1c `VERDICT: PASS`), `benchmarks/.runs/argcomplete/metadata/kp4.diff` & `.build_manifest.json`.
+  - **KP2a/KP2b (Neon → Claude Sonnet Cold Audit)**: All 4 units passed (`shell_integration` 1st-try PASS; `check_module`, `check_console_script`, `activate_global` caught real vacuous/encoding/idempotency/Python-3.14 edge cases and passed on re-audit).
+  - **KP3 (Blind Gemini Helium) + KP4 Deterministic Gates**:
+    - `check_module`: `spots=9`, `cc=5/6`, `nest=2/3`, `lines=11/25`, `0` parse/env/load findings.
+    - `shell_integration`: `spots=15`, `cc=5/6`, `nest=2/3`, `lines=18/25`, `0` parse/env/load findings.
+    - `check_console_script`: `spots=9`, `cc=5/6`, `nest=2/3`, `lines=14/25`, `0` parse/env/load findings.
+    - `activate_global`: `spots=25`, `cc=5/6`, `nest=2/3`, `lines=16/25`, `0` parse/env/load findings.
+    - `preserve_verified=True` (11/11 identical), `PublicSurface` exact match (`0` breaks).
+    - **Tests**: 4 blind suites **`124 passed, 149 subtests passed`** (`0.56s`); upstream `argcomplete` unittest suites **`79 tests OK (expected failures=1)`** (`0.331s`).
+  - **KP4 Overall Audit (Claude Opus `--mode diff`)**: Caught 1 real blocker **B1** (`activate_global` legacy `~/.bash_completion` double-quote idempotency for space/non-ASCII paths); fixed via `_is_legacy_bash_safe` (`" $ ` \` only), re-verified all gates, and signed off **`VERDICT: PASS`**.
+
+---
+
+## ReHarn CLI & Host-Agent Backlog (Planned after Benchmark #2)
+
+90% thin System Units (`units/`); Core (`pipeline_core`) only registers command/flag metadata:
+
+| # | Command / Feature | Owner Tier | Purpose |
+|---|---|---|---|
+| C1 | `reharn scan --legacy-repo <path> [--test-paths ...] [--exclude-tests ...] [--json]` | `pipeline_core` + `stage_baseline_map` + `cli` | Zero-LLM standalone KP0 (`Map-to-Env` + `bwrap` Zone hotspot/DARK report + seal `SurfaceBaseline`), supporting custom test paths & exclusions (`test/test.py`, PTY tests). |
+| C2 | `reharn gate-map` / `reharn gate-design` / `reharn gate-build` | `pipeline_core` + `stage_baseline_map` + `stage_unit_verify` + `cli` | Host-Agent (Zero-API) mode entrypoints so Maintainer can feed zero-history subagent/CLI outputs directly into ReHarn's deterministic gates & overlay sealing without HTTP endpoints. |
+| C3 | `reharn init [--mode api\|host_agent]` | `pipeline_core` + `cli` + `repo_io` | Generate clean host-only `reharn.toml` template interactively or via flags. |
+| C4 | `reharn doctor --json` | `pipeline_core` + `cli` + `room_driver` | Pre-flight check for `bwrap`, `/dev/pts`, `pytest`/`pip`, `target_venv` base Python prefix mounts, and trust-root permissions. |
+| C5 | `reharn report --legacy-repo <path>` | `pipeline_core` + `stage_unit_verify` + `cli` | Emit a concise Markdown summary (hotspots, `DARK` spots, KP0–KP4 receipts, diff summary) for `benchmarks/` or mobile review. |
+
+

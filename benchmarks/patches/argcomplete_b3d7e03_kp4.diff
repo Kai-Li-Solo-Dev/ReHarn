@@ -1,0 +1,866 @@
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_console_script.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_console_script.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_console_script.py	2026-12-27 22:31:42.802440225 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_console_script.py	2026-12-27 23:44:04.728014554 +0800
+@@ -16,52 +16,116 @@
+ 
+ import os
+ import sys
+-from collections.abc import Iterable
++import tokenize
++from collections.abc import Iterable, Mapping
+ from importlib.metadata import EntryPoint
+ from importlib.metadata import entry_points as importlib_entry_points
+ 
+ from ._check_module import ArgcompleteMarkerNotFound, find
+ 
++MAX_SCRIPT_BYTES = 65536
++MARKER_SCAN_CHARS = 1024
++ARGCOMPLETE_MARKER = "PYTHON_ARGCOMPLETE_OK"
+ 
+-def main():
+-    # Argument is the full path to the console script.
+-    script_path = sys.argv[1]
+-
+-    # Find the module and function names that correspond to this
+-    # assuming it is actually a console script.
+-    name = os.path.basename(script_path)
+ 
+-    entry_points: Iterable[EntryPoint] = importlib_entry_points()  # type:ignore
+-
+-    # Python 3.12+ returns a tuple of entry point objects
+-    # whereas <=3.11 returns a SelectableGroups object
+-    if sys.version_info < (3, 12):
+-        entry_points = entry_points["console_scripts"]  # type:ignore
++def _get_script_path() -> str:
++    if len(sys.argv) < 2:
++        raise ArgcompleteMarkerNotFound("no script path provided")
++    script_path = sys.argv[1]
++    if not isinstance(script_path, str) or not script_path or "\x00" in script_path:
++        raise ArgcompleteMarkerNotFound("invalid script path")
++    return script_path
++
++
++def _iter_console_script_entry_points() -> Iterable[EntryPoint]:
++    try:
++        raw_eps = importlib_entry_points()
++    except (TypeError, ValueError, OSError, UnicodeDecodeError) as exc:
++        raise ArgcompleteMarkerNotFound("malformed entry points metadata") from exc
++    if isinstance(raw_eps, Mapping):
++        return raw_eps.get("console_scripts", ())
++    return raw_eps
+ 
+-    entry_points = [ep for ep in entry_points if ep.name == name and ep.group == "console_scripts"]  # type:ignore
+ 
+-    if not entry_points:
++def _find_entry_point(name: str) -> EntryPoint:
++    if not name:
+         raise ArgcompleteMarkerNotFound("no entry point found matching script")
+-    entry_point = entry_points[0]
+-    module_name, function_name = entry_point.module, entry_point.attr
+-    # Installers import only the first name of a dotted reference like "Class.method".
++    for ep in _iter_console_script_entry_points():
++        if getattr(ep, "name", None) == name and getattr(ep, "group", None) == "console_scripts":
++            return ep
++    raise ArgcompleteMarkerNotFound("no entry point found matching script")
++
++
++def _is_valid_dotted_name(value: object) -> bool:
++    if not isinstance(value, str) or not value:
++        return False
++    for segment in value.split("."):
++        if not segment.isidentifier():
++            return False
++    return True
++
++
++def _extract_entry_target(entry_point: EntryPoint) -> tuple[str, str, str]:
++    try:
++        module_name = entry_point.module
++        function_name = entry_point.attr
++    except (AttributeError, TypeError, ValueError, AssertionError) as exc:
++        raise ArgcompleteMarkerNotFound("malformed entry point") from exc
++    if not _is_valid_dotted_name(module_name) or not _is_valid_dotted_name(function_name):
++        raise ArgcompleteMarkerNotFound("malformed entry point")
+     import_name = function_name.split(".")[0]
++    return module_name, function_name, import_name
+ 
+-    # Check this looks like the script we really expected.
+-    with open(script_path) as f:
+-        script = f.read()
+-    if f"from {module_name} import {import_name}" not in script:
+-        raise ArgcompleteMarkerNotFound("does not appear to be a console script")
+-    if f"sys.exit({function_name}())" not in script:
++
++def _read_script_file(script_path: str) -> str:
++    if not os.path.isfile(script_path):
++        raise ArgcompleteMarkerNotFound("unable to read console script")
++    try:
++        with open(script_path, "rb") as f:
++            raw = f.read(MAX_SCRIPT_BYTES + 1)
++    except OSError as exc:
++        raise ArgcompleteMarkerNotFound("unable to read console script") from exc
++    if len(raw) > MAX_SCRIPT_BYTES:
++        raise ArgcompleteMarkerNotFound("console script exceeds maximum size")
++    try:
++        return raw.decode("utf-8")
++    except UnicodeDecodeError as exc:
++        raise ArgcompleteMarkerNotFound("unable to decode console script") from exc
++
++
++def _verify_script_content(
++    script: str,
++    module_name: str,
++    import_name: str,
++    function_name: str,
++) -> None:
++    expected_import = f"from {module_name} import {import_name}"
++    expected_call = f"sys.exit({function_name}())"
++    if expected_import not in script or expected_call not in script:
+         raise ArgcompleteMarkerNotFound("does not appear to be a console script")
+ 
+-    # Look for the argcomplete marker in the script it imports.
+-    with open(find(module_name, return_package=True)) as f:
+-        head = f.read(1024)
+-    if "PYTHON_ARGCOMPLETE_OK" not in head:
++
++def _verify_module_marker(module_name: str) -> None:
++    target_path = find(module_name, return_package=True)
++    try:
++        with tokenize.open(target_path) as f:
++            head = f.read(MARKER_SCAN_CHARS)
++    except (OSError, SyntaxError, UnicodeError, LookupError) as exc:
++        raise ArgcompleteMarkerNotFound("unable to read target module") from exc
++    if ARGCOMPLETE_MARKER not in head:
+         raise ArgcompleteMarkerNotFound("marker not found")
+ 
+ 
++def main():
++    script_path = _get_script_path()
++    name = os.path.basename(script_path)
++    entry_point = _find_entry_point(name)
++    module_name, function_name, import_name = _extract_entry_target(entry_point)
++    script = _read_script_file(script_path)
++    _verify_script_content(script, module_name, import_name, function_name)
++    _verify_module_marker(module_name)
++
++
+ if __name__ == "__main__":
+     try:
+         main()
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_module.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_module.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_module.py	2026-12-27 22:31:42.802440225 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_module.py	2026-12-27 23:44:04.729784532 +0800
+@@ -19,50 +19,97 @@
+     pass
+ 
+ 
+-def find(name, return_package=False):
++def _is_valid_segment(segment: str) -> bool:
++    if not segment:
++        return False
++    if "-" in segment and "" in segment.split("-"):
++        return False
++    return segment.replace("-", "_").isidentifier()
++
++
++def _split_and_validate_name(name: str) -> list[str]:
++    if not isinstance(name, str) or not name:
++        raise ArgcompleteMarkerNotFound("invalid module name")
+     names = name.split(".")
+-    # Look for the first importlib ModuleSpec that has `origin` set, indicating it's not a namespace package.
+-    for package_name_boundary in range(len(names)):
+-        spec = find_spec(".".join(names[: package_name_boundary + 1]))
+-        if spec is not None and spec.origin is not None:
++    for segment in names:
++        if not _is_valid_segment(segment):
++            raise ArgcompleteMarkerNotFound(f'invalid module name "{name}"')
++    return names
++
++
++def _locate_spec(names: list[str]):
++    spec = None
++    boundary = 0
++    for boundary in range(len(names)):
++        try:
++            spec = find_spec(".".join(names[: boundary + 1]))
++        except (ValueError, ModuleNotFoundError) as exc:
++            raise ArgcompleteMarkerNotFound(str(exc)) from exc
++        if spec is None or spec.origin is not None:
+             break
++    return spec, boundary
+ 
+-    if spec is None:
+-        raise ArgcompleteMarkerNotFound(f'no module named "{names[0]}"')
+-    if not spec.has_location:
+-        raise ArgcompleteMarkerNotFound("cannot locate file")
++
++def _select_entrypoint(target: str, return_package: bool) -> str:
++    if os.path.isdir(target):
++        filename = "__main__.py"
++        if return_package:
++            filename = "__init__.py"
++        return os.path.join(target, filename)
++    return target + ".py"
++
++
++def _resolve_contained_path(base_dir: str, subparts: list[str], return_package: bool) -> str:
++    raw_target = os.path.join(base_dir, *subparts)
++    norm_base = os.path.normpath(base_dir)
++    norm_target = os.path.normpath(raw_target)
++    try:
++        common = os.path.commonpath([norm_base, norm_target])
++    except ValueError as exc:
++        raise ArgcompleteMarkerNotFound("module path escapes package root") from exc
++    if common != norm_base:
++        raise ArgcompleteMarkerNotFound("module path escapes package root")
++    return _select_entrypoint(raw_target, return_package)
++
++
++def _resolve_spec_path(spec, names: list[str], boundary: int, return_package: bool) -> str:
+     if spec.submodule_search_locations is None:
+-        if len(names) != 1:
++        if boundary + 1 != len(names):
+             raise ArgcompleteMarkerNotFound(f"{names[0]} is not a package")
++        if not spec.origin:
++            raise ArgcompleteMarkerNotFound("cannot locate file")
+         return spec.origin
+     if len(spec.submodule_search_locations) != 1:
+         raise ArgcompleteMarkerNotFound("expecting one search location")
+-    path = os.path.join(spec.submodule_search_locations[0], *names[package_name_boundary + 1 :])
+-    if os.path.isdir(path):
+-        filename = "__main__.py"
+-        if return_package:
+-            filename = "__init__.py"
+-        return os.path.join(path, filename)
+-    else:
+-        return path + ".py"
++    base_dir = spec.submodule_search_locations[0]
++    return _resolve_contained_path(base_dir, names[boundary + 1 :], return_package)
+ 
+ 
+-def main():
+-    try:
+-        name = sys.argv[1]
+-    except IndexError:
+-        raise ArgcompleteMarkerNotFound("missing argument on the command line")
++def find(name, return_package=False):
++    names = _split_and_validate_name(name)
++    spec, boundary = _locate_spec(names)
++    if spec is None:
++        raise ArgcompleteMarkerNotFound(f'no module named "{names[0]}"')
++    if not spec.has_location:
++        raise ArgcompleteMarkerNotFound("cannot locate file")
++    return _resolve_spec_path(spec, names, boundary, return_package)
+ 
+-    filename = find(name)
+ 
++def _read_marker_head(filename: str) -> str:
+     try:
+-        fp = tokenize.open(filename)
+-    except OSError:
+-        raise ArgcompleteMarkerNotFound("cannot open file")
++        with tokenize.open(filename) as fp:
++            return fp.read(1024)
++    except (OSError, SyntaxError, UnicodeError, LookupError) as exc:
++        raise ArgcompleteMarkerNotFound("cannot open file") from exc
+ 
+-    with fp:
+-        head = fp.read(1024)
+ 
++def main():
++    try:
++        name = sys.argv[1]
++    except IndexError as exc:
++        raise ArgcompleteMarkerNotFound("missing argument on the command line") from exc
++    filename = find(name)
++    head = _read_marker_head(filename)
+     if "PYTHON_ARGCOMPLETE_OK" not in head:
+         raise ArgcompleteMarkerNotFound("marker not found")
+ 
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py	2026-12-27 22:31:42.802738922 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py	2026-12-27 23:44:04.731274824 +0800
+@@ -12,6 +12,7 @@
+ 
+ import argparse
+ import os
++import shlex
+ import shutil
+ import site
+ import subprocess
+@@ -30,29 +31,145 @@
+ 
+ bash_shellcode = """
+ # Begin added by argcomplete
+-source "{activator}"
++source {activator}
+ # End added by argcomplete
+ """
+ 
+-parser: argparse.ArgumentParser = argparse.ArgumentParser(
+-    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+-)
+-parser.add_argument("-y", "--yes", help="automatically answer yes for all questions", action="store_true")
+-parser.add_argument(
+-    "--dest",
+-    type=os.path.expanduser,
+-    help='Specify the shell completion modules directory to install into, or "-" for stdout',
+-)
+-parser.add_argument("--user", help="Install into user directory", action="store_true")
+-argcomplete.autocomplete(parser)
+-args = None
++parser: argparse.ArgumentParser | None = None
++args: argparse.Namespace | None = None
++
++
++def _validate_path(path: str | os.PathLike[str], label: str = "path") -> str:
++    raw = os.fspath(path)
++    if not isinstance(raw, str):
++        raise ValueError(f"Invalid {label}: expected a string path")
++    for ch in raw:
++        if ord(ch) < 32 or ord(ch) == 127:
++            raise ValueError(f"Invalid {label}: control characters and newlines are not allowed")
++    return raw
++
++
++def _build_parser() -> argparse.ArgumentParser:
++    built = argparse.ArgumentParser(
++        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
++    )
++    built.add_argument("-y", "--yes", help="automatically answer yes for all questions", action="store_true")
++    built.add_argument(
++        "--dest",
++        type=os.path.expanduser,
++        help='Specify the shell completion modules directory to install into, or "-" for stdout',
++    )
++    built.add_argument("--user", help="Install into user directory", action="store_true")
++    return built
++
++
++def _get_parser() -> argparse.ArgumentParser:
++    global parser
++    if parser is None:
++        parser = _build_parser()
++    return parser
++
++
++def _is_valid_zsh_shell(shell: str) -> bool:
++    if not shell or not os.path.isabs(shell):
++        return False
++    if os.path.basename(shell) != "zsh":
++        return False
++    return os.path.isfile(shell) and os.access(shell, os.X_OK)
++
++
++def _is_legacy_bash_safe(activator: str) -> bool:
++    for ch in '"$`\\':
++        if ch in activator:
++            return False
++    return True
++
++
++def _has_legacy_bash_snippet(path: str, activator: str) -> bool:
++    if not os.path.exists(path):
++        return False
++    legacy_snippet = bash_shellcode.format(activator=f'"{activator}"')
++    with open(path, "r") as fh:
++        return legacy_snippet in fh.read()
++
++
++def _ensure_dest_dir(destdir: str) -> None:
++    if not destdir or os.path.exists(destdir):
++        return
++    try:
++        os.makedirs(destdir, exist_ok=True)
++    except Exception as e:
++        _get_parser().error(
++            f"path {destdir} does not exist and could not be created: {e}. "
++            "Please run this command using sudo, or see --help for more options."
++        )
++
++
++def _confirm_append(path: str, shellcode: str) -> bool:
++    with open(path, "r") as fh:
++        if shellcode in fh.read():
++            print(f"The code already exists in the file {path}.", file=sys.stderr)
++            return False
++    print(f"argcomplete needs to append to the file {path}. The following code will be appended:", file=sys.stderr)
++    for line in shellcode.splitlines():
++        print(">", line, file=sys.stderr)
++    if not get_consent():
++        print("Not added.", file=sys.stderr)
++        return False
++    return True
++
++
++def _is_user_site_install() -> bool:
++    if not site.ENABLE_USER_SITE or not site.USER_SITE:
++        return False
++    return site.USER_SITE in argcomplete.__file__
++
++
++def _resolve_explicit_dest(dest: str, active_parser: argparse.ArgumentParser) -> list[str]:
++    if dest == "-":
++        return [dest]
++    clean_dest = _validate_path(dest, "destination")
++    if not os.path.exists(clean_dest):
++        active_parser.error(f"directory {clean_dest} was specified via --dest, but it does not exist")
++    return [clean_dest]
++
++
++def _try_user_install(parsed_args: argparse.Namespace) -> bool:
++    if _is_user_site_install():
++        print(
++            "Argcomplete was installed in the user site local directory. Defaulting to user installation.",
++            file=sys.stderr,
++        )
++        link_user_rcfiles()
++        return True
++    if sys.prefix != sys.base_prefix:
++        print("Argcomplete was installed in a virtual environment. Defaulting to user installation.", file=sys.stderr)
++        link_user_rcfiles()
++        return True
++    if parsed_args.user:
++        link_user_rcfiles()
++        return True
++    return False
++
++
++def _resolve_destinations(parsed_args: argparse.Namespace, active_parser: argparse.ArgumentParser) -> list[str]:
++    if parsed_args.dest:
++        return _resolve_explicit_dest(parsed_args.dest, active_parser)
++    if _try_user_install(parsed_args):
++        return []
++    print("Defaulting to system-wide installation.", file=sys.stderr)
++    return [
++        f"{get_zsh_system_dir()}/_python-argcomplete",
++        f"{get_bash_system_dir()}/python-argcomplete",
++    ]
+ 
+ 
+ def get_local_dir() -> str:
+     try:
+-        return subprocess.check_output(["brew", "--prefix"]).decode().strip()
++        local_dir = subprocess.check_output(["brew", "--prefix"]).decode().strip()
+     except (FileNotFoundError, subprocess.CalledProcessError):
+         return "/usr/local"
++    return _validate_path(local_dir, "local_dir")
+ 
+ 
+ def get_zsh_system_dir() -> str:
+@@ -60,12 +177,12 @@
+ 
+ 
+ def get_bash_system_dir() -> str:
+-    if "BASH_COMPLETION_COMPAT_DIR" in os.environ:
+-        return os.environ["BASH_COMPLETION_COMPAT_DIR"]
+-    elif sys.platform == "darwin":
++    compat_dir = os.environ.get("BASH_COMPLETION_COMPAT_DIR")
++    if compat_dir is not None:
++        return _validate_path(compat_dir, "BASH_COMPLETION_COMPAT_DIR")
++    if sys.platform == "darwin":
+         return f"{get_local_dir()}/etc/bash_completion.d"  # created by homebrew
+-    else:
+-        return "/etc/bash_completion.d"  # created by bash-completion
++    return "/etc/bash_completion.d"  # created by bash-completion
+ 
+ 
+ def get_activator_dir() -> str:
+@@ -77,26 +194,20 @@
+ 
+ 
+ def install_to_destination(dest: str) -> None:
+-    activator = get_activator_path()
++    activator = _validate_path(get_activator_path(), "activator")
+     if dest == "-":
+         with open(activator) as fh:
+             sys.stdout.write(fh.read())
+         return
+-    destdir = os.path.dirname(dest)
+-    if destdir and not os.path.exists(destdir):
+-        try:
+-            os.makedirs(destdir, exist_ok=True)
+-        except Exception as e:
+-            parser.error(
+-                f"path {destdir} does not exist and could not be created: {e}. Please run this command using sudo, or see --help for more options."
+-            )
++    clean_dest = _validate_path(dest, "destination")
++    _ensure_dest_dir(os.path.dirname(clean_dest))
+     try:
+-        print(f"Installing {activator} to {dest}...", file=sys.stderr)
+-        shutil.copy(activator, dest)
++        print(f"Installing {activator} to {clean_dest}...", file=sys.stderr)
++        shutil.copy(activator, clean_dest)
+         print("Installed.", file=sys.stderr)
+     except Exception as e:
+-        parser.error(
+-            f"while installing to {dest}: {e}. Please run this command using sudo, or see --help for more options."
++        _get_parser().error(
++            f"while installing to {clean_dest}: {e}. Please run this command using sudo, or see --help for more options."
+         )
+ 
+ 
+@@ -113,31 +224,31 @@
+ 
+ 
+ def append_to_config_file(path: str | os.PathLike[str], shellcode: str) -> None:
+-    if os.path.exists(path):
+-        with open(path, 'r') as fh:
+-            if shellcode in fh.read():
+-                print(f"The code already exists in the file {path}.", file=sys.stderr)
+-                return
+-        print(f"argcomplete needs to append to the file {path}. The following code will be appended:", file=sys.stderr)
+-        for line in shellcode.splitlines():
+-            print(">", line, file=sys.stderr)
+-        if not get_consent():
+-            print("Not added.", file=sys.stderr)
+-            return
+-    print(f"Adding shellcode to {path}...", file=sys.stderr)
+-    with open(path, "a") as fh:
++    clean_path = _validate_path(path, "config file path")
++    if os.path.exists(clean_path) and not _confirm_append(clean_path, shellcode):
++        return
++    print(f"Adding shellcode to {clean_path}...", file=sys.stderr)
++    with open(clean_path, "a") as fh:
+         fh.write(shellcode)
+     print("Added.", file=sys.stderr)
+ 
+ 
+ def link_zsh_user_rcfile(zsh_fpath: str | None = None) -> None:
+-    zsh_rcfile = os.path.join(os.path.expanduser(os.environ.get("ZDOTDIR", "~")), ".zshenv")
+-    append_to_config_file(zsh_rcfile, zsh_shellcode.format(zsh_fpath=zsh_fpath or get_activator_dir()))
++    zdotdir = _validate_path(os.path.expanduser(os.environ.get("ZDOTDIR", "~")), "ZDOTDIR")
++    zsh_rcfile = os.path.join(zdotdir, ".zshenv")
++    target_fpath = zsh_fpath or get_activator_dir()
++    quoted_fpath = shlex.quote(_validate_path(target_fpath, "zsh_fpath"))
++    append_to_config_file(zsh_rcfile, zsh_shellcode.format(zsh_fpath=quoted_fpath))
+ 
+ 
+ def link_bash_user_rcfile() -> None:
+-    bash_completion_user_file = os.path.expanduser("~/.bash_completion")
+-    append_to_config_file(bash_completion_user_file, bash_shellcode.format(activator=get_activator_path()))
++    bash_rcfile = _validate_path(os.path.expanduser("~/.bash_completion"), "bash rcfile")
++    activator = _validate_path(get_activator_path(), "activator")
++    quoted_activator = shlex.quote(activator)
++    if _is_legacy_bash_safe(activator) and _has_legacy_bash_snippet(bash_rcfile, activator):
++        print(f"The code already exists in the file {bash_rcfile}.", file=sys.stderr)
++        return
++    append_to_config_file(bash_rcfile, bash_shellcode.format(activator=quoted_activator))
+ 
+ 
+ def link_user_rcfiles() -> None:
+@@ -147,14 +258,14 @@
+ 
+ 
+ def add_zsh_system_dir_to_fpath_for_user() -> None:
+-    if "zsh" not in os.environ.get("SHELL", ""):
++    shell = os.environ.get("SHELL", "")
++    if not _is_valid_zsh_shell(shell):
+         return
+     try:
+         zsh_system_dir = get_zsh_system_dir()
+-        fpath_output = subprocess.check_output([os.environ["SHELL"], "-c", 'printf "%s\n" "${fpath[@]}"'])
+-        for fpath in fpath_output.decode().splitlines():
+-            if fpath == zsh_system_dir:
+-                return
++        fpath_output = subprocess.check_output([shell, "-c", 'printf "%s\n" "${fpath[@]}"'])
++        if zsh_system_dir in fpath_output.decode().splitlines():
++            return
+         link_zsh_user_rcfile(zsh_fpath=zsh_system_dir)
+     except (FileNotFoundError, subprocess.CalledProcessError):
+         pass
+@@ -162,35 +273,13 @@
+ 
+ def main() -> None:
+     global args
+-    args = parser.parse_args()
+-
+-    destinations = []
+-
+-    if args.dest:
+-        if args.dest != "-" and not os.path.exists(args.dest):
+-            parser.error(f"directory {args.dest} was specified via --dest, but it does not exist")
+-        destinations.append(args.dest)
+-    elif site.ENABLE_USER_SITE and site.USER_SITE and site.USER_SITE in argcomplete.__file__:
+-        print(
+-            "Argcomplete was installed in the user site local directory. Defaulting to user installation.",
+-            file=sys.stderr,
+-        )
+-        link_user_rcfiles()
+-    elif sys.prefix != sys.base_prefix:
+-        print("Argcomplete was installed in a virtual environment. Defaulting to user installation.", file=sys.stderr)
+-        link_user_rcfiles()
+-    elif args.user:
+-        link_user_rcfiles()
+-    else:
+-        print("Defaulting to system-wide installation.", file=sys.stderr)
+-        destinations.append(f"{get_zsh_system_dir()}/_python-argcomplete")
+-        destinations.append(f"{get_bash_system_dir()}/python-argcomplete")
+-
++    active_parser = _get_parser()
++    argcomplete.autocomplete(active_parser)
++    args = active_parser.parse_args()
++    destinations = _resolve_destinations(args, active_parser)
+     for destination in destinations:
+         install_to_destination(destination)
+-
+     add_zsh_system_dir_to_fpath_for_user()
+-
+     if args.dest is None:
+         print("Please restart your shell or source the installed file to activate it.", file=sys.stderr)
+ 
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/shell_integration.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/shell_integration.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/shell_integration.py	2026-12-27 22:31:42.802738922 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/shell_integration.py	2026-12-27 23:44:04.733213380 +0800
+@@ -6,7 +6,10 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Iterable
+-from shlex import quote
++import hashlib
++from importlib.resources import files
++import re
++import shlex
+ 
+ bashcode = r"""#compdef %(executables)s
+ %(helpers)s
+@@ -86,80 +89,174 @@
+ 
+ shell_codes = {"bash": bashcode, "tcsh": tcshcode, "fish": fishcode, "powershell": powershell_code}
+ 
++_TCSH_FORBIDDEN_CHARS = "'\"@$`!\\"
++_POWERSHELL_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+ 
+-def shellcode(
+-    executables: Iterable[str],
+-    use_defaults: bool = True,
+-    shell: str = "bash",
+-    complete_arguments: Iterable[str] | None = None,
+-    argcomplete_script: str | None = None,
+-) -> str:
+-    """
+-    Provide the shell code required to register a python executable for use with the argcomplete module.
+ 
+-    :param list(str) executables: Executables to be completed (when invoked exactly with this name)
+-    :param bool use_defaults: Whether to fallback to readline's default completion when no matches are generated
+-        (affects bash only)
+-    :param str shell: Name of the shell to output code for
+-    :param complete_arguments: Arguments to call complete with (affects bash only)
+-    :type complete_arguments: list(str) or None
+-    :param argcomplete_script: Script to call complete with, if not the executable to complete.
+-        If supplied, will be used to complete *all* passed executables.
+-    :type argcomplete_script: str or None
+-    """
++def _validate_text(value: str, label: str) -> str:
++    for forbidden in ("\x00", "\n", "\r"):
++        if forbidden in value:
++            raise ValueError(f"{label} must not contain NUL or newline characters")
++    return value
++
+ 
++def _validate_executables(executables: Iterable[str]) -> list[str]:
++    validated: list[str] = []
++    for executable in executables:
++        validated.append(_validate_text(executable, "executable"))
++    return validated
++
++
++def _sanitize_identifier(value: str) -> str:
++    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", value)
++    if cleaned == value:
++        return cleaned
++    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:8]
++    return f"{cleaned}_{digest}"
++
++
++def _format_complete_options(
++    use_defaults: bool, complete_arguments: Iterable[str] | None
++) -> str:
+     if complete_arguments is None:
+-        complete_options = "-o nospace -o default -o bashdefault" if use_defaults else "-o nospace -o bashdefault"
++        if use_defaults:
++            return "-o nospace -o default -o bashdefault"
++        return "-o nospace -o bashdefault"
++    quoted: list[str] = []
++    for arg in complete_arguments:
++        _validate_text(arg, "complete_arguments")
++        quoted.append(shlex.quote(arg))
++    return " ".join(quoted)
++
++
++def _load_bash_helpers() -> str:
++    loader = files("argcomplete") / "bash_completion.d" / "_python-argcomplete"
++    _, helpers, _ = loader.read_text(encoding="utf-8").split("\n# ARGCOMPLETE_SHARED\n")
++    return helpers
++
++
++def _escape_bash_double_quoted(value: str) -> str:
++    if value.startswith("~/"):
++        escaped = re.sub(r'([\\"$`])', r"\\\1", value[2:])
++        return "${HOME}/" + escaped
++    return re.sub(r'([\\"$`])', r"\\\1", value)
++
++
++def _render_bash(
++    executables: list[str], complete_options: str, argcomplete_script: str | None
++) -> str:
++    helpers = _load_bash_helpers()
++    executables_list = " ".join(shlex.quote(exe) for exe in executables)
++    if argcomplete_script:
++        script = _escape_bash_double_quoted(argcomplete_script)
++        function_suffix = "_" + _sanitize_identifier(argcomplete_script)
+     else:
+-        complete_options = " ".join(complete_arguments)
++        script = ""
++        function_suffix = ""
++    return bashcode % {
++        "helpers": helpers,
++        "complete_opts": complete_options,
++        "executables": executables_list,
++        "argcomplete_script": script,
++        "function_suffix": function_suffix,
++    }
++
+ 
+-    if shell == "bash" or shell == "zsh":
+-        from importlib.resources import files
++def _quote_fish(value: str) -> str:
++    if value.startswith("~/"):
++        escaped = value[2:].replace("\\", "\\\\").replace("'", "\\'")
++        return "~/'%s'" % escaped
++    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
++    return "'%s'" % escaped
+ 
+-        loader = files("argcomplete") / "bash_completion.d" / "_python-argcomplete"
+-        _, helpers, _ = loader.read_text(encoding="utf-8").split("\n# ARGCOMPLETE_SHARED\n")
+-        quoted_executables = [quote(i) for i in executables]
+-        executables_list = " ".join(quoted_executables)
++
++def _render_fish(executables: list[str], argcomplete_script: str | None) -> str:
++    blocks: list[str] = []
++    for executable in executables:
+         script = argcomplete_script
+-        if script:
+-            # If the script path contain a space, this would generate an invalid function name.
+-            function_suffix = "_" + script.replace(" ", "_SPACE_")
+-        else:
+-            script = ""
+-            function_suffix = ""
+-        code = bashcode % {
+-            "helpers": helpers,
+-            "complete_opts": complete_options,
+-            "executables": executables_list,
+-            "argcomplete_script": script,
+-            "function_suffix": function_suffix,
+-        }
+-    elif shell == "fish":
+-        code = ""
+-        for executable in executables:
+-            script = argcomplete_script or executable
+-            completion_arg = "--path" if "/" in executable else "--command"  # use path for absolute paths
+-            function_name = executable.replace("/", "_")  # / not allowed in function name
+-
+-            code += fishcode % {
+-                "executable": executable,
+-                "argcomplete_script": script,
++        if not script:
++            script = executable
++        completion_arg = "--command"
++        if "/" in executable:
++            completion_arg = "--path"
++        blocks.append(
++            fishcode % {
++                "executable": _quote_fish(executable),
++                "argcomplete_script": _quote_fish(script),
+                 "completion_arg": completion_arg,
+-                "function_name": function_name,
++                "function_name": _sanitize_identifier(executable),
+             }
+-    elif shell == "powershell":
+-        code = ""
+-        for executable in executables:
+-            script = argcomplete_script or executable
+-            code += powershell_code % {"executable": executable, "argcomplete_script": script}
++        )
++    return "".join(blocks)
++
++
++def _validate_tcsh_value(value: str, label: str) -> str:
++    for char in value:
++        if char in _TCSH_FORBIDDEN_CHARS:
++            raise ValueError(f"Unsupported tcsh character {char!r} in {label}")
++    return value
++
++
++def _render_tcsh(executables: list[str], argcomplete_script: str | None) -> str:
++    if argcomplete_script:
++        _validate_tcsh_value(argcomplete_script, "argcomplete_script")
++    blocks: list[str] = []
++    for executable in executables:
++        _validate_tcsh_value(executable, "executable")
++        script = argcomplete_script
++        if not script:
++            script = executable
++        blocks.append(tcshcode % {"executable": executable, "argcomplete_script": script})
++    return "".join(blocks)
++
++
++def _quote_powershell(value: str) -> str:
++    escaped = value
++    for quote_char in _POWERSHELL_SINGLE_QUOTES:
++        escaped = escaped.replace(quote_char, quote_char + quote_char)
++    return "'" + escaped + "'"
++
++
++def _render_powershell(executables: list[str], argcomplete_script: str | None) -> str:
++    blocks: list[str] = []
++    for executable in executables:
++        quoted_exe = _quote_powershell(executable)
++        script_expr = argcomplete_script
++        if not script_expr:
++            script_expr = "& " + quoted_exe
++        blocks.append(
++            powershell_code % {"executable": quoted_exe, "argcomplete_script": script_expr}
++        )
++    return "".join(blocks)
++
++
++def _dispatch_shell(
++    shell: str,
++    executables: list[str],
++    complete_options: str,
++    argcomplete_script: str | None,
++) -> str:
++    if shell in ("bash", "zsh"):
++        return _render_bash(executables, complete_options, argcomplete_script)
++    if shell == "fish":
++        return _render_fish(executables, argcomplete_script)
++    if shell == "powershell":
++        return _render_powershell(executables, argcomplete_script)
++    if shell == "tcsh":
++        return _render_tcsh(executables, argcomplete_script)
++    return ""
+ 
+-    else:
+-        code = ""
+-        for executable in executables:
+-            script = argcomplete_script
+-            # If no script was specified, default to the executable being completed.
+-            if not script:
+-                script = executable
+-            code += shell_codes.get(shell, "") % {"executable": executable, "argcomplete_script": script}
+ 
+-    return code
++def shellcode(
++    executables: Iterable[str],
++    use_defaults: bool = True,
++    shell: str = "bash",
++    complete_arguments: Iterable[str] | None = None,
++    argcomplete_script: str | None = None,
++) -> str:
++    """Provide the shell code required to register executables with argcomplete."""
++    validated = _validate_executables(executables)
++    if argcomplete_script is not None:
++        _validate_text(argcomplete_script, "argcomplete_script")
++    complete_options = _format_complete_options(use_defaults, complete_arguments)
++    return _dispatch_shell(shell, validated, complete_options, argcomplete_script)
