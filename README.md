@@ -1,8 +1,62 @@
 # ReHarn 0.4.1
 
-Fail-closed surgical Clean-Room reconstruction harness powered by **Map-to-Env** and **Zone + pytest/unittest**.
+**Fail-closed surgical Clean-Room reconstruction harness** powered by **Map-to-Env** and **Zone + pytest/unittest**.
 
-- **Start here (AI Agents / Maintainers)**: [docs/agent-playbook.md](docs/agent-playbook.md)
-- **Architecture & 21-Unit Contract**: [structure_map.md](structure_map.md)
-- **Acceptance Criteria**: [acceptance.md](acceptance.md)
-- **Real-World Benchmarks**: [benchmarks/open_repo_targets.md](benchmarks/open_repo_targets.md)
+**You own the map and the ability boundary; isolated AI roles rebuild and verify the code.**  
+ReHarn scans real open-source Python repositories (`legacy_root` stays 100% read-only), surfaces invisible security and structural hotspots, locks a surgical `preserve` / `adapt` / `reconstruct` cut plan, and drives zero-history cross-model roles through deterministic KP0–KP4 gates.
+
+---
+
+## What It Has Produced
+
+- **`kislyuk/argcomplete` (latest `main` @ `b3d7e03`)** — Surgical 4-unit security reconstruction (`_check_module.py`, `shell_integration.py`, `_check_console_script.py`, `activate_global_python_argcomplete.py`) with **11/11 `preserve` files byte-for-byte identical**, `0` PublicSurface breaks, all 4 reconstructed units at `CC <= 5`, `nesting <= 2`, `lines <= 18`, `0` load events, **`124` blind tests + `149` subtests PASS**, **`79` upstream unittest cases OK**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
+  - Signed-off patch: [`benchmarks/patches/argcomplete_b3d7e03_kp4.diff`](benchmarks/patches/argcomplete_b3d7e03_kp4.diff)
+  - Full ledger & metrics: [`benchmarks/open_repo_targets.md`](benchmarks/open_repo_targets.md)
+- **ReHarn `0.4.1` Self-Verification** — 21/21 units passing, real `bwrap` + `pytest` E2E open-repo suite (`tests/test_e2e_open_repo.py`), Claude Opus KP1 & KP4 `VERDICT: PASS`.
+
+---
+
+## 2 Ways to Run ReHarn
+
+1. **Host-Agent (Zero-API) Mode** *(Primary workflow inside Antigravity / Claude Code / Cursor)*
+   - The Maintainer lives in the main chat with the human, asks the human to confirm the 5-role model lineup, dispatches isolated zero-history subagents/CLIs for each role, and gates every handoff through ReHarn's deterministic `core/` and `bwrap` engines.
+   - See [`docs/maintainer.md`](docs/maintainer.md) for the complete operational runbook.
+2. **All-API / Automated Mode**
+   - Configure endpoints and `room_driver` in a host-only `reharn.toml` (template: [`reharn.toml.example`](reharn.toml.example)) passed via `REHARN_CONFIG=/path/to/reharn.toml` so `legacy_root` is never modified.
+
+---
+
+## Human vs. AI Division of Labor
+
+- **Human owns (H1–H4)**:
+  - **H1 (KP1b Map Cut)**: Approving `preserve` vs `reconstruct` and locking what legitimate capabilities must NOT shrink.
+  - **H2 (Trade-offs)**: Deciding security vs. compatibility edge cases surfaced by audits.
+  - **H3 (Prioritization)**: Choosing which repository and which real-world hotspots to reconstruct next.
+  - **H4 (Delivery)**: Deciding whether a signed-off patch stays local or goes upstream as a PR.
+- **ReHarn & Isolated Roles own**:
+  - Deterministic static/env/load/surface/preserve gates, `bwrap` sandboxing, blind testing (KP3 Code Builder never sees `test_blind.py`), and cross-family cold audits (KP1c / KP2b / KP4).
+
+---
+
+## Quickstart
+
+```bash
+# 1. Verify ReHarn itself
+PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py"
+
+# 2. Configure host-only runtime (API mode) or follow docs/maintainer.md (Host-Agent mode)
+cp reharn.toml.example /tmp/reharn.toml
+```
+
+---
+
+## Documentation
+
+| Document | Audience | Purpose |
+|---|---|---|
+| [**AI Agent Playbook**](docs/agent-playbook.md) | **All AI Agents (Read First)** | Non-negotiable role boundaries, blindness rules, KP0–KP4 contract, bounce rules. |
+| [**Maintainer Runbook**](docs/maintainer.md) | **Host-Agent Maintainer** | Step-by-step KP0–KP4 operational SOP, human checkpoints H1–H4, real-world gotchas. |
+| [**Map Review Skill**](skills/reharn-map-review/SKILL.md) | **Maintainer (KP1a -> KP1b)** | 3-viewpoint triage (what the map tells, root causes, outcome effects) before locking `structure_map.md`. |
+| [**Architecture & 21-Unit Contract**](structure_map.md) | **Contributors / Auditors** | ReHarn's own Core / Adapters / System Units structure and invariants. |
+| [**Acceptance Criteria**](acceptance.md) | **Auditors** | KP0–KP4 pass/fail acceptance definitions. |
+| [**Benchmarks & CLI To-Do**](benchmarks/open_repo_targets.md) | **Human & Maintainer** | Real-world scan ledger, signed-off receipts, and CLI C1–C6 backlog. |

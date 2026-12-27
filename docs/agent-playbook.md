@@ -1,45 +1,77 @@
 # ReHarn AI Agent Playbook (v0.4.1)
 
-**Read this page first before operating ReHarn as a Host Agent (Maintainer).**  
-ReHarn is a fail-closed surgical Clean-Room reconstruction harness. Its system enforces **KP0 -> KP4** boundaries automatically through `reharn` CLI commands, isolated Clean Rooms, `Map-to-Env`, and `Zone + pytest/unittest`.
+**Read this page first before operating ReHarn as an AI Agent.**  
+For step-by-step Host-Agent execution commands and real-world gotchas, also read [`docs/maintainer.md`](maintainer.md).
+
+ReHarn is a fail-closed surgical Clean-Room reconstruction harness. Every run moves strictly through **KP0 -> KP1a -> KP1b -> KP1c -> KP2a -> KP2b -> KP3 -> KP4** with isolated roles, deterministic gates, and zero silent fallbacks.
 
 ---
 
-## 1. The Maintainer Rule (Read Allowed, Role Usurpation Forbidden)
+## 1. Step 0: Confirm the 5-Role Model Lineup (Mandatory)
+
+Before scanning or dispatching any role, the Maintainer **MUST** confirm the 5-role lineup with the human (or verify it is set in `reharn.toml`):
+
+| Role | Stage | Family Requirement | Sees | NEVER Sees |
+|---|---|---|---|---|
+| **Scanner** (`restructure_agent`) | KP1a | Builder family | `legacy_root` (read-only), KP0 `SurfaceBaseline` | — |
+| **Overall Auditor** (`overall_auditor`) | KP1c, KP4 | **Cross-family** (different from Builder/Architect) | `structure_map.md` (KP1c); `kp4.diff` + target files (KP4) | `decisions.json` (API-mode log) |
+| **Architect** (`architect`) | KP2a | Builder family | `structure_map.md`, legacy unit file | — |
+| **Cold Auditor** (`cold_auditor`) | KP2b | **Cross-family** | `structure_map.md`, legacy unit, `design.md`, `test_blind.py` | `decisions.json` (API-mode log) |
+| **Code Builder** (`code_builder`) | KP3 | Builder family | `structure_map.md`, legacy unit, `design.md` | **`test_blind.py`**, raw probe stdout/stderr |
+
+- **No Silent Fallback**: If a configured model fails (auth, quota, network), **STOP and report the error to the human**. Never silently substitute another model.
+
+---
+
+## 2. The Maintainer Rule (Read Allowed, Role Usurpation Forbidden)
 
 - **Maintainer lives in the main conversation with the human.**
 - **Allowed**:
-  - Read the repository, `SurfaceBaseline`, `reconstruction_map.md`, `structure_map.md`, `AuditReport`s, `HumanCard`s, and CLI receipts to inspect, diagnose, and explain results to the human.
-  - Configure host-only `reharn.toml` (model endpoints, `room_driver`, `target_venv`, `network_mode`, budgets).
-  - Run `reharn` CLI commands and report real command exit codes, findings, and `unchecked_scope` disclosures verbatim.
+  - Read any repository file, `SurfaceBaseline`, `reconstruction_map.md`, `structure_map.md`, `design.md`, `test_blind.py`, `AuditReport`s, `HumanCard`s, and CLI receipts to inspect, diagnose, and explain results to the human.
+  - Run deterministic ReHarn gates, tests, and CLI commands (in **Host-Agent mode**, invoke the deterministic Python gate recipes in [`docs/maintainer.md`](maintainer.md) until CLI C1–C6 ship; do **not** run All-API `reharn scan-reconstruct` / `build-unit` without API endpoints), and report exact exit codes and findings verbatim.
+  - Lead the KP1a -> KP1b 3-viewpoint review with the human and author/update `structure_map.md` **only after explicit H1 human approval**.
+  - Dispatch isolated zero-history roles and route bounce feedback between them.
 - **HARD FORBIDDEN (Never do another agent's job)**:
   - **Never** hand-write `reconstruction_map.md` (owned by `restructure_agent` via KP1a).
   - **Never** hand-write `design.md` or `test_blind.py` (owned by `architect` via KP2a).
-  - **Never** hand-write or patch target `.py` unit implementations (owned by blind `code_builder` via KP3).
-  - **Never** self-approve `KP1b` on behalf of the human or forge `KP1c`/`KP2b`/`KP4` audit receipts (owned by human TTY + cold cross-family `overall_auditor` / `cold_auditor`).
+  - **Never** hand-write or patch target `.py` unit implementations (owned by blind `code_builder` via KP3) — not even a 1-line fix!
+  - **Never** skip the KP1a -> KP1b 3-viewpoint human review or self-approve KP1b on behalf of the human.
+  - **Never** forge KP1c / KP2b / KP4 audit verdicts.
   - **Never** mutate `legacy_root` under any circumstance.
 
-> **Core Principle**: The Playbook does **not** ban the Maintainer from reading what is inside; it stops the Maintainer from doing jobs assigned to the isolated agents. Let ReHarn's system run each agent in its own Clean Room and enforce every gate automatically.
+> **Core Principle**: The Playbook does **not** ban the Maintainer from reading what is inside; it stops the Maintainer from doing jobs assigned to the isolated agents.
 
 ---
 
-## 2. The 6-Verb CLI & Agent Handoff Pipeline
+## 3. The KP0 -> KP4 Pipeline & Mandatory Review Gate
 
-| Stage | CLI Command (Maintainer runs) | Isolated Agent / Actor | System-Enforced Gate & Output |
-|---|---|---|---|
-| **KP0 + KP1a** | `reharn scan-reconstruct --legacy-repo <path> --lang python` | System (KP0) -> `restructure_agent` (KP1a) | Runs legacy `Map-to-Env` + `Zone` (`cases_passed > 0`), seals `SurfaceBaseline` + `public_inventory.json`, runs zero-history `restructure_agent` -> validated `reconstruction_map.md` (`MAP_MISSING_*`, `MAP_UNCOVERED_SURFACE`, `MAP_UNCHECKED_CUT_PATH`). |
-| **KP1b + KP1c** | `reharn approve-audit-map --legacy-repo <path>` | Human (TTY) -> `overall_auditor` (KP1c, cross-family) | Discloses `unchecked_scope` before `APPROVE` prompt -> promotes `structure_map.md` -> cold `overall_auditor` seals `KP1c` receipt bound to `structure_map.md` SHA-256. |
-| **KP2a + KP2b** | `reharn prepare-unit --legacy-repo <path> --unit <id>` | `architect` (KP2a) -> `cold_auditor` (KP2b, cross-family) | Verifies `KP1c` PASS receipt -> `architect` submits `design.md` + `test_blind.py` -> `cold_auditor` seals `KP2b` receipt (`slice_fp`, `design_fp`, `test_fp`). |
-| **KP3** | `reharn build-unit --legacy-repo <path> --unit <id>` | Blind `code_builder` (KP3, 100% blind to `test_blind.py`) | Merges `legacy + sealed overlay` into `probe_scratch/overlay`, runs `Map-to-Env` + `bwrap` Zone probe (`0 DARK`, `0 MOCK_CUT`). On failure, system automatically bounces `UnitDiagnosisPackage` back to `architect` -> `cold_auditor` -> fresh blind `code_builder` (up to `max_unit_roundtrips`, else `HumanCard`). Seals unit into `overlay/` + `metadata/.build_manifest.json` (outside `overlay/`). |
-| **KP4** | `reharn verify --legacy-repo <path> --target-repo <path>` | System (7 gates) -> `overall_auditor` (KP4, cross-family) | Copies read-only `legacy_root` -> `target_root`, applies sealed overlay, runs all 7 required gates (`preserve`, `manifest_policy`, `zone`, `public_surface`, `handoff`, `publish` on read-only `target_root`, `cold_audit`) through `pipeline_core.evaluate_kp_transition("KP4", ...)`. |
-| **Status** | `reharn status --legacy-repo <path>` | Read-only System | Reports `repo_id`, `baseline_fp`, `active_map_fp`, `kp1c_receipt_fp`, `sealed_units`, and `pending_cards`. |
+| Stage | Actor | Gate & Output |
+|---|---|---|
+| **KP0** | System | Legacy `Map-to-Env` + `Zone` -> seals `SurfaceBaseline` + `public_inventory.json`. |
+| **KP1a** | `restructure_agent` (zero-history) | Produces `reconstruction_map.md` (scan report — **not** yet the locked `structure_map.md`). |
+| **KP1a -> KP1b Review** | **Maintainer + Human** | **Mandatory**: Load [`skills/reharn-map-review/SKILL.md`](../skills/reharn-map-review/SKILL.md). Present 3 viewpoints (what the map tells, root causes, outcome effects), cut `preserve` / `adapt` / `reconstruct`, and lock the ability-zone boundary (**Human Checkpoint H1**). Only after human approval does Maintainer promote to `structure_map.md`. |
+| **KP1c** | `overall_auditor` (cross-family) | Cold audit of locked `structure_map.md` (`VERDICT: PASS` required before KP2). |
+| **KP2a** | `architect` (zero-history, per unit) | Writes `units/<id>/design.md` + `units/<id>/test_blind.py`. |
+| **KP2b** | `cold_auditor` (cross-family, per unit) | Audits `design.md` + `test_blind.py` (`VERDICT: PASS` required before KP3). |
+| **KP3** | Blind `code_builder` (100% blind to `test_blind.py`) | Writes replacement file into `overlay/<unit.file>`. Verified by ReHarn static/env/load gates + `test_blind.py` on merged `legacy + overlay`. |
+| **KP4** | System + `overall_auditor` (cross-family) | Applies sealed `overlay/` onto fresh copy of `legacy_root` -> `target_repo`; verifies all deterministic gates (`preserve` SHA-256, static/env/load, `PublicSurface`, blind suites, upstream tests, clean `legacy_root`) -> `overall_auditor` final diff audit `VERDICT: PASS`. |
 
 ---
 
-## 3. Non-Overridable System Guarantees
+## 4. Bounce Rules (Never Patch Directly)
 
-1. **Cross-Model Diversity**: `overall_auditor` (KP1c / KP4) and `cold_auditor` (KP2b) must run on a strictly different model family from `restructure_agent` / `architect` / `code_builder`.
-2. **Zero-History Blindness**: `code_builder` never sees `test_blind.py` or raw probe stdout/stderr; cold auditors never see `decisions.json`.
-3. **Host-Only `reharn.toml`**: `reharn.toml` owns endpoints, `room_driver`, `target_venv`, `network_mode`, and budgets only — never `TargetPolicy` or `[repo_cut]` (owned solely by `structure_map.md`). See [`reharn.toml.example`](../reharn.toml.example) for the standard 5-role template (pass via `REHARN_CONFIG=/path/to/reharn.toml` so `legacy_root` stays untouched).
-4. **Host-Agent (Zero-API) Mode**: When running inside a host agent (e.g. Antigravity / Claude Code) without raw HTTP API endpoints, the Maintainer still **never** performs another agent's job — instead it dispatches each isolated zero-history role via its configured subagent/CLI (e.g., `restructure_agent`, `overall_auditor`, `architect`, `cold_auditor`, blind `code_builder`) and gates every handoff through ReHarn's deterministic `core/` and `bwrap` Zone engines.
-5. **Receipt-Only Reporting**: Maintainer reports only real CLI exit codes, `FactEnvelope` findings, and `HumanCard` escalations. If a stage blocks, stop and report the diagnosis to the human — never bypass the CLI by editing target files directly.
+- **KP1c `BLOCK`**: Discuss findings with human if they affect scope/ability zone (**H2**), update `structure_map.md` (with human approval), and re-audit with `overall_auditor`.
+- **KP2b `BLOCK`**: Bounce exact findings back to that unit's `architect` to fix `design.md` / `test_blind.py`, then re-audit with `cold_auditor` until `VERDICT: PASS`.
+- **KP3 Gate or Blind-Test Failure**:
+  - Diagnose root cause (static/env violation, real implementation bug, Python stdlib version quirk, or broken blind test).
+  - Route code/static fixes to `code_builder` (**without leaking `test_blind.py` contents** — describe only the behavioral/gate failure).
+  - Route blind-test bugs to `architect` (+ re-verify KP2b if spec changed).
+- **KP4 `BLOCK`**: Bounce blocker to the affected unit's `architect` (test/design) and `code_builder` (implementation), re-run ALL deterministic KP4 gates, and re-submit `kp4.diff` to `overall_auditor` until `VERDICT: PASS`.
+
+---
+
+## 5. Non-Overridable System Guarantees
+
+1. **Cross-Model Diversity**: `overall_auditor` and `cold_auditor` must use a different model family from `restructure_agent` / `architect` / `code_builder`.
+2. **Host-Only `reharn.toml`**: `reharn.toml` owns endpoints, `room_driver`, `target_venv`, `network_mode`, and budgets only — never `TargetPolicy` or `[repo_cut]` (owned solely by `structure_map.md`).
+3. **Receipt-Only Reporting**: Report only verified command exit codes, gate findings, test counts, and audit verdicts. Never claim pass without running the gate.
