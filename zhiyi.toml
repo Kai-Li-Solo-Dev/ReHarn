@@ -1,0 +1,20 @@
+[harness]
+preset = "strict"
+schema_version = "1.0.0"
+default_lang = "python"
+target_src_root = "src"
+
+[gates]
+complexity = "block"
+guard = "block"
+drift = "block"
+external_tools = "block"
+
+[plugins.local_zone]
+enabled = false
+max_tokens = 8000
+slots = 1
+lifecycle = "on_demand"
+
+[plugins.custom_gates]
+entries = []

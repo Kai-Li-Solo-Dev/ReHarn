@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+
+from reharn.core.ir_core import (
+    ALLOWED_API_KEY_ENVS,
+    FactEnvelope,
+    Finding,
+    PublishResult,
+    RoomManifest,
+    SupplyMount,
+    UncheckedItem,
+    seal_envelope,
+)
+
+MINIMAL_PATH = "/usr/bin:/bin"
+
+
+def _is_forbidden_api_key(key: str) -> bool:
+    if key in ALLOWED_API_KEY_ENVS:
+        return True
+    if key.startswith("REHARN_") and key.endswith("_API_KEY"):
+        return True
+    return False
+
+
+def _build_scrubbed_env(manifest: RoomManifest) -> dict[str, str]:
+    child_env: dict[str, str] = {"PATH": MINIMAL_PATH}
+    for key in manifest.allowed_env:
+        if _is_forbidden_api_key(key):
+            raise ValueError(f"forbidden API key env in RoomManifest.allowed_env: {key}")
+        if key == "PATH":
+            child_env["PATH"] = os.environ.get("PATH", MINIMAL_PATH)
+        elif key in os.environ:
+            child_env[key] = os.environ[key]
+    return child_env
+
+
+def _bwrap_mount_args(mount: SupplyMount) -> tuple[str, ...]:
+    if mount.read_only:
+        return ("--ro-bind", mount.source_path, mount.target_path)
+    return ("--bind", mount.source_path, mount.target_path)
+
+
+_BWRAP_SYS_DIRS: tuple[str, ...] = (
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/etc/alternatives",
+)
+
+
+def _bwrap_sys_binds() -> list[str]:
+    args: list[str] = []
+    for sys_dir in _BWRAP_SYS_DIRS:
+        if os.path.exists(sys_dir):
+            args.extend(("--ro-bind", sys_dir, sys_dir))
+    return args
+
+
+def _wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...]:
+    cmd: list[str] = [
+        "bwrap", "--unshare-all", "--die-with-parent",
+        "--proc", "/proc", "--dev", "/dev",
+        "--tmpfs", "/tmp", "--tmpfs", "/home",
+    ]
+    cmd.extend(_bwrap_sys_binds())
+    if manifest.network_mode == "online":
+        cmd.append("--share-net")
+    for mount in manifest.mounts:
+        cmd.extend(_bwrap_mount_args(mount))
+    cmd.extend(("--bind", manifest.work_dir, manifest.work_dir, "--chdir", manifest.work_dir))
+    cmd.append("--")
+    cmd.extend(argv)
+    return tuple(cmd)
+
+
+def _seatbelt_profile(manifest: RoomManifest) -> str:
+    rules: list[str] = [
+        "(version 1)",
+        "(deny default)",
+        "(allow process*)",
+        "(allow file-read-metadata)",
+        f'(allow file-read* file-write* (subpath "{manifest.work_dir}"))',
+    ]
+    if manifest.network_mode == "online":
+        rules.append("(allow network*)")
+    for mount in manifest.mounts:
+        if mount.read_only:
+            rules.append(f'(allow file-read* (subpath "{mount.source_path}"))')
+        else:
+            rules.append(f'(allow file-read* file-write* (subpath "{mount.source_path}"))')
+    return " ".join(rules)
+
+
+def _wrap_driver_argv(
+    manifest: RoomManifest,
+    argv: tuple[str, ...],
+) -> tuple[str, ...]:
+    if manifest.driver_name == "bwrap":
+        return _wrap_bwrap(manifest, argv)
+    if manifest.driver_name == "seatbelt":
+        profile = _seatbelt_profile(manifest)
+        return ("sandbox-exec", "-p", profile, *argv)
+    if manifest.driver_name == "clean_dir":
+        if manifest.network_mode != "online":
+            raise ValueError(
+                "clean_dir driver cannot enforce network isolation; network_mode must be 'online'"
+            )
+        return argv
+    raise ValueError(f"unknown room driver: {manifest.driver_name}")
+
+
+def _drain_fd(read_fd: int) -> bytes:
+    chunks: list[bytes] = []
+    try:
+        while True:
+            data = os.read(read_fd, 65536)
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        os.close(read_fd)
+    return b"".join(chunks)
+
+
+def _dup_fd_quiet(fd_num: int) -> int | None:
+    try:
+        return os.dup(fd_num)
+    except OSError:
+        return None
+
+
+def _restore_fd3(write_fd: int, saved_3: int | None) -> None:
+    os.close(write_fd)
+    if saved_3 is not None:
+        os.dup2(saved_3, 3)
+        os.close(saved_3)
+
+
+def _prepare_fd3_pipe() -> tuple[int, int, int | None]:
+    r_fd, w_fd = os.pipe()
+    saved_3: int | None = None
+    if r_fd == 3:
+        new_r = os.dup(r_fd)
+        os.close(r_fd)
+        r_fd = new_r
+    if w_fd != 3:
+        saved_3 = _dup_fd_quiet(3)
+        os.dup2(w_fd, 3)
+        os.close(w_fd)
+        w_fd = 3
+    os.set_inheritable(3, True)
+    return (r_fd, w_fd, saved_3)
+
+
+def _run_timeout_cleanup(proc: subprocess.Popen[bytes]) -> tuple[int, bytes, bytes, bytes]:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except OSError:
+        proc.kill()
+    proc.wait()
+    return (124, b"", b"timeout", b"")
+
+
+def _popen_proc(
+    wrapped_argv: tuple[str, ...],
+    cwd: str,
+    env: dict[str, str],
+    pass_fd3: bool,
+) -> subprocess.Popen[bytes]:
+    if not pass_fd3:
+        return subprocess.Popen(
+            list(wrapped_argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, cwd=cwd, env=env, start_new_session=True,
+        )
+    return subprocess.Popen(
+        list(wrapped_argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, cwd=cwd, env=env, pass_fds=(3,),
+        start_new_session=True,
+    )
+
+
+def _run_with_fd3(
+    wrapped_argv: tuple[str, ...],
+    stdin_bytes: bytes,
+    cwd: str,
+    env: dict[str, str],
+    timeout_sec: int,
+    capture_fd3: bool,
+) -> tuple[int, bytes, bytes, bytes]:
+    if not capture_fd3:
+        proc = _popen_proc(wrapped_argv, cwd, env, False)
+        return _finish_proc(proc, stdin_bytes, timeout_sec, None)
+    r_fd, w_fd, saved_3 = _prepare_fd3_pipe()
+    try:
+        proc = _popen_proc(wrapped_argv, cwd, env, True)
+    finally:
+        _restore_fd3(w_fd, saved_3)
+    return _finish_proc(proc, stdin_bytes, timeout_sec, r_fd)
+
+
+def _finish_proc(
+    proc: subprocess.Popen[bytes],
+    stdin_bytes: bytes,
+    timeout_sec: int,
+    read_fd: int | None,
+) -> tuple[int, bytes, bytes, bytes]:
+    try:
+        out_bytes, err_bytes = proc.communicate(input=stdin_bytes, timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        if read_fd is not None:
+            os.close(read_fd)
+        return _run_timeout_cleanup(proc)
+    fd3_bytes = b""
+    if read_fd is not None:
+        fd3_bytes = _drain_fd(read_fd)
+    return (proc.returncode, out_bytes, err_bytes, fd3_bytes)
+
+
+def _missing_driver_envelope(driver_name: str, binary: str) -> FactEnvelope:
+    finding = Finding(
+        code="DRIVER_UNAVAILABLE",
+        severity="BLOCKING",
+        unit_id="room_driver",
+        pointer=driver_name,
+        message=f"Required sandbox binary not found: {binary}",
+        suggestion=f"Install {binary} or choose an available room_driver.",
+    )
+    return seal_envelope("room_driver", "os_sandbox", (driver_name,), (), (finding,))
+
+
+def probe_room_driver(driver_name: str) -> FactEnvelope:
+    if driver_name == "bwrap":
+        if shutil.which("bwrap") is not None:
+            return seal_envelope("room_driver", "os_sandbox", ("bwrap",), (), ())
+        return _missing_driver_envelope("bwrap", "bwrap")
+    if driver_name == "seatbelt":
+        if shutil.which("sandbox-exec") is not None:
+            return seal_envelope("room_driver", "os_sandbox", ("seatbelt",), (), ())
+        return _missing_driver_envelope("seatbelt", "sandbox-exec")
+    if driver_name == "clean_dir":
+        unchecked = UncheckedItem(
+            item="os_sandbox_isolation",
+            reason="clean_dir provides directory scoping only, no OS network/filesystem isolation",
+        )
+        return seal_envelope("room_driver", "host_fallback", ("clean_dir",), (unchecked,), ())
+    unknown = Finding(
+        code="UNKNOWN_DRIVER",
+        severity="BLOCKING",
+        unit_id="room_driver",
+        pointer=driver_name,
+        message=f"Unknown room driver: {driver_name}",
+        suggestion="Use one of: bwrap, seatbelt, clean_dir.",
+    )
+    return seal_envelope("room_driver", "os_sandbox", (driver_name,), (), (unknown,))
+
+
+def run_room_process(
+    manifest: RoomManifest,
+    argv: tuple[str, ...],
+    stdin_bytes: bytes,
+    timeout_sec: int,
+) -> tuple[int, bytes, bytes, bytes]:
+    child_env = _build_scrubbed_env(manifest)
+    wrapped = _wrap_driver_argv(manifest, argv)
+    capture_fd3 = manifest.child_trace_fd is not None
+    return _run_with_fd3(
+        wrapped,
+        stdin_bytes,
+        manifest.work_dir,
+        child_env,
+        timeout_sec,
+        capture_fd3,
+    )
+
+
+def run_publish_steps(
+    manifest: RoomManifest,
+    steps: tuple[tuple[str, ...], ...],
+    timeout_sec: int,
+) -> PublishResult:
+    _build_scrubbed_env(manifest)
+    _wrap_driver_argv(manifest, ("true",))
+    for idx, step in enumerate(steps, start=1):
+        rc, _, stderr_bytes, _ = run_room_process(manifest, step, b"", timeout_sec)
+        if rc != 0:
+            detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+            return PublishResult(
+                passed=False,
+                steps_run=idx,
+                exit_code=rc,
+                summary=f"step {idx} failed with exit code {rc}: {detail}",
+            )
+    return PublishResult(
+        passed=True,
+        steps_run=len(steps),
+        exit_code=0,
+        summary="all publish steps passed",
+    )

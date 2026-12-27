@@ -1,0 +1,851 @@
+from __future__ import annotations
+
+import ast
+import tomllib
+from dataclasses import dataclass
+
+from reharn.core.ir_core import (
+    ComplexityMetric,
+    EnvSignal,
+    Finding,
+    LinkGraph,
+    LoadEvent,
+    PublicSurfaceInventory,
+    SignatureIR,
+    SpotTable,
+    TargetPolicy,
+    UncheckedItem,
+)
+
+_CONTROLLED_MODULES: frozenset[str] = frozenset(
+    {
+        "os",
+        "sys",
+        "subprocess",
+        "shutil",
+        "signal",
+        "pathlib",
+        "tempfile",
+        "urllib",
+        "socket",
+        "ctypes",
+        "importlib",
+    }
+)
+_CONTROLLED_BUILTINS: frozenset[str] = frozenset(
+    {"open", "eval", "exec", "compile", "__import__"}
+)
+_FORBIDDEN_EVAL_NAMES: frozenset[str] = frozenset(
+    {"eval", "exec", "compile", "__import__"}
+)
+_ENV_FUNC_NAMES: frozenset[str] = frozenset({"getenv", "getenvb"})
+_ENV_MAP_NAMES: frozenset[str] = frozenset({"environ", "environb"})
+
+
+@dataclass
+class _ModuleAliases:
+    os_aliases: set[str]
+    sys_aliases: set[str]
+    direct_env_funcs: set[str]
+    direct_env_maps: set[str]
+    direct_sys_trace: set[str]
+    direct_os_fd_funcs: set[str]
+
+
+def _make_finding(
+    code: str,
+    unit_id: str,
+    pointer: str,
+    message: str,
+    suggestion: str,
+) -> Finding:
+    return Finding(
+        code=code,
+        severity="BLOCKING",
+        unit_id=unit_id,
+        pointer=pointer,
+        message=message,
+        suggestion=suggestion,
+    )
+
+
+def _alias_name(alias: ast.alias) -> str:
+    if alias.asname is not None:
+        return alias.asname
+    return alias.name
+
+
+def _record_import_aliases(node: ast.Import, aliases: _ModuleAliases) -> None:
+    for alias in node.names:
+        bound = _alias_name(alias)
+        if alias.name == "os":
+            aliases.os_aliases.add(bound)
+        elif alias.name == "sys":
+            aliases.sys_aliases.add(bound)
+
+
+def _record_from_os_alias(alias: ast.alias, aliases: _ModuleAliases) -> None:
+    bound = _alias_name(alias)
+    if alias.name in _ENV_FUNC_NAMES:
+        aliases.direct_env_funcs.add(bound)
+    elif alias.name in _ENV_MAP_NAMES:
+        aliases.direct_env_maps.add(bound)
+    elif alias.name in ("write", "fdopen"):
+        aliases.direct_os_fd_funcs.add(bound)
+
+
+def _record_from_sys_alias(alias: ast.alias, aliases: _ModuleAliases) -> None:
+    if alias.name == "settrace":
+        aliases.direct_sys_trace.add(_alias_name(alias))
+
+
+def _record_from_aliases(node: ast.ImportFrom, aliases: _ModuleAliases) -> None:
+    if node.module == "os":
+        for alias in node.names:
+            _record_from_os_alias(alias, aliases)
+    elif node.module == "sys":
+        for alias in node.names:
+            _record_from_sys_alias(alias, aliases)
+
+
+def _collect_aliases(tree: ast.Module) -> _ModuleAliases:
+    aliases = _ModuleAliases(
+        os_aliases=set(),
+        sys_aliases=set(),
+        direct_env_funcs=set(),
+        direct_env_maps=set(),
+        direct_sys_trace=set(),
+        direct_os_fd_funcs=set(),
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            _record_import_aliases(node, aliases)
+        elif isinstance(node, ast.ImportFrom):
+            _record_from_aliases(node, aliases)
+    return aliases
+
+
+def _extract_key_literal(node: ast.AST) -> tuple[str, bool]:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return (node.value, False)
+        if isinstance(node.value, bytes):
+            return (node.value.decode("utf-8", errors="replace"), False)
+    return ("<dynamic>", True)
+
+
+def _call_has_default(node: ast.Call) -> bool:
+    if len(node.args) >= 2:
+        return True
+    for kw in node.keywords:
+        if kw.arg == "default":
+            return True
+    return False
+
+
+def _is_attr_on_aliases(node: ast.AST, mod_aliases: set[str], attrs: frozenset[str] | tuple[str, ...]) -> bool:
+    if not isinstance(node, ast.Attribute):
+        return False
+    if not isinstance(node.value, ast.Name):
+        return False
+    return node.value.id in mod_aliases and node.attr in attrs
+
+
+def _is_env_map_node(node: ast.AST, aliases: _ModuleAliases) -> bool:
+    if isinstance(node, ast.Name) and node.id in aliases.direct_env_maps:
+        return True
+    return _is_attr_on_aliases(node, aliases.os_aliases, _ENV_MAP_NAMES)
+
+
+def _is_env_func_call(node: ast.Call, aliases: _ModuleAliases) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name) and func.id in aliases.direct_env_funcs:
+        return True
+    return _is_attr_on_aliases(func, aliases.os_aliases, _ENV_FUNC_NAMES)
+
+
+def _env_signal_from_call(
+    file_path: str,
+    node: ast.Call,
+    aliases: _ModuleAliases,
+    consumed: set[int],
+) -> EnvSignal | None:
+    if _is_env_func_call(node, aliases):
+        if not node.args:
+            return EnvSignal(file=file_path, key="<dynamic>", has_default=False, is_dynamic=True)
+        key, is_dyn = _extract_key_literal(node.args[0])
+        return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
+    if isinstance(node.func, ast.Attribute) and _is_env_map_node(node.func.value, aliases):
+        consumed.add(id(node.func.value))
+        return _env_signal_from_map_method(file_path, node)
+    return None
+
+
+def _env_signal_from_map_method(file_path: str, node: ast.Call) -> EnvSignal | None:
+    func = node.func
+    if not isinstance(func, ast.Attribute):
+        return None
+    if func.attr == "copy":
+        return EnvSignal(file=file_path, key="*", has_default=False, is_dynamic=True)
+    if func.attr == "get" and node.args:
+        key, is_dyn = _extract_key_literal(node.args[0])
+        return EnvSignal(file=file_path, key=key, has_default=_call_has_default(node), is_dynamic=is_dyn)
+    return None
+
+
+def _scan_env_signals_in_tree(file_path: str, tree: ast.Module) -> list[EnvSignal]:
+    aliases = _collect_aliases(tree)
+    consumed: set[int] = set()
+    signals: list[EnvSignal] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            sig = _env_signal_from_call(file_path, node, aliases, consumed)
+            if sig is not None:
+                signals.append(sig)
+        elif isinstance(node, ast.Subscript) and _is_env_map_node(node.value, aliases):
+            consumed.add(id(node.value))
+            key, is_dyn = _extract_key_literal(node.slice)
+            signals.append(EnvSignal(file=file_path, key=key, has_default=False, is_dynamic=is_dyn))
+    _append_bare_env_signals(file_path, tree, aliases, consumed, signals)
+    return signals
+
+
+def _append_bare_env_signals(
+    file_path: str,
+    tree: ast.Module,
+    aliases: _ModuleAliases,
+    consumed: set[int],
+    signals: list[EnvSignal],
+) -> None:
+    for node in ast.walk(tree):
+        if _is_env_map_node(node, aliases) and id(node) not in consumed:
+            signals.append(EnvSignal(file=file_path, key="*", has_default=False, is_dynamic=True))
+
+
+def _node_branch_delta(node: ast.AST) -> int:
+    if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)):
+        return 1
+    if isinstance(node, ast.BoolOp):
+        return max(0, len(node.values) - 1)
+    if isinstance(node, ast.comprehension):
+        return len(node.ifs)
+    return 0
+
+
+def _compute_cc(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    cc = 1
+    for node in ast.walk(fn):
+        cc += _node_branch_delta(node)
+    return cc
+
+
+def _compute_nesting(node: ast.AST, depth: int) -> int:
+    max_depth = depth
+    for child in ast.iter_child_nodes(node):
+        child_depth = depth
+        if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith)):
+            child_depth = depth + 1
+        candidate = _compute_nesting(child, child_depth)
+        if candidate > max_depth:
+            max_depth = candidate
+    return max_depth
+
+
+def _compute_lines(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    end_line = fn.end_lineno
+    if end_line is None:
+        end_line = fn.lineno
+    return max(1, end_line - fn.lineno + 1)
+
+
+def _is_main_guard(stmt: ast.stmt) -> bool:
+    if not isinstance(stmt, ast.If):
+        return False
+    test = stmt.test
+    if not isinstance(test, ast.Compare):
+        return False
+    return isinstance(test.left, ast.Name) and test.left.id == "__name__"
+
+
+def _collect_defs_in_file(
+    file_path: str,
+    tree: ast.Module,
+    spots: list[tuple[str, str, int, str]],
+    metrics: list[ComplexityMetric],
+) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qual = node.name
+            spots.append((f"{file_path}:{qual}", file_path, node.lineno, qual))
+            metrics.append(
+                ComplexityMetric(
+                    file=file_path,
+                    symbol=qual,
+                    cc=_compute_cc(node),
+                    nesting=_compute_nesting(node, 0),
+                    lines=_compute_lines(node),
+                )
+            )
+
+
+_PURE_LOAD_BUILTINS: frozenset[str] = frozenset(
+    {"frozenset", "tuple", "set", "dict", "list"}
+)
+
+
+def _is_pure_load_call(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id in _PURE_LOAD_BUILTINS
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return func.value.id == "re" and func.attr == "compile"
+    return False
+
+
+def _has_impure_load_call(stmt: ast.stmt) -> bool:
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Call) and not _is_pure_load_call(node):
+            return True
+    return False
+
+
+def _collect_load_events(file_path: str, tree: ast.Module, events: list[LoadEvent]) -> None:
+    skip_types = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    for stmt in tree.body:
+        if _is_main_guard(stmt) or isinstance(stmt, skip_types):
+            continue
+        if _has_impure_load_call(stmt):
+            events.append(LoadEvent(file_path, stmt.lineno, "module_call"))
+
+
+def observe_legacy_python(
+    code_files: tuple[tuple[str, str], ...],
+) -> tuple[SpotTable, tuple[ComplexityMetric, ...], tuple[LoadEvent, ...], tuple[UncheckedItem, ...]]:
+    spots: list[tuple[str, str, int, str]] = []
+    metrics: list[ComplexityMetric] = []
+    events: list[LoadEvent] = []
+    unchecked: list[UncheckedItem] = []
+    for file_path, source in code_files:
+        try:
+            tree = ast.parse(source, filename=file_path)
+        except SyntaxError as exc:
+            unchecked.append(UncheckedItem(item=file_path, reason=f"SyntaxError: {exc.msg}"))
+            continue
+        _collect_defs_in_file(file_path, tree, spots, metrics)
+        _collect_load_events(file_path, tree, events)
+    return (SpotTable(spots=tuple(spots)), tuple(metrics), tuple(events), tuple(unchecked))
+
+
+def _extract_cli_scripts(pyproject_text: str) -> tuple[tuple[str, str], ...]:
+    if not pyproject_text.strip():
+        return ()
+    try:
+        data = tomllib.loads(pyproject_text)
+    except tomllib.TOMLDecodeError:
+        return ()
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return ()
+    scripts = project.get("scripts")
+    if not isinstance(scripts, dict):
+        return ()
+    return tuple(sorted((str(k), str(v)) for k, v in scripts.items()))
+
+
+def _is_dunder_all_assign(stmt: ast.stmt) -> ast.List | ast.Tuple | None:
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        return None
+    target = stmt.targets[0]
+    if isinstance(target, ast.Name) and target.id == "__all__":
+        if isinstance(stmt.value, (ast.List, ast.Tuple)):
+            return stmt.value
+    return None
+
+
+def _extract_dunder_all(tree: ast.Module) -> list[str] | None:
+    for stmt in tree.body:
+        seq = _is_dunder_all_assign(stmt)
+        if seq is not None:
+            return _literal_str_elts(seq.elts)
+    return None
+
+
+def _literal_str_elts(elts: list[ast.expr]) -> list[str]:
+    names: list[str] = []
+    for elt in elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            names.append(elt.value)
+    return names
+
+
+def _format_fn_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "def"
+    if isinstance(fn, ast.AsyncFunctionDef):
+        prefix = "async def"
+    args_src = ast.unparse(fn.args)
+    if fn.returns is not None:
+        return f"{prefix} {fn.name}({args_src}) -> {ast.unparse(fn.returns)}:"
+    return f"{prefix} {fn.name}({args_src}):"
+
+
+def _record_public_stmt(
+    stmt: ast.stmt,
+    has_dunder: bool,
+    exports: set[str],
+    sigs: list[tuple[str, str]],
+) -> None:
+    if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    if stmt.name.startswith("_"):
+        return
+    if not has_dunder:
+        exports.add(stmt.name)
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        sigs.append((stmt.name, _format_fn_signature(stmt)))
+
+
+def _collect_public_exports_and_sigs(
+    tree: ast.Module,
+    exports: set[str],
+    sigs: list[tuple[str, str]],
+) -> None:
+    dunder = _extract_dunder_all(tree)
+    has_dunder = dunder is not None
+    if dunder is not None:
+        exports.update(dunder)
+    for stmt in tree.body:
+        _record_public_stmt(stmt, has_dunder, exports, sigs)
+
+
+def extract_python_public_surface(
+    code_files: tuple[tuple[str, str], ...],
+    pyproject_text: str,
+) -> PublicSurfaceInventory:
+    cli_scripts = _extract_cli_scripts(pyproject_text)
+    exports: set[str] = set()
+    sigs: list[tuple[str, str]] = []
+    for _, source in code_files:
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        _collect_public_exports_and_sigs(tree, exports, sigs)
+    env_sigs = extract_static_env_signals(code_files, ())
+    env_keys = tuple(sorted({s.key for s in env_sigs if not s.is_dynamic}))
+    return PublicSurfaceInventory(
+        exports=tuple(sorted(exports)),
+        signatures=tuple(sorted(sigs)),
+        cli_scripts=cli_scripts,
+        env_keys=env_keys,
+    )
+
+
+def _lookup_whitelist(
+    file_path: str,
+    meta_whitelists: tuple[tuple[str, tuple[str, ...]], ...],
+) -> set[str]:
+    for path_key, allowed in meta_whitelists:
+        if path_key == file_path:
+            return set(allowed)
+    return set()
+
+
+def _check_inline_branch(file_path: str, tree: ast.Module, findings: list[Finding]) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.IfExp):
+            findings.append(
+                _make_finding(
+                    "INLINE_BRANCH_FORBIDDEN",
+                    file_path,
+                    f"{file_path}:{node.lineno}",
+                    "Inline ternary branch (ast.IfExp) is forbidden by policy",
+                    "Replace with an explicit if/else statement.",
+                )
+            )
+
+
+def _import_roots_from_node(node: ast.AST) -> list[tuple[str, int]]:
+    if isinstance(node, ast.Import):
+        return [(alias.name.split(".")[0], node.lineno) for alias in node.names]
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None:
+        return [(node.module.split(".")[0], node.lineno)]
+    return []
+
+
+def _check_top_imports(
+    file_path: str,
+    tree: ast.Module,
+    target_policy: TargetPolicy,
+    whitelist: set[str],
+    findings: list[Finding],
+) -> None:
+    allowed_3p = set(target_policy.allowed_third_party)
+    for node in ast.walk(tree):
+        for root, lineno in _import_roots_from_node(node):
+            _validate_import_root(file_path, root, lineno, target_policy, whitelist, allowed_3p, findings)
+
+
+_STDLIB_MODULES: frozenset[str] = frozenset(
+    {
+        "__future__", "abc", "argparse", "array", "ast", "asyncio", "base64",
+        "bisect", "builtins", "calendar", "collections", "concurrent",
+        "configparser", "contextlib", "copy", "csv", "ctypes", "dataclasses",
+        "datetime", "decimal", "difflib", "email", "enum", "errno", "fnmatch",
+        "fractions", "functools", "gc", "getpass", "glob", "gzip", "hashlib",
+        "heapq", "hmac", "html", "http", "importlib", "inspect", "io",
+        "ipaddress", "itertools", "json", "keyword", "linecache", "locale",
+        "logging", "math", "mimetypes", "multiprocessing", "numbers",
+        "operator", "os", "pathlib", "pickle", "platform", "plistlib",
+        "posixpath", "pprint", "queue", "random", "re", "secrets", "select",
+        "selectors", "shlex", "shutil", "signal", "socket", "sqlite3", "ssl",
+        "stat", "statistics", "string", "struct", "subprocess", "sys",
+        "sysconfig", "tarfile", "tempfile", "textwrap", "threading", "time",
+        "timeit", "tokenize", "tomllib", "traceback", "types", "typing",
+        "unicodedata", "unittest", "urllib", "uuid", "warnings", "weakref",
+        "xml", "zipfile", "zlib",
+    }
+)
+
+
+def _is_forbidden_third_party(
+    root: str,
+    target_policy: TargetPolicy,
+    whitelist: set[str],
+    allowed_3p: set[str],
+) -> bool:
+    if not target_policy.stdlib_only or root == "reharn":
+        return False
+    return root not in _STDLIB_MODULES and root not in allowed_3p and root not in whitelist
+
+
+def _validate_import_root(
+    file_path: str,
+    root: str,
+    lineno: int,
+    target_policy: TargetPolicy,
+    whitelist: set[str],
+    allowed_3p: set[str],
+    findings: list[Finding],
+) -> None:
+    if root in _CONTROLLED_MODULES and root not in whitelist:
+        msg = f"Controlled module '{root}' is not in allowed_meta_imports"
+        findings.append(_make_finding("DISALLOWED_META_IMPORT", file_path, f"{file_path}:{lineno}", msg, "Declare in allowed_meta_imports."))
+    if _is_forbidden_third_party(root, target_policy, whitelist, allowed_3p):
+        msg = f"Non-stdlib import '{root}' is forbidden when stdlib_only=True"
+        findings.append(_make_finding("THIRD_PARTY_IMPORT_FORBIDDEN", file_path, f"{file_path}:{lineno}", msg, "Use standard library modules only."))
+
+
+def _check_metric_limits(
+    metrics: list[ComplexityMetric],
+    target_policy: TargetPolicy,
+    findings: list[Finding],
+) -> None:
+    for m in metrics:
+        if m.cc > target_policy.default_max_cc:
+            findings.append(_make_finding("CC_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"cc={m.cc} > {target_policy.default_max_cc}", "Decompose function."))
+        if m.nesting > target_policy.default_max_nesting:
+            findings.append(_make_finding("NESTING_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"nesting={m.nesting} > {target_policy.default_max_nesting}", "Flatten control flow."))
+        if m.lines > target_policy.default_max_lines:
+            findings.append(_make_finding("LINES_LIMIT_EXCEEDED", m.file, f"{m.file}:{m.symbol}", f"lines={m.lines} > {target_policy.default_max_lines}", "Split helper."))
+
+
+def _check_meta_builtins(
+    file_path: str,
+    tree: ast.Module,
+    whitelist: set[str],
+    findings: list[Finding],
+) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            name = node.func.id
+            if name in _CONTROLLED_BUILTINS and name not in whitelist:
+                findings.append(_make_finding("DISALLOWED_META_BUILTIN", file_path, f"{file_path}:{node.lineno}", f"Controlled builtin '{name}' not whitelisted", "Remove or whitelist."))
+
+
+def _check_policy_on_file(
+    file_path: str,
+    tree: ast.Module,
+    target_policy: TargetPolicy,
+    whitelist: set[str],
+    findings: list[Finding],
+) -> None:
+    if target_policy.forbid_inline_branch:
+        _check_inline_branch(file_path, tree, findings)
+    _check_top_imports(file_path, tree, target_policy, whitelist, findings)
+    _check_meta_builtins(file_path, tree, whitelist, findings)
+
+
+def parse_and_map_python(
+    code_files: tuple[tuple[str, str], ...],
+    meta_whitelists: tuple[tuple[str, tuple[str, ...]], ...],
+    target_policy: TargetPolicy,
+) -> tuple[SpotTable, tuple[ComplexityMetric, ...], tuple[LoadEvent, ...], tuple[Finding, ...]]:
+    spots: list[tuple[str, str, int, str]] = []
+    metrics: list[ComplexityMetric] = []
+    events: list[LoadEvent] = []
+    findings: list[Finding] = []
+    for file_path, source in code_files:
+        try:
+            tree = ast.parse(source, filename=file_path)
+        except SyntaxError as exc:
+            findings.append(_make_finding("SYNTAX_ERROR", file_path, f"{file_path}:{exc.lineno or 1}", f"SyntaxError: {exc.msg}", "Fix Python syntax."))
+            continue
+        _collect_defs_in_file(file_path, tree, spots, metrics)
+        file_events: list[LoadEvent] = []
+        _collect_load_events(file_path, tree, file_events)
+        events.extend(file_events)
+        if target_policy.require_load_purity:
+            for ev in file_events:
+                findings.append(_make_finding("IMPURE_MODULE_LOAD", file_path, f"{file_path}:{ev.line}", "Module-level call violates load purity", "Move side effects into functions."))
+        _check_policy_on_file(file_path, tree, target_policy, _lookup_whitelist(file_path, meta_whitelists), findings)
+    _check_metric_limits(metrics, target_policy, findings)
+    return (SpotTable(spots=tuple(spots)), tuple(metrics), tuple(events), tuple(findings))
+
+
+def _callee_name(call: ast.Call) -> str | None:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
+def _record_link_node(
+    file_path: str,
+    node: ast.AST,
+    imports: set[tuple[str, str]],
+    calls: set[tuple[str, str]],
+    sigs: set[tuple[str, str]],
+) -> None:
+    if isinstance(node, ast.Import):
+        imports.update((file_path, alias.name) for alias in node.names)
+    elif isinstance(node, ast.ImportFrom) and node.module is not None:
+        imports.add((file_path, node.module))
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        sigs.add((file_path, _format_fn_signature(node)))
+        _collect_fn_calls(node, calls)
+
+
+def _collect_links_in_file(
+    file_path: str,
+    tree: ast.Module,
+    imports: set[tuple[str, str]],
+    calls: set[tuple[str, str]],
+    sigs: set[tuple[str, str]],
+) -> None:
+    for node in ast.walk(tree):
+        _record_link_node(file_path, node, imports, calls, sigs)
+
+
+def _collect_fn_calls(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    calls: set[tuple[str, str]],
+) -> None:
+    for inner in ast.walk(fn):
+        if isinstance(inner, ast.Call):
+            name = _callee_name(inner)
+            if name is not None:
+                calls.add((fn.name, name))
+
+
+def extract_links_and_typed_signatures(
+    code_files: tuple[tuple[str, str], ...],
+) -> LinkGraph:
+    files: list[str] = []
+    imports: set[tuple[str, str]] = set()
+    calls: set[tuple[str, str]] = set()
+    sigs: set[tuple[str, str]] = set()
+    for file_path, source in code_files:
+        files.append(file_path)
+        try:
+            tree = ast.parse(source, filename=file_path)
+        except SyntaxError:
+            continue
+        _collect_links_in_file(file_path, tree, imports, calls, sigs)
+    return LinkGraph(
+        files=tuple(sorted(files)),
+        import_edges=tuple(sorted(imports)),
+        call_edges=tuple(sorted(calls)),
+        signatures=tuple(sorted(sigs)),
+    )
+
+
+def _parse_single_fn_sig(sig: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    try:
+        tree = ast.parse(sig.strip() + "\n    pass\n")
+    except SyntaxError:
+        return None
+    if len(tree.body) != 1:
+        return None
+    stmt = tree.body[0]
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return stmt
+    return None
+
+
+def _extract_param_types(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
+    types: list[str] = []
+    for arg in fn.args.args:
+        if arg.annotation is not None:
+            types.append(ast.unparse(arg.annotation))
+        else:
+            types.append("Any")
+    return tuple(types)
+
+
+def extract_python_signature_ir(
+    unit_id: str,
+    signatures: tuple[str, ...],
+) -> tuple[SignatureIR, ...]:
+    records: list[SignatureIR] = []
+    for sig in signatures:
+        fn = _parse_single_fn_sig(sig)
+        if fn is None:
+            continue
+        ret = "Any"
+        if fn.returns is not None:
+            ret = ast.unparse(fn.returns)
+        records.append(
+            SignatureIR(
+                unit_id=unit_id,
+                symbol=fn.name,
+                param_types=_extract_param_types(fn),
+                return_type=ret,
+            )
+        )
+    return tuple(records)
+
+
+def _check_sig_annotations(
+    sig: str,
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    findings: list[Finding],
+) -> None:
+    for arg in fn.args.args:
+        if arg.annotation is None:
+            findings.append(_make_finding("INVALID_SIGNATURE", "py_static", fn.name, f"Missing type annotation for parameter '{arg.arg}' in {sig}", "Add explicit parameter type annotation."))
+    if fn.returns is None:
+        findings.append(_make_finding("INVALID_SIGNATURE", "py_static", fn.name, f"Missing return type annotation in {sig}", "Add explicit return type annotation."))
+
+
+def validate_python_signatures(signatures: tuple[str, ...]) -> tuple[Finding, ...]:
+    findings: list[Finding] = []
+    for sig in signatures:
+        fn = _parse_single_fn_sig(sig)
+        if fn is None:
+            findings.append(_make_finding("INVALID_SIGNATURE", "py_static", sig, f"Could not parse function signature: {sig}", "Provide a valid single def/async def signature."))
+            continue
+        _check_sig_annotations(sig, fn, findings)
+    return tuple(findings)
+
+
+def extract_static_env_signals(
+    code_files: tuple[tuple[str, str], ...],
+    env_declarations: tuple[tuple[str, str], ...],
+) -> tuple[EnvSignal, ...]:
+    _ = env_declarations
+    signals: list[EnvSignal] = []
+    for file_path, source in code_files:
+        try:
+            tree = ast.parse(source, filename=file_path)
+        except SyntaxError:
+            continue
+        signals.extend(_scan_env_signals_in_tree(file_path, tree))
+    return tuple(signals)
+
+
+def _is_fd3_arg(arg: ast.expr) -> bool:
+    return isinstance(arg, ast.Constant) and arg.value == 3 and not isinstance(arg.value, bool)
+
+
+def _is_fd3_func(func: ast.AST, aliases: _ModuleAliases) -> bool:
+    if isinstance(func, ast.Name):
+        return func.id == "open" or func.id in aliases.direct_os_fd_funcs
+    return _is_attr_on_aliases(func, aliases.os_aliases, ("write", "fdopen"))
+
+
+def _check_fd3_call(node: ast.Call, aliases: _ModuleAliases, findings: list[Finding]) -> None:
+    if not node.args or not _is_fd3_arg(node.args[0]):
+        return
+    if _is_fd3_func(node.func, aliases):
+        findings.append(_make_finding("FD3_TAMPER", "test_blind.py", f"line:{node.lineno}", "Direct access to FD-3 is forbidden in blind tests", "Remove FD-3 access."))
+
+
+def _check_trace_tamper(node: ast.AST, aliases: _ModuleAliases, findings: list[Finding]) -> None:
+    if isinstance(node, ast.Name) and node.id in aliases.direct_sys_trace:
+        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Referencing sys.settrace is forbidden in blind tests", "Remove tracer tampering."))
+    elif _is_attr_on_aliases(node, aliases.sys_aliases, ("settrace",)):
+        findings.append(_make_finding("TRACE_TAMPER", "test_blind.py", f"line:{node.lineno}", "Calling or referencing sys.settrace is forbidden", "Remove tracer tampering."))
+
+
+def _is_mock_patch_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == "patch":
+        return True
+    if isinstance(func, ast.Attribute) and func.attr in ("patch", "object"):
+        return True
+    return False
+
+
+def _matches_internal_module(target: str, internal_modules: tuple[str, ...]) -> bool:
+    for mod in internal_modules:
+        if target == mod or target.startswith(f"{mod}."):
+            return True
+    return False
+
+
+def _check_internal_mock(
+    node: ast.Call,
+    internal_modules: tuple[str, ...],
+    findings: list[Finding],
+) -> None:
+    if not _is_mock_patch_call(node) or not node.args:
+        return
+    first = node.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        if _matches_internal_module(first.value, internal_modules):
+            findings.append(_make_finding("INTERNAL_MOCK", "test_blind.py", f"line:{node.lineno}", f"Mocking internal module '{first.value}' is forbidden", "Test real internal code without mocking it."))
+
+
+def _check_blind_env_signals(
+    tree: ast.Module,
+    allowed_env: tuple[str, ...],
+    findings: list[Finding],
+) -> None:
+    allowed_set = set(allowed_env)
+    for sig in _scan_env_signals_in_tree("test_blind.py", tree):
+        if sig.is_dynamic:
+            findings.append(_make_finding("DYNAMIC_ENV_READ", "test_blind.py", "test_blind.py", f"Dynamic env read '{sig.key}' is forbidden in blind tests", "Use static declared env keys only."))
+        elif sig.key not in allowed_set:
+            findings.append(_make_finding("UNDECLARED_ENV_READ", "test_blind.py", "test_blind.py", f"Undeclared env read '{sig.key}' is forbidden in blind tests", "Declare key in allowed_env or remove."))
+
+
+def _check_blind_call(
+    node: ast.Call,
+    aliases: _ModuleAliases,
+    internal_modules: tuple[str, ...],
+    findings: list[Finding],
+) -> None:
+    _check_fd3_call(node, aliases, findings)
+    if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_EVAL_NAMES:
+        findings.append(_make_finding("FORBIDDEN_EVAL_EXEC", "test_blind.py", f"line:{node.lineno}", f"Call to '{node.func.id}' is forbidden in blind tests", "Remove dynamic code execution."))
+    _check_internal_mock(node, internal_modules, findings)
+
+
+def validate_blind_test_ast(
+    test_source: str,
+    internal_modules: tuple[str, ...],
+    allowed_env: tuple[str, ...] = (),
+) -> tuple[Finding, ...]:
+    try:
+        tree = ast.parse(test_source, filename="test_blind.py")
+    except SyntaxError as exc:
+        return (_make_finding("TEST_SYNTAX_ERROR", "test_blind.py", f"test_blind.py:{exc.lineno or 1}", f"SyntaxError: {exc.msg}", "Fix syntax in test_blind.py."),)
+    aliases = _collect_aliases(tree)
+    findings: list[Finding] = []
+    for node in ast.walk(tree):
+        _check_trace_tamper(node, aliases, findings)
+        if isinstance(node, ast.Call):
+            _check_blind_call(node, aliases, internal_modules, findings)
+    _check_blind_env_signals(tree, allowed_env, findings)
+    return tuple(findings)
