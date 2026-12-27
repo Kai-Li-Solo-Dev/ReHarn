@@ -18,7 +18,7 @@ Dispatch bounded tool-calling Clean-Room turns over HTTPS/localhost without redi
 ## Invariants
 
 1. Resolves `endpoint.api_key_env` strictly via static branch against `REHARN_BUILDER_API_KEY`, `REHARN_AUDITOR_API_KEY`, or `REHARN_API_KEY`.
-2. Emits standard function-tool schemas (`{"type": "function", "function": {"name", "description", "parameters"}}`) and preserves `assistant.tool_calls` + `tool_call_id` across turns.
+2. Emits standard non-nested function-tool schemas (`{"type": "function", "function": {"name", "description", "parameters"}}` where `parameters` is unwrapped if `schema_json` already wraps `name`/`description`/`parameters`, so `parameters.type == "object"`) and preserves `assistant.tool_calls` + `tool_call_id` across turns.
 3. Disallows HTTP redirects and enforces `builder_family != auditor_family` whenever `peer_family` is provided.
 
 ## `public_signatures` (verbatim from `structure_map.md`)

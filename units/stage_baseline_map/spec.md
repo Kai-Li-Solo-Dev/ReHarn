@@ -17,9 +17,10 @@ Orchestrate KP0 (legacy Map-to-Env + `PublicSurfaceInventory` + Zone Surface Tes
 
 ## Invariants
 
-1. KP0 fails closed if legacy `surface_tests/` do not pass on `legacy_root` under Zone discovery tracing.
-2. KP1a and KP1c extract validated `submit_*` payloads from `SystemFnResult` (never raw `last_text`).
-3. KP1b requires interactive TTY attestation and promotes `reconstruction_map.md` -> `structure_map.md` only after approval.
+1. Uses `pipeline_core.resolve_workspace_layout` for all trust/scratch/map paths, ensures `kp0_scratch` exists before probing, and attaches `resolve_runtime_mounts` (including `target_venv`) for `bwrap`.
+2. KP0 fails closed if legacy tests do not pass on `legacy_root` under Zone discovery tracing and evaluates KP transitions via `pipeline_core.evaluate_kp_transition`.
+3. KP1a and KP1c extract validated `submit_*` payloads from `SystemFnResult` (never raw `last_text`).
+4. KP1b requires interactive TTY attestation and promotes `reconstruction_map.md` -> `structure_map.md` only after approval.
 
 ## `public_signatures` (verbatim from `structure_map.md`)
 

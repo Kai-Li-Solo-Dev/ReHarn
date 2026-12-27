@@ -28,6 +28,19 @@ _DENY_PATTERNS: tuple[str, ...] = (
 )
 _CONFIG_FILENAME = "reharn.toml"
 _ALLOWED_PATCH_SCOPES = frozenset({"adapt", "reconstruct"})
+_SNAPSHOT_SKIP_DIRS = frozenset({
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "build",
+    "dist",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".reharn",
+    "node_modules",
+})
 
 
 def _normalize_rel(rel_posix: str) -> str:
@@ -44,6 +57,14 @@ def _matches_any_pattern(value: str) -> bool:
     return False
 
 
+def _is_denied_parts(parts: list[str]) -> bool:
+    if parts[0] in (".git", ".reharn"):
+        return True
+    if parts[-1] in (".env", "test_blind.py", "decisions.json"):
+        return True
+    return _matches_any_pattern(parts[-1])
+
+
 def _is_denied(rel_posix: str) -> bool:
     norm = _normalize_rel(rel_posix)
     if _matches_any_pattern(norm):
@@ -51,11 +72,7 @@ def _is_denied(rel_posix: str) -> bool:
     parts = [p for p in norm.split("/") if p]
     if not parts:
         return False
-    if parts[0] in (".git", ".reharn"):
-        return True
-    if parts[-1] in (".env", "test_blind.py", "decisions.json"):
-        return True
-    return _matches_any_pattern(parts[-1])
+    return _is_denied_parts(parts)
 
 
 def _validate_rel_path(rel_path: str) -> str:
@@ -92,26 +109,57 @@ def _check_disjoint(paths: tuple[str, str, str]) -> tuple[str, str, str]:
     return (r0, r1, r2)
 
 
-def _check_legacy_symlink(root_real: str, full_path: str) -> None:
+def _assert_safe_legacy_entry(legacy_real: str, full_path: str) -> None:
     if not os.path.islink(full_path):
         return
     target = os.path.realpath(full_path)
-    if os.path.commonpath([root_real, target]) != root_real:
+    if os.path.commonpath([legacy_real, target]) != legacy_real:
         raise ValueError("out-of-tree symlink in legacy_root")
+
+
+def _filter_legacy_dirs(legacy_real: str, dirpath: str, dirnames: list[str]) -> list[str]:
+    kept: list[str] = []
+    for name in sorted(dirnames):
+        if name in _SNAPSHOT_SKIP_DIRS:
+            continue
+        _assert_safe_legacy_entry(legacy_real, os.path.join(dirpath, name))
+        kept.append(name)
+    return kept
 
 
 def _walk_legacy_files(legacy_real: str) -> tuple[str, ...]:
     collected: list[str] = []
-    for cur_root, dirnames, filenames in os.walk(legacy_real, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        for dname in dirnames:
-            _check_legacy_symlink(legacy_real, os.path.join(cur_root, dname))
+    for dirpath, dirnames, filenames in os.walk(legacy_real, followlinks=False):
+        dirnames[:] = _filter_legacy_dirs(legacy_real, dirpath, dirnames)
         for fname in sorted(filenames):
-            full = os.path.join(cur_root, fname)
-            _check_legacy_symlink(legacy_real, full)
-            rel = _normalize_rel(os.path.relpath(full, legacy_real))
+            full_path = os.path.join(dirpath, fname)
+            _assert_safe_legacy_entry(legacy_real, full_path)
+            rel = os.path.relpath(full_path, legacy_real).replace(os.sep, "/")
             collected.append(rel)
     return tuple(sorted(collected))
+
+
+def _write_atomic_bytes(
+    target_path: str,
+    data: bytes,
+    mode_src: str | None = None,
+) -> None:
+    parent = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_name = ""
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=parent, delete=False) as tmp:
+            tmp_name = tmp.name
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if mode_src is not None:
+            shutil.copymode(mode_src, tmp_name)
+        os.replace(tmp_name, target_path)
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def _copy_legacy_tree(
@@ -123,8 +171,9 @@ def _copy_legacy_tree(
     for rel in rel_files:
         src = os.path.join(legacy_real, rel)
         dst = os.path.join(target_real, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(src, dst)
+        with open(src, "rb") as handle:
+            data = handle.read()
+        _write_atomic_bytes(dst, data, mode_src=src)
 
 
 def _cut_scope_map(cut_plan: RepoCutPlan) -> dict[str, str]:
@@ -200,9 +249,10 @@ def _apply_overlay_files(
     diff_parts: list[str] = []
     for rel in overlay_files:
         src = os.path.join(overlay_real, rel)
-        with open(src, "r", encoding="utf-8") as handle:
-            content = handle.read()
-        write_atomic_text(os.path.join(target_real, rel), content)
+        dst = os.path.join(target_real, rel)
+        with open(src, "rb") as handle:
+            data = handle.read()
+        _write_atomic_bytes(dst, data, mode_src=src)
         diff_parts.append(_unified_diff_for_file(legacy_real, target_real, rel))
     return "".join(diff_parts)
 
@@ -295,25 +345,7 @@ def read_repo_file_bounded(repo_root: str, rel_path: str, max_bytes: int) -> str
 
 
 def write_atomic_text(target_path: str, content: str) -> None:
-    parent = os.path.dirname(os.path.abspath(target_path))
-    os.makedirs(parent, exist_ok=True)
-    tmp_name = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent,
-            delete=False,
-        ) as handle:
-            tmp_name = handle.name
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, target_path)
-    except Exception:
-        if tmp_name and os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    _write_atomic_bytes(target_path, content.encode("utf-8"))
 
 
 def apply_overlay_as_patch(

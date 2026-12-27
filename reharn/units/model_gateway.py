@@ -49,12 +49,24 @@ def _lookup_api_key(api_key_env: str) -> str:
     raise ValueError("api_key_env not in static allowlist")
 
 
-def _build_tool_def(fn_name: str, schema_json: str) -> dict[str, object]:
-    params = json.loads(schema_json)
+def _resolve_fn_description(fn_name: str) -> str:
     try:
-        description = get_fn_spec(fn_name).description
+        return get_fn_spec(fn_name).description
     except ValueError:
-        description = fn_name
+        return fn_name
+
+
+def _build_tool_def(fn_name: str, schema_json: str) -> dict[str, object]:
+    parsed = json.loads(schema_json)
+    description = ""
+    params = parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("parameters"), dict):
+        params = parsed["parameters"]
+        raw_desc = parsed.get("description")
+        if isinstance(raw_desc, str):
+            description = raw_desc
+    if not description:
+        description = _resolve_fn_description(fn_name)
     return {
         "type": "function",
         "function": {

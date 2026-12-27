@@ -153,6 +153,7 @@ class SurfaceBaseline:
     public_inventory: PublicSurfaceInventory
     live_files: tuple[str, ...]
     baseline_fp: str
+    unchecked_scope: tuple[UncheckedItem, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -570,11 +571,22 @@ def _envelope_has_blocking(env: FactEnvelope) -> bool:
 def _check_dataclass_fields(path: str, obj: object) -> tuple[str, ...]:
     errors: list[str] = []
     if not _is_frozen_dataclass(obj):
-        errors.append(f"non_frozen_dataclass:{path}:{type(obj).__name__}")
-        return tuple(errors)
+        errors.append(f"unfrozen_dataclass:{path}:{type(obj).__name__}")
     for field in dataclasses.fields(obj):
         field_path = f"{path}.{field.name}"
         errors.extend(_check_immutable_value(field_path, getattr(obj, field.name)))
+    return tuple(errors)
+
+
+def _check_surface_baseline_unchecked(record: SurfaceBaseline) -> tuple[str, ...]:
+    if not isinstance(record.unchecked_scope, tuple):
+        return ("invalid_field_type:SurfaceBaseline.unchecked_scope:expected_tuple",)
+    errors: list[str] = []
+    for idx, item in enumerate(record.unchecked_scope):
+        if not isinstance(item, UncheckedItem):
+            errors.append(
+                f"invalid_item_type:SurfaceBaseline.unchecked_scope[{idx}]:expected_UncheckedItem"
+            )
     return tuple(errors)
 
 
@@ -592,7 +604,7 @@ def _check_immutable_value(path: str, value: object) -> tuple[str, ...]:
         return (f"callable_value:{path}",)
     if isinstance(value, tuple):
         return _check_tuple_items(path, value)
-    if dataclasses.is_dataclass(value):
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _check_dataclass_fields(path, value)
     return ()
 
@@ -641,4 +653,7 @@ def resolve_exit_code(envelopes: tuple[FactEnvelope, ...]) -> int:
 def validate_ir_record(record: object) -> tuple[str, ...]:
     if type(record) not in IR_RECORD_TYPES:
         return (f"unregistered_ir_type:{type(record).__name__}",)
-    return _check_dataclass_fields(type(record).__name__, record)
+    errors = list(_check_dataclass_fields(type(record).__name__, record))
+    if isinstance(record, SurfaceBaseline):
+        errors.extend(_check_surface_baseline_unchecked(record))
+    return tuple(errors)

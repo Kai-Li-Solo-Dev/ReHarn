@@ -15,6 +15,7 @@
 - `_DENY_PATTERNS`: `(".env", ".env.*", "*.pem", "*.key", "*.p12", ".git/**", ".reharn/**", "**/test_blind.py", "**/decisions.json")`
 - `_CONFIG_FILENAME = "reharn.toml"`
 - `_ALLOWED_PATCH_SCOPES = frozenset({"adapt", "reconstruct"})`
+- `_SNAPSHOT_SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".reharn", "node_modules"})`
 
 ## Helper Decomposition Plan
 
@@ -33,23 +34,43 @@ Keep each helper small (`<= 25` lines, `cc <= 6`, `nesting <= 3`):
    - Compute `real = tuple(os.path.realpath(p) for p in paths)`.
    - For every distinct pair `(a, b)`, raise `ValueError("roots must be disjoint")` if `os.path.commonpath([a, b]) in (a, b)`.
    - Return `real`.
-4. `_walk_legacy_files(legacy_real: str) -> tuple[str, ...]`:
+4. `_assert_safe_legacy_entry(legacy_real: str, full_path: str) -> None`:
+   - If `not os.path.islink(full_path)`, return immediately.
+   - Resolve `target = os.path.realpath(full_path)`.
+   - If `os.path.commonpath([legacy_real, target]) != legacy_real`, raise `ValueError("out-of-tree symlink in legacy_root")`.
+5. `_filter_legacy_dirs(legacy_real: str, dirpath: str, dirnames: list[str]) -> list[str]`:
+   - Iterate `sorted(dirnames)`.
+   - Skip any `name` in `_SNAPSHOT_SKIP_DIRS` (exact directory-name match; do not descend into or symlink-check skipped dirs so e.g. `.venv/bin/python` symlinks do not break scanning).
+   - For every remaining directory name, call `_assert_safe_legacy_entry(legacy_real, os.path.join(dirpath, name))` and append to `kept`.
+   - Return `kept`.
+6. `_walk_legacy_files(legacy_real: str) -> tuple[str, ...]`:
    - Walk `legacy_real` with `os.walk(legacy_real, followlinks=False)`.
-   - For every symlink encountered (dir or file), resolve `os.path.realpath(full_path)`. If `os.path.commonpath([legacy_real, target]) != legacy_real`, raise `ValueError("out-of-tree symlink in legacy_root")`.
-   - Return sorted POSIX relative file paths excluding `.git/` entries.
-5. `_copy_legacy_tree(legacy_real: str, target_real: str, rel_files: tuple[str, ...]) -> None`:
-   - Recreate directories and copy bytes from `legacy_real/<rel>` to `target_real/<rel>` using `shutil.copy2` (creating missing parent dirs).
+   - At each directory level, prune in-place via `dirnames[:] = _filter_legacy_dirs(legacy_real, dirpath, dirnames)` so top-level and nested `.git`, `.venv`, `venv`, `__pycache__`, `build`, `dist`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.reharn`, and `node_modules` directories are never traversed.
+   - For every file in `sorted(filenames)`, call `_assert_safe_legacy_entry(legacy_real, full_path)` (rejecting out-of-tree symlinks in scanned directories) and append POSIX relative path `os.path.relpath(full_path, legacy_real).replace(os.sep, "/")`.
+   - Return `tuple(sorted(collected))`.
+7. `_write_atomic_bytes(target_path: str, data: bytes, mode_src: str | None = None) -> None`:
+   - Resolve `parent = os.path.dirname(os.path.abspath(target_path))` and call `os.makedirs(parent, exist_ok=True)`.
+   - Open a temp file in `parent` via `tempfile.NamedTemporaryFile(mode="wb", dir=parent, delete=False)`, write `data`, `flush()`, `os.fsync(tmp.fileno())`, and close.
+   - If `mode_src is not None`, copy permission bits via `shutil.copymode(mode_src, tmp_name)`.
+   - Atomically commit with `os.replace(tmp_name, target_path)`.
+   - On exception, unlink `tmp_name` if it exists and re-raise.
+8. `_copy_legacy_tree(legacy_real: str, target_real: str, rel_files: tuple[str, ...]) -> None`:
+   - Ensure `target_real` exists via `os.makedirs(target_real, exist_ok=True)`.
+   - For each `rel` in `rel_files`, read raw bytes from `legacy_real/<rel>` and write to `target_real/<rel>` via `_write_atomic_bytes(dst, data, mode_src=src)` (all writes use atomic temp-file + `fsync` + `os.replace`, preserving mode via `shutil.copymode`).
    - Never modify `legacy_real`.
-6. `_cut_scope_map(cut_plan: RepoCutPlan) -> dict[str, str]`:
+9. `_cut_scope_map(cut_plan: RepoCutPlan) -> dict[str, str]`:
    - Map normalized POSIX `entry.path` -> `entry.cut_scope`.
-7. `_validate_overlay_entries(overlay_real: str, scope_map: dict[str, str]) -> tuple[str, ...]`:
+10. `_validate_overlay_entries(overlay_real: str, scope_map: dict[str, str]) -> tuple[str, ...]`:
    - Walk `overlay_real` with `followlinks=False`.
    - For every symlink (file or dir), resolve `os.path.realpath` and raise `ValueError("symlink escape in overlay_root")` if outside `overlay_real` or if it is a symlink at all (reject symlink escapes strictly).
    - Collect relative POSIX file paths; for every file check `scope_map.get(rel)` is in `_ALLOWED_PATCH_SCOPES` (`"adapt"` or `"reconstruct"`), otherwise raise `ValueError`.
    - Return sorted tuple of relative paths.
-8. `_unified_diff_for_file(legacy_real: str, target_real: str, rel: str) -> str`:
+11. `_unified_diff_for_file(legacy_real: str, target_real: str, rel: str) -> str`:
    - Read old text from `legacy_real/<rel>` if present (else `""`), new text from `target_real/<rel>`.
    - Use `difflib.unified_diff` with `fromfile=f"a/{rel}"`, `tofile=f"b/{rel}"`.
+12. `_apply_overlay_files(legacy_real: str, overlay_real: str, target_real: str, overlay_files: tuple[str, ...]) -> str`:
+   - For each `rel` in `overlay_files`, read raw bytes from `overlay_real/<rel>`, atomically write into `target_real/<rel>` via `_write_atomic_bytes(dst, data, mode_src=src)`, and append `_unified_diff_for_file(legacy_real, target_real, rel)` to `diff_parts`.
+   - Return `"".join(diff_parts)`.
 
 ## Function Specifications
 
@@ -59,7 +80,7 @@ Keep each helper small (`<= 25` lines, `cc <= 6`, `nesting <= 3`):
 
 ### `read_repo_snapshot(repo_root: str, expected_map_fp: str | None) -> RepoSnapshot`
 - Resolve `root_real = os.path.realpath(repo_root)`.
-- Collect all safe relative files via `_walk_legacy_files(root_real)`.
+- Collect all safe relative files via `_walk_legacy_files(root_real)`, which excludes all directories in `_SNAPSHOT_SKIP_DIRS` (`.git`, `.venv`, `venv`, `__pycache__`, `build`, `dist`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.reharn`, `node_modules`) at top level and nested depths while still rejecting out-of-tree symlinks in scanned directories.
 - Read UTF-8 text for each file (skip or replace invalid UTF-8 cleanly only for non-text files; compute SHA-256 fingerprint via `compute_fingerprint(raw_bytes)`).
 - Compute `map_fp` from `structure_map.md` bytes if present (else `""`). If `expected_map_fp is not None` and `map_fp != expected_map_fp`, raise `ValueError("map_fp mismatch")`.
 - Return `RepoSnapshot(repo_root=root_real, map_fp=map_fp, files=tuple(files), file_hashes=tuple(hashes))`.
@@ -80,20 +101,17 @@ Keep each helper small (`<= 25` lines, `cc <= 6`, `nesting <= 3`):
 - Decode UTF-8 and return string.
 
 ### `write_atomic_text(target_path: str, content: str) -> None`
-- Resolve parent directory `parent = os.path.dirname(os.path.abspath(target_path))` and call `os.makedirs(parent, exist_ok=True)`.
-- Create temp file in `parent` via `tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent, delete=False)`.
-- Write `content`, `flush()`, `os.fsync(tmp.fileno())`, close, then `os.replace(tmp_name, target_path)`.
-- On exception, unlink temp file safely and re-raise.
+- Encode `content` as UTF-8 bytes and delegate to `_write_atomic_bytes(target_path, content.encode("utf-8"))` (atomic temp-file + `fsync` + `os.replace`, unlinking temp file safely on exception).
 
 ### `apply_overlay_as_patch(legacy_root: str, overlay_root: str, target_root: str, cut_plan: RepoCutPlan) -> PatchApplyResult`
 - Validate disjointness via `_check_disjoint((legacy_root, overlay_root, target_root))`.
-- Walk `legacy_real` via `_walk_legacy_files` (rejects out-of-tree symlinks in `legacy_root`).
+- Walk `legacy_real` via `_walk_legacy_files` (excludes `_SNAPSHOT_SKIP_DIRS` so `.git`, `.venv`, `venv`, `__pycache__`, `build`, `dist`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.reharn`, and `node_modules` are never copied to `target_root`, while still rejecting out-of-tree symlinks in scanned directories of `legacy_root`).
 - Validate `overlay_real` entries via `_validate_overlay_entries` (rejects symlink escapes and any path not classified `adapt`/`reconstruct` in `cut_plan`).
-- If `target_real` already exists, fail closed or require empty dir (`shutil` only into fresh copy—never mutate `legacy_real`). Raise `FileExistsError` if `target_real` exists and is non-empty.
-- Copy `legacy_real` files into `target_real` via `_copy_legacy_tree`.
-- For each overlay file `rel`, read bytes from `overlay_real/<rel>`, atomically write into `target_real/<rel>`, and append `_unified_diff_for_file(legacy_real, target_real, rel)` to `diff_parts`.
+- If `target_real` already exists and is non-empty, fail closed by raising `FileExistsError` (never mutate `legacy_real`).
+- Copy `legacy_real` files into `target_real` via `_copy_legacy_tree` (using `_write_atomic_bytes` for every file).
+- Apply overlay files and collect unified diffs via `diff_text = _apply_overlay_files(legacy_real, overlay_real, target_real, overlay_files)` (using `_write_atomic_bytes` for every file).
 - Verify every `(path, expected_hash)` in `cut_plan.preserve_hashes` matches SHA-256 of `target_real/<path>`. Set `preserve_verified = True` iff all match (raise or return `preserve_verified=False` on mismatch).
-- Return `PatchApplyResult(target_root=target_real, applied_files=overlay_files, preserve_verified=preserve_verified, diff_text="".join(diff_parts))`.
+- Return `PatchApplyResult(target_root=target_real, applied_files=overlay_files, preserve_verified=preserve_verified, diff_text=diff_text)`.
 
 ### `write_build_manifest(manifest_path: str, file_hashes: tuple[tuple[str, str], ...], baseline_fp: str) -> None`
 - Build canonical dict `{"baseline_fp": baseline_fp, "files": dict(sorted(file_hashes))}`.

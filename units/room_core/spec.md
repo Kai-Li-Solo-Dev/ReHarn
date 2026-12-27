@@ -17,9 +17,9 @@ Parse `reharn.toml` into host-only `HarnessConfig` (rejecting `TargetPolicy` key
 - Imports and uses `ALLOWED_API_KEY_ENVS` from `reharn.core.ir_core` (single shared constant).
 - Validates `ModelEndpoint.api_key_env` against `ALLOWED_API_KEY_ENVS`.
 - Rejects any key from `ALLOWED_API_KEY_ENVS` (`REHARN_*_API_KEY`) inside `RoomManifest.allowed_env` or `UnitContract.allowed_env` (fail-closed).
-- `submit_reconstruction_map` reads KP0 `public_inventory.json` from `room_artifacts` when checking `PublicSurfaceDiff` coverage.
+- `submit_reconstruction_map` requires BOTH KP0 `public_inventory.json` and `surface_baseline.json` in `room_artifacts` (missing or invalid JSON emits blocking `MAP_MISSING_PUBLIC_INVENTORY` or `MAP_MISSING_SURFACE_BASELINE`), verifies every legacy export/CLI script is either covered by `preserve`, mapped in `UnitContract.public_signatures`, or explicitly marked `INTENTIONAL_BREAK`, and cross-checks `surface_baseline.json` `unchecked_scope` against `RepoCutPlan` (emitting blocking `MAP_UNCHECKED_CUT_PATH` if any `reconstruct`/`adapt` path is unchecked).
 - `submit_unit_source` runs synchronous `Map-to-Env` AST, complexity, purity, and static env checks before accepting.
-- `submit_unit_design` runs synchronous `Map-to-Env` signature checks and blind test AST safety checks before accepting.
+- `submit_unit_design` runs synchronous `Map-to-Env` signature checks and blind test AST safety checks (passing `internal_modules` and `allowed_env` from `ctx.unit_contract`) and preserves `test_blind_py` in `payload_json`.
 - `list_repo_tree`, `read_repo_file`, and `run_unit_probe` emit `RoomEffect` descriptors.
 - Pure stdlib, zero I/O, zero `ast.IfExp`.
 

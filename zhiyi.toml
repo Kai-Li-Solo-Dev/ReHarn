@@ -2,7 +2,7 @@
 preset = "strict"
 schema_version = "1.0.0"
 default_lang = "python"
-target_src_root = "src"
+target_src_root = "reharn"
 
 [gates]
 complexity = "block"

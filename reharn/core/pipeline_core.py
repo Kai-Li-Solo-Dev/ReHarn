@@ -20,6 +20,25 @@ REGISTERED_COMMANDS: tuple[tuple[str, str, bool], ...] = (
 )
 
 VALID_FLAGS: tuple[str, ...] = ("--legacy-repo", "--target-repo", "--unit", "--lang")
+REQUIRED_STAGE_GATES: dict[str, tuple[str, ...]] = {
+    "KP0": ("zone_legacy",),
+    "KP1a": ("kp1a_map",),
+    "KP1b": ("human_attestation",),
+    "KP1c": ("cold_map_audit",),
+    "KP2a": ("unit_design",),
+    "KP2b": ("cold_unit_audit",),
+    "KP3": ("unit_build",),
+    "KP4": (
+        "preserve",
+        "manifest_policy",
+        "zone",
+        "public_surface",
+        "handoff",
+        "publish",
+        "cold_audit",
+    ),
+}
+_FORBIDDEN_SEGMENT_TOKENS: tuple[str, ...] = ("/", "\\", "..", "\x00")
 
 
 def _make_finding(code: str, pointer: str, message: str) -> Finding:
@@ -87,6 +106,94 @@ def parse_cli_args(
     return (cmd, tuple(sorted(flags.items())), flag_findings + req_findings)
 
 
+def _normalize_trust_root(trust_root: str) -> str:
+    if not trust_root or not trust_root.strip():
+        raise ValueError("trust_root must be non-empty")
+    if trust_root != trust_root.strip():
+        raise ValueError("trust_root must not have leading or trailing whitespace")
+    if "\x00" in trust_root:
+        raise ValueError("trust_root must not contain null bytes")
+    return trust_root.rstrip("/")
+
+
+def _validate_path_segment(value: str, label: str) -> str:
+    if not value or value != value.strip():
+        raise ValueError(f"{label} must be a non-empty trimmed path segment")
+    if value == ".":
+        raise ValueError(f"{label} must not be '.'")
+    for token in _FORBIDDEN_SEGMENT_TOKENS:
+        if token in value:
+            raise ValueError(f"{label} contains forbidden token: {token!r}")
+    return value
+
+
+def _base_workspace_entries(repo_dir: str) -> dict[str, str]:
+    return {
+        "build_manifest": f"{repo_dir}/metadata/.build_manifest.json",
+        "events_log": f"{repo_dir}/events.jsonl",
+        "kp0_scratch": f"{repo_dir}/kp0_scratch",
+        "overlay_dir": f"{repo_dir}/overlay",
+        "reconstruction_map": f"{repo_dir}/reconstruction_map.md",
+        "repo_dir": repo_dir,
+        "structure_map": f"{repo_dir}/structure_map.md",
+    }
+
+
+def _unit_workspace_entries(repo_dir: str, unit_id: str) -> dict[str, str]:
+    unit_dir = f"{repo_dir}/units/{unit_id}"
+    return {
+        "design_md": f"{unit_dir}/design.md",
+        "probe_scratch": f"{unit_dir}/probe_scratch",
+        "test_blind_py": f"{unit_dir}/test_blind.py",
+        "unit_dir": unit_dir,
+    }
+
+
+def resolve_workspace_layout(
+    trust_root: str,
+    repo_id: str,
+    unit_id: str | None,
+) -> tuple[tuple[str, str], ...]:
+    root = _normalize_trust_root(trust_root)
+    clean_repo = _validate_path_segment(repo_id, "repo_id")
+    repo_dir = f"{root}/{clean_repo}"
+    entries = _base_workspace_entries(repo_dir)
+    if unit_id is not None:
+        clean_unit = _validate_path_segment(unit_id, "unit_id")
+        entries.update(_unit_workspace_entries(repo_dir, clean_unit))
+    return tuple(sorted(entries.items()))
+
+
+def _collect_envelope_facts(
+    gate_envelopes: tuple[FactEnvelope, ...],
+) -> tuple[list[UncheckedItem], list[Finding]]:
+    unchecked: list[UncheckedItem] = []
+    findings: list[Finding] = []
+    for env in gate_envelopes:
+        unchecked.extend(env.unchecked_scope)
+        findings.extend(env.findings)
+    return (unchecked, findings)
+
+
+def _missing_stage_gate_findings(
+    stage: str,
+    gate_envelopes: tuple[FactEnvelope, ...],
+) -> tuple[Finding, ...]:
+    required = REQUIRED_STAGE_GATES.get(stage, ())
+    present = {env.source for env in gate_envelopes}
+    findings: list[Finding] = []
+    for gate_source in required:
+        if gate_source not in present:
+            findings.append(
+                _make_finding(
+                    "KP_MISSING_REQUIRED_GATE",
+                    f"{stage}:{gate_source}",
+                    f"Missing required gate {gate_source} for stage {stage}",
+                )
+            )
+    return tuple(findings)
+
+
 def evaluate_kp_transition(
     stage: str,
     gate_envelopes: tuple[FactEnvelope, ...],
@@ -94,11 +201,8 @@ def evaluate_kp_transition(
     if not gate_envelopes:
         empty_f = (_make_finding("KP_EMPTY_GATES", stage, "No gate envelopes provided"),)
         return seal_envelope("pipeline_core", "system", (stage,), (), empty_f)
-    unchecked: list[UncheckedItem] = []
-    findings: list[Finding] = []
-    for env in gate_envelopes:
-        unchecked.extend(env.unchecked_scope)
-        findings.extend(env.findings)
+    unchecked, findings = _collect_envelope_facts(gate_envelopes)
+    findings.extend(_missing_stage_gate_findings(stage, gate_envelopes))
     if resolve_exit_code(gate_envelopes) != 0 and not _has_blocking_finding(tuple(findings)):
         findings.append(_make_finding("KP_GATE_FAILED", stage, f"Gate failed for {stage}"))
     return seal_envelope("pipeline_core", "system", (stage,), tuple(unchecked), tuple(findings))

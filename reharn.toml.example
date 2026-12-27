@@ -1,0 +1,49 @@
+# ReHarn Host Configuration Template (API / Local OpenAI-Compatible Mode)
+# Copy to reharn.toml or pass via REHARN_CONFIG=/path/to/reharn.toml.
+# Host-only config: NEVER put TargetPolicy or [repo_cut] keys here (owned solely by structure_map.md).
+
+[harness]
+room_driver = "bwrap"           # bwrap | seatbelt | clean_dir
+network_mode = "offline"        # offline | online | allowlist
+# target_venv = "/path/to/target/.venv"
+# wheelhouse_dir = "/path/to/wheelhouse"
+max_audit_attempts = 3
+max_unit_roundtrips = 3
+max_seam_roundtrips = 2
+max_room_steps = 20
+http_timeout_sec = 60
+
+[[endpoints]]
+role = "restructure_agent"
+family = "google"
+endpoint = "https://your-openai-compatible-endpoint/v1/chat/completions"
+model = "gemini-neon"
+api_key_env = "REHARN_BUILDER_API_KEY"
+
+[[endpoints]]
+role = "overall_auditor"
+family = "anthropic"            # must differ from restructure_agent & code_builder family
+endpoint = "https://your-openai-compatible-endpoint/v1/chat/completions"
+model = "claude-opus"
+api_key_env = "REHARN_AUDITOR_API_KEY"
+
+[[endpoints]]
+role = "architect"
+family = "google"
+endpoint = "https://your-openai-compatible-endpoint/v1/chat/completions"
+model = "gemini-neon"
+api_key_env = "REHARN_BUILDER_API_KEY"
+
+[[endpoints]]
+role = "cold_auditor"
+family = "anthropic"            # must differ from architect family
+endpoint = "https://your-openai-compatible-endpoint/v1/chat/completions"
+model = "claude-sonnet"
+api_key_env = "REHARN_AUDITOR_API_KEY"
+
+[[endpoints]]
+role = "code_builder"
+family = "google"
+endpoint = "https://your-openai-compatible-endpoint/v1/chat/completions"
+model = "gemini-helium"
+api_key_env = "REHARN_BUILDER_API_KEY"

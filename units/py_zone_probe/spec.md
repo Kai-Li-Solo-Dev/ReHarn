@@ -15,11 +15,12 @@
 Python Zone + `pytest`/`unittest` adapter: discover legacy surface tests, build FD-3 nonce-verified Zone `pytest`/`unittest` invocations recording ordered `caller -> callee` `ExecutionChain`s and internal-module `MOCK_CUT` only, parse FD-3 traces + `fault_origin`, and build KP4 clean-install wheel smoke + publish steps.
 
 ## Invariants
-1. Zone records ordered `caller -> callee` `ExecutionChain`s and checks `MOCK_CUT` strictly on `cut_modules` (code-under-test modules).
-2. `probe_nonce` is CSPRNG-generated per run (`secrets.token_hex`); missing, empty, malformed, or nonce-mismatched FD-3 traces always yield `fault_origin="environment_error"` (never falling back to `exit_code == 0`).
-3. FD-3 trace carries only opaque pass/fail counts, categories, `fault_origin`, `chains`, `hit_spots`, and `internal_mock` (never raw hidden test source).
-4. Selects `<target_venv>/bin/python` when `target_venv` is configured; otherwise `python3`.
-5. Pure stdlib Python `>=3.11`, zero I/O, zero `ast.IfExp`, every function `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
+1. Zone supports real `pytest` suites (with `src/` layout on `sys.path`) and falls back cleanly to `unittest` when `pytest` is unavailable.
+2. Zone records ordered `caller -> callee` `ExecutionChain`s and checks `MOCK_CUT` strictly on `cut_modules` (code-under-test modules).
+3. `probe_nonce` is CSPRNG-generated per run (`secrets.token_hex`); missing, empty, malformed, or nonce-mismatched FD-3 traces always yield `fault_origin="environment_error"` (never falling back to `exit_code == 0`).
+4. FD-3 trace carries only opaque pass/fail counts, categories, `fault_origin`, `chains`, `hit_spots`, and `internal_mock` (never raw hidden test source).
+5. Selects `<target_venv>/bin/python` when `target_venv` is configured; otherwise `python3`; KP4 publish steps run a real wheel build + isolated smoke import check.
+6. Pure stdlib Python `>=3.11`, zero I/O, zero `ast.IfExp`, every function `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
 
 ## Public Signatures (verbatim from `structure_map.md`)
 ```python

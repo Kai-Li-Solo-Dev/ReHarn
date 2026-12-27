@@ -25,9 +25,17 @@
      - `"REHARN_AUDITOR_API_KEY"` -> `os.environ.get("REHARN_AUDITOR_API_KEY", "")`
      - `"REHARN_API_KEY"` -> `os.environ.get("REHARN_API_KEY", "")`
      - else -> raise `ValueError("api_key_env not in static allowlist")`
-4. `_build_tool_def(fn_name: str, schema_json: str) -> dict[str, object]`:
-   - Parse `params = json.loads(schema_json)`.
-   - Fetch description from `get_fn_spec(fn_name).description` (call `get_fn_spec(fn_name)` directly; if it raises `ValueError`, use `fn_name`).
+4. `_resolve_fn_description(fn_name: str) -> str`:
+   - Try `return get_fn_spec(fn_name).description`.
+   - On `ValueError`, return `fn_name`.
+5. `_build_tool_def(fn_name: str, schema_json: str) -> dict[str, object]`:
+   - Parse `parsed = json.loads(schema_json)`.
+   - Initialize `description = ""` and `params = parsed`.
+   - If `isinstance(parsed, dict)` and `isinstance(parsed.get("parameters"), dict)` (wrapped schema such as `{"name", "description", "parameters"}` produced by `role_contract_core.render_role_fn_schemas`):
+     - Unwrap `params = parsed["parameters"]`.
+     - Extract `raw_desc = parsed.get("description")`; if `isinstance(raw_desc, str)`, set `description = raw_desc`.
+   - If `not description`:
+     - Set `description = _resolve_fn_description(fn_name)`.
    - Return:
      ```python
      {
@@ -39,23 +47,30 @@
          },
      }
      ```
-5. `_build_payload(endpoint: ModelEndpoint, messages_json: str, fn_schemas: tuple[tuple[str, str], ...]) -> bytes`:
+6. `_build_payload(endpoint: ModelEndpoint, messages_json: str, fn_schemas: tuple[tuple[str, str], ...]) -> bytes`:
    - Parse `messages = json.loads(messages_json)` (preserves existing `assistant.tool_calls` and per-call `{"role": "tool", "tool_call_id": ..., "content": ...}` entries verbatim).
    - Build `tools = [_build_tool_def(name, schema) for name, schema in fn_schemas]`.
    - Construct `{"model": endpoint.model, "messages": messages}` and add `"tools": tools` when non-empty.
    - Return UTF-8 encoded JSON bytes.
-6. `_parse_tool_calls(raw_calls: list[object]) -> tuple[SystemFnCall, ...]`:
+7. `_parse_tool_calls(raw_calls: list[object]) -> tuple[SystemFnCall, ...]`:
    - For each call dict:
      - Extract `call_id = str(entry.get("id", ""))`.
      - Extract `fn = entry.get("function", {})`.
      - Extract `fn_name = str(fn.get("name", ""))`.
-     - Extract `args = fn.get("arguments", "{}")`. If `args` is already a dict, serialize with `json.dumps(args)`; otherwise `str(args)`.
+     - Extract `args = fn.get("arguments", "{}")`. If `isinstance(args, dict)`, serialize with `json.dumps(args)`; otherwise `str(args)`.
      - Emit `SystemFnCall(call_id=call_id, fn_name=fn_name, stage="", role="", unit_id=None, args_json=args_str)`.
+8. `_parse_response(status: int, raw_body: bytes) -> tuple[int, str, tuple[SystemFnCall, ...]]`:
+   - Parse `data = json.loads(raw_body.decode("utf-8"))`.
+   - Read `choices = data.get("choices", [])`; if empty, return `(status, "", ())`.
+   - Read `msg = choices[0].get("message", {})`.
+   - Extract `content = str(msg.get("content") or "")`.
+   - Parse `tool_calls = _parse_tool_calls(msg.get("tool_calls") or [])`.
+   - Return `(status, content, tool_calls)`.
 
 ## Function Specification
 
 ### `dispatch_room_turn(endpoint: ModelEndpoint, peer_family: str | None, messages_json: str, fn_schemas: tuple[tuple[str, str], ...], timeout_sec: int) -> tuple[int, str, tuple[SystemFnCall, ...]]`
-- If `peer_family is not None` and `peer_family != ""`:
+- If `peer_family`:
   - Call `ok, msg = verify_cross_model_diversity(endpoint.family, peer_family)`.
   - If not `ok`, raise `ValueError(msg)`.
 - Call `_validate_endpoint_url(endpoint.endpoint)`.
@@ -64,8 +79,4 @@
 - Build `urllib.request.Request(endpoint.endpoint, data=body, method="POST", headers={"Content-Type": "application/json", ...})` adding `Authorization: Bearer <api_key>` if `api_key` is non-empty.
 - Open strictly with `urllib.request.build_opener(_NoRedirectHandler())` and `timeout=timeout_sec`.
 - On `urllib.error.HTTPError` return `(err.code, err.read().decode("utf-8", errors="replace"), ())`.
-- On HTTP 200 JSON response:
-  - Read `choices[0].message`.
-  - Extract `content = str(msg.get("content") or "")`.
-  - Parse `tool_calls = _parse_tool_calls(msg.get("tool_calls") or [])`.
-  - Return `(status, content, tool_calls)`.
+- On HTTP response return `_parse_response(int(resp.status), resp.read())`.

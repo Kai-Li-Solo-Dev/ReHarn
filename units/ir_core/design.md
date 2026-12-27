@@ -40,7 +40,8 @@ Define all 46 records verbatim with the exact field names and types from `struct
 10. `SurfaceEntry(surface_id: str, kind: str, entrypoint: str, description: str, keep_verdict: str)`
 11. `PublicSurfaceInventory(exports: tuple[str, ...], signatures: tuple[tuple[str, str], ...], cli_scripts: tuple[tuple[str, str], ...], env_keys: tuple[str, ...])`
 12. `PublicSurfaceDiff(removed_exports: tuple[str, ...], changed_signatures: tuple[tuple[str, str, str], ...], removed_cli_scripts: tuple[str, ...], removed_env_keys: tuple[str, ...])`
-13. `SurfaceBaseline(legacy_fp: str, surfaces: tuple[SurfaceEntry, ...], surface_tests_fp: str, public_inventory: PublicSurfaceInventory, live_files: tuple[str, ...], baseline_fp: str)`
+13. `SurfaceBaseline(legacy_fp: str, surfaces: tuple[SurfaceEntry, ...], surface_tests_fp: str, public_inventory: PublicSurfaceInventory, live_files: tuple[str, ...], baseline_fp: str, unchecked_scope: tuple[UncheckedItem, ...] = ())`
+    - `unchecked_scope` defaults to `()` for backward compatibility with 6-argument callers and stores immutable `UncheckedItem` entries (repo-relative path in `item`, reason in `reason`).
 14. `UnitContract(unit_id: str, order: int, file: str, zone: str, cut_scope: str, depends_on: tuple[str, ...], allowed_env: tuple[str, ...], allowed_meta_imports: tuple[str, ...], responsibility: str, invariants: tuple[str, ...], max_cc: int, max_nesting: int, max_lines: int, public_signatures: tuple[str, ...])`
 15. `SignatureIR(unit_id: str, symbol: str, param_types: tuple[str, ...], return_type: str)`
 16. `UnitSlice(unit_contract: UnitContract, upstream_signatures: tuple[str, ...], ir_definitions: tuple[str, ...], target_surfaces: tuple[SurfaceEntry, ...], slice_fp: str)`
@@ -107,15 +108,21 @@ Register all 46 classes in `IR_RECORD_TYPES: tuple[type, ...]`.
   - Recursively inspect every field value via `_check_immutable_value(path: str, value: object) -> tuple[str, ...]`.
   - Reject `list`, `dict`, `set`, `bytearray` with `"mutable_container:<path>:<type>"`.
   - Reject `callable(value)` with `"callable_value:<path>"`.
-  - For `tuple`, recurse into each element with `<path>[<i>]`.
-  - For nested dataclass instances, verify `dataclasses.is_dataclass(value)` and `not isinstance(value, type)` and recurse into fields.
-  - Also verify dataclass params have `frozen=True` via `_is_frozen_dataclass(record)`.
+  - For `tuple`, recurse into each element via `_check_tuple_items(path, value)` with `<path>[<i>]`.
+  - For nested dataclass instances, verify `dataclasses.is_dataclass(value)`, `not isinstance(value, type)`, and `_is_frozen_dataclass(value)` (emitting `"unfrozen_dataclass:<path>:<type>"` if unfrozen), then recurse into fields.
+  - Also verify top-level dataclass params have `frozen=True` via `_is_frozen_dataclass(record)`.
+  - When `isinstance(record, SurfaceBaseline)`, also call `_check_surface_baseline_unchecked(record)`:
+    - Verify `isinstance(record.unchecked_scope, tuple)`; if not, emit `"invalid_field_type:SurfaceBaseline.unchecked_scope:expected_tuple"`.
+    - For each element at index `i`, verify `isinstance(item, UncheckedItem)`; if not, emit `"invalid_item_type:SurfaceBaseline.unchecked_scope[<i>]:expected_UncheckedItem"`.
+    - Each `UncheckedItem` element's fields (`item`, `reason`) are deeply validated for immutability and non-callability by `_check_dataclass_fields` -> `_check_immutable_value`.
 - Every function stays strictly within `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
 
 ## Helper Decomposition
 - `_is_frozen_dataclass(obj: object) -> bool`
 - `_check_immutable_value(path: str, value: object) -> tuple[str, ...]`
+- `_check_tuple_items(path: str, items: tuple[object, ...]) -> tuple[str, ...]`
 - `_check_dataclass_fields(path: str, obj: object) -> tuple[str, ...]`
+- `_check_surface_baseline_unchecked(record: SurfaceBaseline) -> tuple[str, ...]`
 - `_serialize_ir_value(value: object) -> object`
 - `_envelope_has_blocking(env: FactEnvelope) -> bool`
 - `_has_blocking_finding(findings: tuple[Finding, ...]) -> bool`

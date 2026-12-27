@@ -18,8 +18,9 @@ Single Clean-Room execution engine for all 5 AI roles and sandbox probes/publish
 ## Invariants
 
 1. Calls `filter_role_artifacts` before staging or dispatching `room_artifacts`.
-2. Never forwards raw probe stdout/stderr or `test_blind.py` into `code_builder` `SystemFnResult` or `messages_json`; preserves `assistant.tool_calls` and per-call `{"role": "tool", "tool_call_id": ..., "content": ...}` messages in the conversation transcript.
-3. Returns full `ProbeTrace` and `ChainLock` separately to the orchestrator for automated `architect` bounce-back.
+2. Stages submitted candidate unit source and hidden `test_blind.py` into probe scratch before `run_unit_probe`, builds a real `SpotTable` via `adapter.parse_and_map`, and mounts `probe_ctx.ro_mounts` + `target_venv` for `bwrap`.
+3. Never forwards raw probe stdout/stderr or `test_blind.py` into `code_builder` `SystemFnResult` or `messages_json`; preserves `assistant.tool_calls` and per-call `{"role": "tool", "tool_call_id": ..., "content": ...}` messages in the conversation transcript.
+4. Returns `ProbeTrace` and orchestrator-only `raw_test_summary` (in the 4th `str` return when `probe_ctx` is set, else `last_text`) separately so `stage_unit_verify` can compute `ChainLock` via `zone_chain_core.seal_chain_lock` and build `UnitDiagnosisPackage` for `architect` bounce-back.
 
 ## `public_signatures` (verbatim from `structure_map.md`)
 

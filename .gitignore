@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.zhiyi/
+benchmarks/repos/
+benchmarks/.venvs/
+benchmarks/.runs/
+benchmarks/.kp0_*/

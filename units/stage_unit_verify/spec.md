@@ -17,9 +17,10 @@ Orchestrate the automated 3-role `.py` unit loop (KP2a `architect` -> KP2b `Map-
 
 ## Invariants
 
-1. KP2a passes the full `UnitSlice` (contract, upstream signatures, IR definitions, target surfaces) to `architect` and extracts validated `submit_unit_design` payloads (never raw `last_text`).
-2. KP3 requires sealed upstream units, verified KP2b receipt, `Map-to-Env` pass, AND passing `run_unit_probe` (`0` failed blind tests, `0 DARK`, `0 MOCK_CUT`) before sealing into staged overlay; on failure or `blind_test_bug`, bounces a `UnitDiagnosisPackage` back to `architect` -> `cold_auditor` -> fresh blind `code_builder` up to `max_unit_roundtrips`.
-3. KP4 requires BOTH System Gate (Surface Tests + Zone + `Map-to-Env` + `preserve` hashes) AND Cold Overall Auditor (`KP4_patch_security`) PASS.
+1. Uses `pipeline_core.resolve_workspace_layout` for all unit/overlay/manifest paths (keeping `.build_manifest.json` outside `overlay/`).
+2. KP2a passes the full `UnitSlice` (contract, upstream signatures, IR definitions, target surfaces) to `architect` and persists non-empty `test_blind.py` from `submit_unit_design` payload (never raw `last_text`).
+3. KP3 requires sealed upstream units, verified KP2b receipt, `Map-to-Env` pass, AND passing `run_unit_probe` (`0` failed blind tests, `0 DARK`, `0 MOCK_CUT`) before sealing into staged overlay; on `bounce_architect`, builds `UnitDiagnosisPackage` and re-runs `architect` -> `cold_auditor` -> fresh blind `code_builder` up to `max_unit_roundtrips`.
+4. KP4 requires ALL 7 required gates (`preserve`, `manifest_policy`, `zone`, `public_surface`, `handoff`, `publish`, `cold_audit`) verified through `pipeline_core.evaluate_kp_transition("KP4", ...)`; `manifest_policy` verifies `.build_manifest.json`, static env/policy, and emits blocking `KP4_UNCHECKED_CUT_PATH` if any `reconstruct`/`adapt` file in `target_root` is unanalyzable/unchecked.
 
 ## `public_signatures` (verbatim from `structure_map.md`)
 

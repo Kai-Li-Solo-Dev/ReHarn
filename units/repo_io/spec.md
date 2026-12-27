@@ -18,8 +18,9 @@ Manage dual-tree file I/O: read-only `legacy_root` snapshots and bounded denylis
 ## Invariants
 
 1. Never mutates `legacy_root` under any code path; `apply_overlay_as_patch` verifies `realpath` disjointness of `legacy_root`, `overlay_root`, and `target_root`, rejects symlink escapes in `overlay_root` (and out-of-tree symlinks in `legacy_root`), and writes only paths classified as `adapt` or `reconstruct` in `cut_plan`.
-2. All writes use atomic temp-file + `fsync` + `os.replace`.
-3. `list_repo_tree_bounded` and `read_repo_file_bounded` enforce denylist (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `.git/**`, `.reharn/**`, `**/test_blind.py`, `**/decisions.json`), symlink-escape rejection, and hard entry/byte caps.
+2. `read_repo_snapshot` skips `.git`, `.venv`, `venv`, `__pycache__`, `build`, `dist`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.reharn`, and `node_modules`.
+3. All writes use atomic temp-file + `fsync` + `os.replace`.
+4. `list_repo_tree_bounded` and `read_repo_file_bounded` enforce denylist (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `.git/**`, `.reharn/**`, `**/test_blind.py`, `**/decisions.json`), symlink-escape rejection, and hard entry/byte caps.
 
 ## `public_signatures` (verbatim from `structure_map.md`)
 

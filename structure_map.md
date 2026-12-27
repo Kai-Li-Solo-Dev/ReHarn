@@ -1,6 +1,31 @@
-# ReHarn `0.4.0` Structure Map — Surgical Reconstruction Architecture
+# ReHarn `0.4.1` Structure Map — Surgical Reconstruction Architecture
 
-## Usage & Scope (`0.3.0` -> `0.4.0` Architectural Reset)
+## Architecture Synthesis (FCIS + Sans-I/O Gate Contracts + Single Layout)
+
+- **Primary Pattern**: Functional Core, Imperative Shell (FCIS) + Ports & Adapters (3-Layer / 5-Tier Strict DAG, 21 units).
+- **Borrowed Minor Patterns**:
+  1. **Sans-I/O Required Gate Set (`pipeline_core`)**: Core owns `REQUIRED_STAGE_GATES` (matched against `FactEnvelope.source`) for every canonical KP stage:
+     - `KP0`: `("zone_legacy",)`
+     - `KP1a`: `("kp1a_map",)`
+     - `KP1b`: `("human_attestation",)`
+     - `KP1c`: `("cold_map_audit",)`
+     - `KP2a`: `("unit_design",)`
+     - `KP2b`: `("cold_unit_audit",)`
+     - `KP3`: `("unit_build",)`
+     - `KP4`: `("preserve", "manifest_policy", "zone", "public_surface", "handoff", "publish", "cold_audit")`
+     `evaluate_kp_transition(stage, gate_envelopes)` fails closed if any envelope has blocking findings, non-empty `unchecked_scope`, or omits any required `source` for `stage`.
+  2. **Single `WorkspaceLayout` Contract (`pipeline_core`)**: Core computes all stage/orchestrator paths under `<trust_root>/<repo_id>` (single canonical root; no separate `overlays/` tree; `trust_store_io` exclusively owns privileged state files `surface_baseline.json`, `approved_map_root.json`, `pipeline_state.json`, and `receipts/`):
+     - Always returned (sorted key-value pairs): `build_manifest` (`<trust_root>/<repo_id>/metadata/.build_manifest.json`, outside `overlay/`), `events_log` (`<trust_root>/<repo_id>/events.jsonl`), `kp0_scratch` (`<trust_root>/<repo_id>/kp0_scratch`), `overlay_dir` (`<trust_root>/<repo_id>/overlay`), `reconstruction_map` (`<trust_root>/<repo_id>/reconstruction_map.md`), `repo_dir` (`<trust_root>/<repo_id>`), `structure_map` (`<trust_root>/<repo_id>/structure_map.md`).
+     - When `unit_id` is provided, also returns: `design_md` (`<trust_root>/<repo_id>/units/<unit_id>/design.md`), `probe_scratch` (`<trust_root>/<repo_id>/units/<unit_id>/probe_scratch`), `test_blind_py` (`<trust_root>/<repo_id>/units/<unit_id>/test_blind.py`), `unit_dir` (`<trust_root>/<repo_id>/units/<unit_id>`).
+  3. **Explicit Handoff Chain (Agent -> Agent -> Human)**:
+     - `KP0 (System)` -> `restructure_agent (KP1a)`: `SurfaceBaseline` (carrying `unchecked_scope: tuple[UncheckedItem, ...]` where each `UncheckedItem.item` is a repo-relative path, hashed into `baseline_fp` and NOT placed into KP0's `zone_legacy` `FactEnvelope.unchecked_scope`, disclosed to KP1b human and KP1c auditor) + read-only `legacy_root` -> `reconstruction_map.md` (`room_core` requires BOTH `public_inventory.json` and `surface_baseline.json` in `room_artifacts`—missing/malformed fails closed with `MAP_MISSING_PUBLIC_INVENTORY` / `MAP_MISSING_SURFACE_BASELINE`—verifies every legacy export/CLI script is `preserve`-covered, mapped to `UnitContract.public_signatures`, or marked `INTENTIONAL_BREAK`, and cross-checks `surface_baseline.json` `unchecked_scope` against `RepoCutPlan`, failing closed with `MAP_UNCHECKED_CUT_PATH` if any `reconstruct`/`adapt` path is unchecked).
+     - `restructure_agent (KP1a)` -> `Human (KP1b)` -> `overall_auditor (KP1c)`: TTY `APPROVE` -> `structure_map.md` -> cold `AuditReport`.
+     - `System (UnitSlice)` -> `architect (KP2a)` -> `cold_auditor (KP2b)`: `design.md` + `test_blind.py` (preserved in `submit_unit_design` payload_json) -> cold `AuditReport`.
+     - `architect + cold_auditor` -> blind `code_builder (KP3)`: `builder_projection.json` only -> whole-unit `.py` staged to `probe_scratch` (merged with read-only legacy/overlay) + probed with real `SpotTable` & `bwrap` mounts (`target_venv` + resolved base Python prefix); `run_clean_room_session` returns `(FactEnvelope, results, ProbeTrace | None, raw_test_summary_or_last_text)` and `stage_unit_verify` computes `ChainLock` via `zone_chain_core.seal_chain_lock` and bounces `UnitDiagnosisPackage` back to `architect` -> `cold_auditor` -> fresh `code_builder`.
+     - `Sealed Overlay (KP4)` -> `overall_auditor (KP4)` -> `Human (target_root)`: apply clean overlay patch (with `.build_manifest.json` outside `overlay/`) + all 7 required KP4 gates (`preserve`, `manifest_policy`, `zone`, `public_surface`, `handoff`, `publish`, `cold_audit`) -> clean `target_root` + receipts.
+- **Bug-Localization Rule**: Missing gate / transition / layout / schema mismatch -> `core/`; `pytest`/`bwrap`/wheel execution -> `adapters/`; file/HTTP/subprocess execution -> `units/`.
+
+## Usage & Scope (`0.3.0` -> `0.4.1` Architectural Reset)
 
 - **Job**: Reconstruct arbitrary open-source repositories or your own software systems **surgically and fail-closed**—preserving what the original repo performs for community users (`PRESERVE_UPFRONT` + minimal `ADAPT_UPFRONT`) while cutting out and rebuilding only the necessary internal cores and **total security backbones** (`RECONSTRUCT_BACKBONE`), powered by **Map-to-Env** and **Zone + `pytest`/`unittest`**.
 - **Core Architectural Shift (`0.3.0` -> `0.4.0`)**:
@@ -16,7 +41,7 @@
   - **Harness Floor (Always-On, Non-Overridable)**: fail-closed `FactEnvelope`, read-only `legacy_root`, OS env scrubbing + `deny_home`, no raw `bash`/`shell`/`write_file`/`edit_file` for AI, 100% blind `test_blind.py` for `code_builder`, blind `decisions.json` for cold auditors, cross-model diversity (`builder_family != auditor_family`), `0 DARK` / `0 MOCK_CUT` on reconstructed backbone.
   - **Target Repo Profile (`[target_policy]` + `[repo_cut]` — Single Owner: `structure_map.md`)**: `lang`, `stdlib_only`, `forbid_inline_branch`, complexity ceilings, `allowed_third_party`, `require_load_purity`, and the explicit `preserve`/`adapt`/`reconstruct` cut. Never duplicated in `reharn.toml`.
   - **Host/Runtime Config (`HarnessConfig` — Single Owner: `reharn.toml`)**: model endpoints (static allowlist `REHARN_BUILDER_API_KEY` / `REHARN_AUDITOR_API_KEY` / `REHARN_API_KEY`), `room_driver`, `target_venv`, `wheelhouse_dir`, `network_mode`/`network_allowlist`, `max_audit_attempts`, `max_unit_roundtrips`, `max_seam_roundtrips`, `max_room_steps`, `max_repo_read_bytes`, `http_timeout_sec`.
-- **Scope Note (`0.4.0`)**: Ships the `python` `LanguageAdapter` first (supporting real open-source repos with `target_venv` and `pytest`/`unittest`); `core/` and `units/` remain language-neutral so `rust`/`typescript`/`go` adapters plug into `adapter_registry`.
+- **Scope Note (`0.4.1`)**: Ships the `python` `LanguageAdapter` first (supporting real open-source repos with `target_venv` and `pytest`/`unittest`); `core/` and `units/` remain language-neutral so `rust`/`typescript`/`go` adapters plug into `adapter_registry`.
 
 ## Target Structure
 
@@ -42,7 +67,7 @@
 2. **KP2b (`cold_auditor`)**: Cold, cross-family auditor reviews `design.md` + `test_blind.py` for semantic and adversarial edge-case quality and submits `AuditReport` via `submit_audit_report`. System verifies citations/fingerprints and seals the KP2b receipt in Trust Store (retrying KP2a up to `max_audit_attempts` or emitting a `HumanCard`).
 3. **KP3 (`code_builder` — 100% Blind)**: Receives only `builder_projection.json` (`design.md` + upstream signatures; `test_blind.py` is stripped by `filter_role_artifacts`). Submits whole unit source via `submit_unit_source` (synchronously gated by `Map-to-Env`) and runs `run_unit_probe`. `room_runner` executes `test_blind.py` inside `SandboxDriver` with OS env scrubbed strictly to `unit.allowed_env` + minimal `PATH`, capturing ordered `Zone` chains over FD-3 and returning **only opaque counts + `dark_spots` + `mock_cut`**.
 4. **Automated Bounce to `architect` on Failure**: If `code_builder` exhausts its room steps without passing (or if `Zone` detects a test-code crash inside `test_blind.py`), System packages a `UnitDiagnosisPackage` (`Map-to-Env` findings + `Zone` chains + full `pytest`/`unittest` output) and routes it back to `architect` -> `Map-to-Env` + `cold_auditor` -> fresh blind `code_builder` (`cold_auditor` explicitly checks that `design.md` does not leak verbatim failing assertions or raw probe output; up to `max_unit_roundtrips`, else `HumanCard`).
-5. **Overlay Seal**: On passing `Map-to-Env` + `run_unit_probe`, System atomically writes the unit into the **staged overlay** under `$XDG_STATE_HOME/reharn/overlays/<repo_id>/<unit.file>` (verified outside `legacy_root`), updates `.build_manifest.json`, and seals the unit in Trust Store.
+5. **Overlay Seal**: On passing `Map-to-Env` + `run_unit_probe`, System atomically writes the unit into the **staged overlay** at `layout["overlay_dir"]/<unit.file>` (`<trust_root>/<repo_id>/overlay/<unit.file>`, verified outside `legacy_root`), updates `layout["build_manifest"]` (`<trust_root>/<repo_id>/metadata/.build_manifest.json`, outside `overlay/`), and seals the unit in Trust Store.
 
 #### Dry-Run C: `KP4` (Apply Overlay Patch -> System Gate -> Cold Overall Auditor)
 1. **Apply Patch**: `stage_unit_verify.run_verify_system` creates a fresh copy of read-only `legacy_root` -> `target_root`, applies the sealed replacement overlay (`reconstruct` + `adapt` units), and hash-verifies every `preserve` file against `legacy_root`.
@@ -53,7 +78,7 @@
 
 ```toml
 [map_meta]
-version = "0.4.0"
+version = "0.4.1"
 scenarios_sha256 = ""
 
 [target_policy]
@@ -97,7 +122,7 @@ RepoCutPlan = "entries:tuple[RepoCutEntry,...], preserve_hashes:tuple[tuple[str,
 SurfaceEntry = "surface_id:str, kind:str, entrypoint:str, description:str, keep_verdict:str"
 PublicSurfaceInventory = "exports:tuple[str,...], signatures:tuple[tuple[str,str],...], cli_scripts:tuple[tuple[str,str],...], env_keys:tuple[str,...]"
 PublicSurfaceDiff = "removed_exports:tuple[str,...], changed_signatures:tuple[tuple[str,str,str],...], removed_cli_scripts:tuple[str,...], removed_env_keys:tuple[str,...]"
-SurfaceBaseline = "legacy_fp:str, surfaces:tuple[SurfaceEntry,...], surface_tests_fp:str, public_inventory:PublicSurfaceInventory, live_files:tuple[str,...], baseline_fp:str"
+SurfaceBaseline = "legacy_fp:str, surfaces:tuple[SurfaceEntry,...], surface_tests_fp:str, public_inventory:PublicSurfaceInventory, live_files:tuple[str,...], baseline_fp:str, unchecked_scope:tuple[UncheckedItem,...]"
 UnitContract = "unit_id:str, order:int, file:str, zone:str, cut_scope:str, depends_on:tuple[str,...], allowed_env:tuple[str,...], allowed_meta_imports:tuple[str,...], responsibility:str, invariants:tuple[str,...], max_cc:int, max_nesting:int, max_lines:int, public_signatures:tuple[str,...]"
 SignatureIR = "unit_id:str, symbol:str, param_types:tuple[str,...], return_type:str"
 UnitSlice = "unit_contract:UnitContract, upstream_signatures:tuple[str,...], ir_definitions:tuple[str,...], target_surfaces:tuple[SurfaceEntry,...], slice_fp:str"
@@ -386,14 +411,14 @@ cut_scope = "reconstruct"
 depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "map_to_env_core", "verify_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Parse reharn.toml into host-only HarnessConfig (rejecting TargetPolicy keys), mint and validate RoomManifest admission contracts (carrying unit.allowed_env for OS scrubbing), and run zero-I/O SystemFnCall dispatch with synchronous Map-to-Env validation on submit_* and RoomEffect emission for I/O."
+responsibility = "Parse reharn.toml into host-only HarnessConfig (rejecting TargetPolicy keys), mint and validate RoomManifest admission contracts (carrying unit.allowed_env for OS scrubbing), and run zero-I/O SystemFnCall dispatch with synchronous Map-to-Env validation on submit_* (preserving test_blind_py in submit_unit_design payload and validating PublicSurfaceDiff on submit_reconstruction_map) and RoomEffect emission for I/O."
 invariants = [
   "Rejects any TargetPolicy key in reharn.toml",
   "Validates ModelEndpoint.api_key_env against allowed_api_key_envs",
   "Rejects any key from allowed_api_key_envs (REHARN_*_API_KEY) inside RoomManifest.allowed_env or UnitContract.allowed_env (fail-closed)",
-  "submit_reconstruction_map reads KP0 public_inventory.json from room_artifacts when checking PublicSurfaceDiff coverage",
+  "submit_reconstruction_map requires BOTH KP0 public_inventory.json and surface_baseline.json in room_artifacts (missing or invalid JSON emits blocking MAP_MISSING_PUBLIC_INVENTORY or MAP_MISSING_SURFACE_BASELINE), verifies every legacy export/CLI script is either covered by preserve, mapped in UnitContract.public_signatures, or explicitly marked INTENTIONAL_BREAK, and cross-checks surface_baseline.json unchecked_scope (repo-relative item paths) against RepoCutPlan, emitting blocking MAP_UNCHECKED_CUT_PATH if any reconstruct/adapt path is unchecked",
   "submit_unit_source runs synchronous Map-to-Env AST, complexity, purity, and static env checks before accepting",
-  "submit_unit_design runs synchronous Map-to-Env signature checks and blind test AST safety checks before accepting",
+  "submit_unit_design runs synchronous Map-to-Env signature checks and blind test AST safety checks (passing unit internal_modules and allowed_env) and preserves test_blind_py in payload_json",
   "list_repo_tree, read_repo_file, and run_unit_probe emit RoomEffect descriptors",
 ]
 max_cc = 6
@@ -415,9 +440,10 @@ cut_scope = "reconstruct"
 depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Parse/validate CLI commands (--legacy-repo, --target-repo, --unit, --lang), evaluate fail-closed KP transitions, route KP2b cold-audit outcomes, route KP3 -> architect 3-role unit bounce-backs, verify KP3 audit seals, and plan bounded KP4 seam roundtrips."
+responsibility = "Parse/validate CLI commands (--legacy-repo, --target-repo, --unit, --lang), compute canonical WorkspaceLayout paths (keeping .build_manifest.json outside overlay/), enforce REQUIRED_STAGE_GATES in fail-closed KP transitions, route KP2b cold-audit outcomes, route KP3 -> architect 3-role unit bounce-backs, verify KP3 audit seals, and plan bounded KP4 seam roundtrips."
 invariants = [
-  "Fail-closed transition if any upstream FactEnvelope contains findings or unchecked_scope",
+  "Fail-closed transition if any upstream FactEnvelope contains findings, unchecked_scope, or omits any gate required by REQUIRED_STAGE_GATES for canonical stages (KP0..KP4)",
+  "resolve_workspace_layout is the single pure path contract for trust_root/repo_id directories and keeps build_manifest outside overlay_dir",
   "Routes blind_test_bug or exhausted KP3 builder failures back to architect up to max_unit_roundtrips before HumanCard escalation",
 ]
 max_cc = 6
@@ -426,6 +452,7 @@ max_lines = 25
 public_signatures = [
   "def list_registered_commands() -> tuple[tuple[str, str, bool], ...]:",
   "def parse_cli_args(argv: tuple[str, ...]) -> tuple[str, tuple[tuple[str, str], ...], tuple[Finding, ...]]:",
+  "def resolve_workspace_layout(trust_root: str, repo_id: str, unit_id: str | None) -> tuple[tuple[str, str], ...]:",
   "def evaluate_kp_transition(stage: str, gate_envelopes: tuple[FactEnvelope, ...]) -> FactEnvelope:",
   "def route_cold_audit_outcome(report: AuditReport, attempt: int, max_attempts: int) -> tuple[str, str]:",
   "def route_unit_loop_outcome(probe_passed: bool, fault_origin: str, roundtrip: int, max_roundtrips: int) -> tuple[str, str]:",
@@ -448,7 +475,7 @@ allowed_env = []
 allowed_meta_imports = []
 responsibility = "Python Map-to-Env static adapter: tolerant legacy AST observation, PublicSurfaceInventory extraction (exports, signatures/defaults, CLI scripts, env keys), TargetPolicy-gated AST checks, LinkGraph/SignatureIR/static EnvSignal extraction, and blind test AST safety validation."
 invariants = [
-  "observe_legacy tolerates dynamic/untyped legacy Python and reports unanalyzable spots as UncheckedItem",
+  "observe_legacy tolerates dynamic/untyped legacy Python and reports unanalyzable files as UncheckedItem(item=<repo_rel_path>, reason=...) for SurfaceBaseline disclosure (enforced fail-closed on reconstruct/adapt paths by room_core at KP1a and stage_unit_verify manifest_policy at KP4)",
   "validate_blind_test_ast rejects FD-3/sys.settrace tampering, eval/exec, undeclared env reads, and internal mocks",
   "Flags os.getenv, os.environ, os.environ.get, os.environb, os.getenvb, os.environ.copy, and from-os imports, marking computed keys is_dynamic=True",
 ]
@@ -475,12 +502,13 @@ cut_scope = "reconstruct"
 depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Python Zone + pytest/unittest adapter: discover legacy surface tests, build FD-3 nonce-verified Zone pytest/unittest invocations recording ordered caller->callee ExecutionChains and internal-module MOCK_CUT only, parse FD-3 traces + fault_origin, and build KP4 clean-install wheel smoke + publish steps."
+responsibility = "Python Zone + pytest/unittest adapter: discover real legacy tests (test_*.py / *_test.py), build FD-3 nonce-verified Zone pytest (with src/ layout and unittest fallback) invocations recording ordered caller->callee ExecutionChains and internal-module MOCK_CUT only, parse FD-3 traces + fault_origin, and build KP4 clean-install wheel smoke + publish steps."
 invariants = [
+  "Zone supports real pytest suites (with src/ layout on sys.path) and falls back cleanly to unittest when pytest is unavailable",
   "Zone records ordered caller->callee ExecutionChains and checks MOCK_CUT strictly on code-under-test modules",
   "probe_nonce is CSPRNG-generated per run; missing, empty, or nonce-mismatched FD-3 traces always yield fault_origin=environment_error (never falling back to exit_code==0)",
   "FD-3 trace carries only opaque pass/fail counts, categories, fault_origin, chains, hit_spots, and internal_mock (never raw hidden test source)",
-  "Selects target_venv/bin/python when target_venv is configured",
+  "Selects target_venv/bin/python when target_venv is configured and KP4 publish steps perform a real wheel build + isolated smoke import check",
 ]
 max_cc = 6
 max_nesting = 3
@@ -501,11 +529,11 @@ cut_scope = "reconstruct"
 depends_on = ["ir_core", "role_contract_core"]
 allowed_env = []
 allowed_meta_imports = ["os", "pathlib", "tempfile", "open"]
-responsibility = "Stage read-only room slice artifacts (calling role_contract_core.filter_role_artifacts) and resolve read-only legacy_root, overlay, target_venv, and wheelhouse SupplyMounts."
+responsibility = "Stage read-only room slice artifacts (calling role_contract_core.filter_role_artifacts) and resolve read-only legacy_root, target_venv (plus its resolved base Python prefix when symlinked outside system dirs), and wheelhouse SupplyMounts."
 invariants = [
   "Every staged slice, legacy_root, and runtime mount is strictly read_only=True",
   "Never stages any key in role_spec.denied_artifacts",
-  "Rejects host home or traversal paths",
+  "Rejects host home root (/root, $HOME) and traversal paths while allowing explicit repo/venv subdirectories; resolves target_venv/bin/python symlink base prefix as a read-only runtime mount for bwrap",
 ]
 max_cc = 6
 max_nesting = 3
@@ -574,9 +602,10 @@ cut_scope = "reconstruct"
 depends_on = ["ir_core"]
 allowed_env = ["REHARN_CONFIG"]
 allowed_meta_imports = ["os", "pathlib", "shutil", "tempfile", "open"]
-responsibility = "Manage dual-tree file I/O: read-only legacy_root snapshots and bounded denylist-filtered AI reads, atomic writes to staged overlay and units/, applying sealed overlay as a clean patch onto a fresh copy of legacy_root -> target_root with unified diff generation, and writing .build_manifest.json."
+responsibility = "Manage dual-tree file I/O: read-only legacy_root snapshots (excluding .git, .venv, venv, __pycache__, build, dist, caches, node_modules) and bounded denylist-filtered AI reads, atomic writes to staged overlay and units/, applying sealed overlay as a clean patch onto a fresh copy of legacy_root -> target_root with unified diff generation, and writing .build_manifest.json."
 invariants = [
   "Never mutates legacy_root under any code path; apply_overlay_as_patch verifies realpath disjointness of legacy_root, overlay_root, and target_root, rejects symlink escapes in overlay_root, and writes only paths classified as adapt or reconstruct in cut_plan",
+  "read_repo_snapshot skips .git, .venv, venv, __pycache__, build, dist, .pytest_cache, .mypy_cache, .ruff_cache, .reharn, and node_modules",
   "All writes use atomic temp-file + fsync + replace",
   "list_repo_tree_bounded and read_repo_file_bounded enforce denylist, symlink-escape rejection, and hard entry/byte caps",
 ]
@@ -606,7 +635,7 @@ responsibility = "Own privileged out-of-repo trust-root state ($XDG_STATE_HOME/r
 invariants = [
   "Physically isolated from untrusted-AI repo_io read surface",
   "Human attestation requires interactive TTY confirmation",
-  "All state writes are atomic temp-file + fsync + replace",
+  "All state file writes are atomic temp-file + fsync + replace; append_audit_event uses fsync-flushed append to the WorkspaceLayout events_log path",
 ]
 max_cc = 6
 max_nesting = 3
@@ -636,7 +665,7 @@ allowed_meta_imports = ["os", "urllib"]
 responsibility = "Dispatch bounded tool-calling Clean-Room turns over HTTPS/localhost without redirects using provider-compliant tool schemas and tool_call_id round-trips, static 3-key API env lookup, and cross-model diversity enforcement."
 invariants = [
   "Resolves endpoint.api_key_env strictly via static branch against REHARN_BUILDER_API_KEY, REHARN_AUDITOR_API_KEY, or REHARN_API_KEY",
-  "Emits standard function-tool schemas and preserves assistant.tool_calls + tool_call_id across turns",
+  "Emits standard non-nested function-tool schemas (unwrapping parameters when schema_json already wraps name/description/parameters so parameters.type == 'object') and preserves assistant.tool_calls + tool_call_id across turns",
   "Disallows HTTP redirects and enforces builder_family != auditor_family whenever peer_family is provided",
 ]
 max_cc = 6
@@ -655,11 +684,12 @@ cut_scope = "reconstruct"
 depends_on = ["ir_core", "ports_core", "role_contract_core", "room_core", "map_to_env_core", "zone_chain_core", "adapter_registry", "repo_io", "model_gateway"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Single Clean-Room execution engine for all 5 AI roles and sandbox probes/publish gates: admit RoomManifest, filter/stage slices + mounts, run bounded tool-calling loops with RoleSpec prompts/schemas, execute RoomEffects (including whole-unit run_unit_probe under Zone + OS-scrubbed env), and retain full internal probe trace for architect diagnosis without leaking to code_builder."
+responsibility = "Single Clean-Room execution engine for all 5 AI roles and sandbox probes/publish gates: admit RoomManifest, filter/stage slices + mounts, run bounded tool-calling loops with RoleSpec prompts/schemas, execute RoomEffects (staging candidate source + blind test into probe scratch and running whole-unit run_unit_probe with real SpotTable under Zone + OS-scrubbed env), and retain full internal probe trace for architect diagnosis without leaking to code_builder."
 invariants = [
   "Calls filter_role_artifacts before staging or dispatching room_artifacts",
+  "Stages submitted candidate unit source and hidden test_blind.py into probe scratch before run_unit_probe and builds a real SpotTable via adapter.parse_and_map (never empty)",
   "Never forwards raw probe stdout/stderr or test_blind.py into code_builder SystemFnResult or messages_json",
-  "Returns full ProbeTrace and ChainLock separately to the orchestrator for automated architect bounce-back",
+  "Returns ProbeTrace and orchestrator-only raw_test_summary (in the 4th str return when probe_ctx is set, else last_text) separately so stage_unit_verify can seal ChainLock and build UnitDiagnosisPackage for architect bounce-back",
 ]
 max_cc = 6
 max_nesting = 3
@@ -681,7 +711,8 @@ allowed_env = []
 allowed_meta_imports = []
 responsibility = "Orchestrate KP0 (legacy Map-to-Env + PublicSurfaceInventory + Zone Surface Test verification on read-only legacy_root), KP1a (restructure_agent drafting cut map from full baseline), KP1b (TTY human attestation + promoting reconstruction_map.md -> structure_map.md), and KP1c (cold overall_auditor map review)."
 invariants = [
-  "KP0 fails closed if legacy surface_tests do not pass on legacy_root",
+  "Uses pipeline_core.resolve_workspace_layout for all stage/scratch/map paths, creates kp0_scratch before probing, and attaches resolve_runtime_mounts (including target_venv) for bwrap",
+  "KP0 populates SurfaceBaseline.unchecked_scope from observe_legacy (excluding legacy unchecked items from KP0 zone_legacy envelope and disclosing them to KP1b human), fails closed if legacy tests do not pass on legacy_root, and evaluates KP transitions via pipeline_core.evaluate_kp_transition",
   "KP1a and KP1c extract validated submit_* payloads from SystemFnResult (never raw last_text)",
   "KP1b requires interactive TTY attestation and promotes structure_map.md only after approval",
 ]
@@ -704,9 +735,10 @@ allowed_env = []
 allowed_meta_imports = []
 responsibility = "Orchestrate the automated 3-role .py unit loop (KP2a architect -> KP2b Map-to-Env + cold_auditor -> KP3 blind whole-unit code_builder -> automated System Diagnosis bounce-back to architect), KP4 (apply sealed overlay patch -> target_root, run Surface Tests + Zone + Map-to-Env + Cold Overall Auditor diff/security audit + seam roundtrips), and read-only status."
 invariants = [
-  "KP2a passes the full UnitSlice (contract, upstream signatures, IR definitions, target surfaces) to architect",
-  "KP3 requires sealed upstream units, verified KP2b receipt, Map-to-Env pass, AND passing run_unit_probe before sealing into staged overlay",
-  "KP4 requires BOTH System Gate (Surface Tests + Zone + Map-to-Env + preserve hashes) AND Cold Overall Auditor (patch diff + security) PASS",
+  "Uses pipeline_core.resolve_workspace_layout for all unit/overlay/manifest paths (keeping .build_manifest.json outside overlay/)",
+  "KP2a passes the full UnitSlice (contract, upstream signatures, IR definitions, target surfaces) to architect and persists non-empty test_blind.py from submit_unit_design payload",
+  "KP3 requires sealed upstream units, verified KP2b receipt, Map-to-Env pass, AND passing run_unit_probe before sealing into staged overlay; on bounce_architect, builds UnitDiagnosisPackage and re-runs architect -> cold_auditor -> fresh blind code_builder up to max_unit_roundtrips",
+  "KP4 requires ALL 7 required gates (preserve, manifest_policy, zone, public_surface, handoff, publish, cold_audit) verified via pipeline_core.evaluate_kp_transition('KP4', ...); manifest_policy verifies .build_manifest.json, static env/policy, and emits blocking KP4_UNCHECKED_CUT_PATH if any reconstruct/adapt file in target_root is unanalyzable/unchecked",
 ]
 max_cc = 6
 max_nesting = 3
