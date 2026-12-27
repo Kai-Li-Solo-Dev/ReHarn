@@ -27,7 +27,7 @@ This ledger tracks open-source Python repositories (installed on this host and e
 
 | # | Package | Host Ver | LOC | Files | Max CC | Meta Imports | Meta Builtins | Env (Static/Dyn) | Load Events | Priority Track | Status | Result / Notes |
 |---|---|---|---:|---:|---:|---:|---:|---|---:|---|---|---|
-| 9 | `pipx` | 1.15.0 | 8,672 | 38 | 20 | 303 | 8 | 12 / 5 | 74 | Supply Chain | `pending` | Heavy `os`/`subprocess`/`shutil` CLI installer & venv isolation |
+| 9 | `pipx` | 1.22.0 (`0804e40`) | 28,207 | 62 | 24 | 643 | - | 35 / 19 | 109 | Supply Chain | `audited_clean` | Scale 2 KP0 + KP1a zero-shell scan PASS (`reharn gate kp1 ok:true`, 58/62 preserve); H1 human triage confirmed healthy codebase (only defense-in-depth / minor log redaction edges, no practical user-facing vulnerability worth reconstructing) |
 | 10 | `lit` | 23.1.3.dev0 | 9,756 | 33 | 83 | 142 | 22 | 19 / 5 | 15 | Sandbox / Runner | `pending` | LLVM test runner (`max_cc=83`, subprocess + env heavy) |
 | 11 | `Jinja2` | 3.1.6 | 14,425 | 25 | 43 | 46 | 13 | 0 / 0 | 71 | Sandbox / Codegen | `pending` | Template compiler + `sandbox.py` (`eval`/`exec`/`compile`) |
 | 12 | `click` | 8.5.0 | 12,674 | 17 | 33 | 87 | 6 | 12 / 13 | 43 | CLI / Env | `pending` | CLI framework (13 dynamic env reads) |
@@ -54,6 +54,16 @@ This ledger tracks open-source Python repositories (installed on this host and e
 ---
 
 ## Run Records
+
+### Record #3 — `pypa/pipx` (release `1.22.0` @ `0804e40`, Scale 2 — `audited_clean`)
+- **Date**: 2026-12-28
+- **Target**: `https://github.com/pypa/pipx` (shallow clone `0804e40`, `62` `.py` files under `src/pipx/`, `28,207` LOC, `1,072` spots, `423` public exports, `109` load events, `54` env signals including `19` dynamic).
+- **ReHarn `0.4.3` Scale-2 Validation**:
+  - KP0 `read_repo_snapshot` + `py_static` handled all 62 files and sealed `file_hashes` into `surface_baseline.json` cleanly.
+  - Zero-history KP1a Scanner ran with **0 shell commands** (reading SHA-256 hashes directly from KP0) and produced `benchmarks/pipx_reconstruction_map.md` (`reharn gate --stage kp1 --json`: `ok: true`, `0` findings, `58/62` = 93.5% `preserve`).
+  - **Real-world finding**: `pipx` generates `src/pipx/version.py` at build time via `hatch-vcs` (only `version.pyi` is checked into git).
+- **H1 Human Triage (`audited_clean`)**:
+  - Scanner proposed 4 defense-in-depth units (`redact`, `trash`, `replay_provenance`, `standalone_python`), but H1 review confirmed `trash`/`replay_provenance` require prior local write access to `~/.local/share/pipx`, `standalone_python` is supply-chain defense-in-depth, and `redact.py` already covers standard CI/private-PyPI credentials thoroughly. Human elected not to reconstruct a clean repo.
 
 ### Record #1 — `pypa/wheel` (latest `main` @ `f5ccd6d`, Scale 1)
 - **Date**: 2026-12-28
