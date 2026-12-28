@@ -47,13 +47,45 @@ This ledger tracks open-source Python repositories (installed on this host and e
 
 | # | Repo / Tag | Scale | Known CVE(s) | Status | Result / Notes |
 |---|---|---|---|---|---|
-| B1 | `jaraco/jaraco.context@v6.0.1` | Scale 1 | CVE-2026-23949 (Zip Slip path traversal) | `pending` | Minimal end-to-end PoC reproduction & fix |
-| B2 | `mpdavis/python-jose@3.5.0` | Scale 1 | CVE-2026-85394 (CVSS 9.3 alg confusion), CVE-2026-120459 (zero-len HMAC) | `pending` | Unpatched upstream; JWT verification backbone |
+| B1 | `jaraco/jaraco.context@v6.0.1` | Scale 1 | CVE-2026-23949 (Zip Slip path traversal) | `kp4_pass` | 1-unit reconstruction (`context`: `spots=33`, `CC=5/6`, `nest=3/3`, `lines=16/25`, `0` parse/env/load findings); 63 blind tests PASS, live CVE-2026-23949 PoC (`foo/../../pwned.txt`, `foo//etc/passwd`, `served/link -> ..`) flipped ALLOWED -> BLOCKED; Claude Opus KP1c & KP4 `VERDICT: PASS` |
+| B2 | `mpdavis/python-jose@3.5.0` | Scale 1 | CVE-2026-85394 (CVSS 9.3 alg confusion), CVE-2026-120459 (zero-len HMAC) | `abandoned_upstream` | KP0 + KP1a scan PASS (`reharn gate kp1 ok:true`, 6/15 reconstruct); confirmed live DER/alg-confusion, zero-len HMAC, and JWE PKCS#7 padding oracle (`jwe.py:246-248`); human elected not to reconstruct an abandoned library (community/FastAPI migrated to PyJWT/Authlib) |
 | B3 | `encode/starlette@1.0.0` | Scale 2 | CVE-2026-48710/54282 (BadHost), CVE-2026-54283 (Form DoS) | `pending` | FastAPI/vLLM core surgical cut |
 
 ---
 
 ## Run Records
+
+### Record #6 — `jaraco/jaraco.context` (tag `v6.0.1` @ `088151e`, Scale 1 — `kp4_pass`, CVE-2026-23949)
+- **Date**: 2026-12-28
+- **Target**: `https://github.com/jaraco/jaraco.context` (`v6.0.1` @ `088151eb92eaf8801d027e126d4f7a262e422424`, read-only `legacy_root` `git status` clean; `1` `.py` file `jaraco/context/__init__.py`, `356` LOC, `23` spots, `10` public exports, `2` load events, `0` env signals, `9` KP0 parse findings).
+- **H1 Cut Plan & Ability-Zone Boundary**:
+  - Single-unit reconstruction (`context` -> `jaraco/context/__init__.py`) following human's minimal-community-change rule: keep `http://`, `https://`, and `file://` URLs working; close CVE-2026-23949 (`strip_first_component` immutable `member.replace(..., deep=False)`, skip root-only entries, reject `..`/`//`/backslash/Windows-drive, strip & validate hardlink `linkname`, run `tarfile.data_filter` *after* stripping); reject `-`-prefixed option injection in `repo_context`; owner-only `stat.S_IRWXU` in `remove_readonly`; eliminate 2 import-time `load_events` (`tarball_cwd`, `robust_temp_dir`) and 3 `ast.IfExp`.
+- **Artifacts**: `benchmarks/jaraco.context_reconstruction_map.md` (KP1a Neon, `reharn gate kp1 ok:true`), `benchmarks/jaraco.context_structure_map.md` (KP1b + Claude Opus KP1c `VERDICT: PASS`), `benchmarks/patches/jaraco.context_v6.0.1_088151e_kp4.diff`.
+- **KP2a/KP2b (Neon -> Claude Sonnet Cold Audit)**: Initial `BLOCK` caught 3 real blockers (B1 Python 3.8 parenthesized `with` syntax, B2 missing `served/link -> ..` strip-before-`data_filter` ordering test, B3 vacuous `/tmp` `remove_readonly` test); bounced to Architect, fixed all B1–B3 + W1–W4, re-audited **`VERDICT: PASS`**.
+- **KP3 (Blind Gemini Helium High) + KP4 Deterministic Gates**:
+  - `context`: `spots=33`, `cc=5/6`, `nest=3/3`, `lines=16/25`, `0` parse/env/load findings.
+  - `preserve_verified=True`, `0` missing exports (`10/10` original + `robust_temp_dir`, `tarball_cwd` promoted to load-pure functions), `legacy_root` `git status` clean.
+  - **Tests**: Blind suite **`63 passed`** (`3.16s`, `--import-mode=importlib`).
+  - **Live CVE-2026-23949 Side-by-Side PoC**: `foo/../../pwned.txt`, `foo//etc/passwd`, and `served/link -> ..` all flipped from `ALLOWED` on `v6.0.1` to `BLOCKED` (`ValueError` / `LinkOutsideDestinationError`) on KP4 target.
+- **KP4 Overall Audit (Claude Opus read-only diff audit)**: **`VERDICT: PASS`** (`0` blocking findings).
+
+### Record #5 — `jpadilla/pyjwt` (release `2.15.1` @ `6908581`, Scale 1 — `audited_clean`)
+- **Date**: 2026-12-28
+- **Target**: `https://github.com/jpadilla/pyjwt` (`2.15.1`, `12` `.py` files under `jwt/`, `3,287` LOC, `132` spots, `56` public exports, `7` load events, `2` env signals, `max_cc=28`; upstream pytest `496 passed, 4 skipped in 5.92s`).
+- **KP0 + KP1a Findings (`benchmarks/pyjwt_reconstruction_map.md`, `reharn gate kp1 ok:true`, 5/12 proposed reconstruct)**:
+  - **No high-severity remote auth-bypass or SSRF vulnerabilities.** Upstream already blocks `alg=none`, empty HMAC keys, PEM/SSH/DER public-key confusion, cross-curve ECDSA, base64url malleability, `crit`/`b64=False` abuses, `file://`/redirect SSRF, and `kid` refresh amplification.
+  - Only defense-in-depth / minor edge defects found: unbounded `json.load(response)` in `jwks_client.py:162-176`, missing `key_ops` filtering in `jwks_client.py:251-261`, `bool`/`leeway=NaN` in `api_jwt.py:470-513`, raw `self._jwk_data` in `api_jwk.py` error messages, and missing `.format(...)` at `algorithms.py:918-920`.
+- **H1 Human Triage (`audited_clean`)**:
+  - Human elected not to reconstruct a healthy market-leading codebase over minor defense-in-depth edges; recorded as `audited_clean`.
+
+### Record #4 — `mpdavis/python-jose` (release `3.5.0` @ `018b310`, Scale 1 — `abandoned_upstream`)
+- **Date**: 2026-12-28
+- **Target**: `https://github.com/mpdavis/python-jose` (`3.5.0`, `15` `.py` files under `jose/`, `3,099` LOC, `137` spots, `54` public exports, `7` load events, `0` env signals, `max_cc=15`; upstream pytest `457 passed, 12 skipped, 1 failed` due to `cryptography 51` `SECP256R1` class vs instance in `tests/algorithms/test_EC.py:238`).
+- **KP0 + KP1a Findings (`benchmarks/python-jose_reconstruction_map.md`, `reharn gate kp1 ok:true`)**:
+  - Confirmed live JWE Decrypt-Before-Authenticate PKCS#7 padding oracle + non-constant-time `!=` (`jose/jwe.py:246-248`).
+  - Confirmed live zero-length HMAC key acceptance (`CVE-2026-120459`) in `native.py` and `cryptography_backend.py`, plus raw DER public-key bypass (`CVE-2026-85394`), string `algorithms` substring matching (`jws.py:258`), pre-constructed `Key` algorithm bypass, and loose `hasattr` RSA/EC duck-typing.
+- **H1/H3 Human Triage (`abandoned_upstream`)**:
+  - Upstream `mpdavis/python-jose` is widely considered unmaintained (latest release `3.5.0` from May 2025; FastAPI officially migrated to `PyJWT`). Human elected to record the KP0/KP1a audit and pivot to scanning the most widely used actively maintained Python JWT library in the market.
 
 ### Record #3 — `pypa/pipx` (release `1.22.0` @ `0804e40`, Scale 2 — `audited_clean`)
 - **Date**: 2026-12-28

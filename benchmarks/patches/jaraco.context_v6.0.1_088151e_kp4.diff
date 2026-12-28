@@ -1,0 +1,456 @@
+diff -ruN -x .git /home/kai/repos/ReHarn/benchmarks/repos/jaraco.context-v6.0.1/jaraco/context/__init__.py /home/kai/repos/ReHarn/benchmarks/.runs/jaraco.context-v6.0.1/target_jaraco.context-v6.0.1/jaraco/context/__init__.py
+--- /home/kai/repos/ReHarn/benchmarks/repos/jaraco.context-v6.0.1/jaraco/context/__init__.py	2026-12-28 08:13:23.822730076 +0800
++++ /home/kai/repos/ReHarn/benchmarks/.runs/jaraco.context-v6.0.1/target_jaraco.context-v6.0.1/jaraco/context/__init__.py	2026-12-28 08:33:44.306539194 +0800
+@@ -11,25 +11,21 @@
+ import subprocess
+ import sys
+ import tempfile
++import urllib.parse
+ import urllib.request
+ from typing import Iterator
+ 
+-
+ if sys.version_info < (3, 12):
+     from backports import tarfile
+ else:
+     import tarfile
+ 
++_ALLOWED_TARBALL_SCHEMES = ('http', 'https', 'file')
++
+ 
+ @contextlib.contextmanager
+ def pushd(dir: str | os.PathLike) -> Iterator[str | os.PathLike]:
+-    """
+-    >>> tmp_path = getfixture('tmp_path')
+-    >>> with pushd(tmp_path):
+-    ...     assert os.getcwd() == os.fspath(tmp_path)
+-    >>> assert os.getcwd() != os.fspath(tmp_path)
+-    """
+-
++    """Change the working directory to dir and restore it on exit."""
+     orig = os.getcwd()
+     os.chdir(dir)
+     try:
+@@ -38,197 +34,179 @@
+         os.chdir(orig)
+ 
+ 
++def _validate_tarball_url(url: str) -> urllib.parse.ParseResult:
++    parsed = urllib.parse.urlparse(url)
++    if parsed.scheme.lower() not in _ALLOWED_TARBALL_SCHEMES:
++        raise ValueError(f'Unsupported URL scheme: {parsed.scheme!r}')
++    return parsed
++
++
++def _derive_target_dir(url_path: str) -> str:
++    name = os.path.basename(url_path).replace('.tar.gz', '').replace('.tgz', '')
++    if name in ('', '.', '..') or '/' in name or '\\' in name:
++        raise ValueError(f'Unsafe derived target directory: {name!r}')
++    return name
++
++
+ @contextlib.contextmanager
+ def tarball(
+     url, target_dir: str | os.PathLike | None = None
+ ) -> Iterator[str | os.PathLike]:
+-    """
+-    Get a URL to a tarball, download, extract, yield, then clean up.
+-
+-    Assumes everything in the tarball is prefixed with a common
+-    directory. That common path is stripped and the contents
+-    are extracted to ``target_dir``, similar to passing
+-    ``-C {target} --strip-components 1`` to the ``tar`` command.
+-
+-    Uses the streaming protocol to extract the contents from a
+-    stream in a single pass without loading the whole file into
+-    memory.
+-
+-    >>> import urllib.request
+-    >>> url = getfixture('tarfile_served')
+-    >>> target = getfixture('tmp_path') / 'out'
+-    >>> tb = tarball(url, target_dir=target)
+-    >>> import pathlib
+-    >>> with tb as extracted:
+-    ...     contents = pathlib.Path(extracted, 'contents.txt').read_text(encoding='utf-8')
+-    >>> assert not os.path.exists(extracted)
+-
+-    If the target is not specified, contents are extracted to a
+-    directory relative to the current working directory named after
+-    the name of the file as extracted from the URL.
+-
+-    >>> target = getfixture('tmp_path')
+-    >>> with pushd(target), tarball(url):
+-    ...     target.joinpath('served').is_dir()
+-    True
+-    """
++    """Download, extract, yield, and clean up a tarball from a URL."""
++    parsed = _validate_tarball_url(url)
+     if target_dir is None:
+-        target_dir = os.path.basename(url).replace('.tar.gz', '').replace('.tgz', '')
++        target_dir = _derive_target_dir(parsed.path)
+     os.mkdir(target_dir)
+     try:
+-        req = urllib.request.urlopen(url)
+-        with tarfile.open(fileobj=req, mode='r|*') as tf:
+-            tf.extractall(path=target_dir, filter=strip_first_component)
++        with contextlib.closing(urllib.request.urlopen(url)) as req:
++            with tarfile.open(fileobj=req, mode='r|*') as tf:
++                tf.extractall(path=target_dir, filter=strip_first_component)
+         yield target_dir
+     finally:
+         shutil.rmtree(target_dir)
+ 
+ 
+-def strip_first_component(
+-    member: tarfile.TarInfo,
+-    path,
+-) -> tarfile.TarInfo:
+-    _, member.name = member.name.split('/', 1)
+-    return member
++def _has_windows_drive(segment: str) -> bool:
++    return len(segment) >= 2 and segment[1] == ':' and segment[0].isalpha()
+ 
+ 
+-def _compose(*cmgrs):
+-    """
+-    Compose any number of dependent context managers into a single one.
++def _validate_path_head(head: str, raw_path: str) -> None:
++    if head == '..' or _has_windows_drive(head):
++        raise ValueError(f'Unsafe archive path: {raw_path!r}')
++
++
++def _validate_rel_path(rel_path: str) -> None:
++    if rel_path.startswith('/'):
++        raise ValueError(f'Absolute path not allowed: {rel_path!r}')
++    parts = rel_path.split('/')
++    if '..' in parts or _has_windows_drive(parts[0]):
++        raise ValueError(f'Unsafe path component: {rel_path!r}')
++
++
++def _strip_component(raw_path: str) -> str | None:
++    if '\\' in raw_path or raw_path.startswith('/'):
++        raise ValueError(f'Unsafe archive path: {raw_path!r}')
++    head, sep, tail = raw_path.partition('/')
++    _validate_path_head(head, raw_path)
++    if not sep or not tail:
++        return None
++    _validate_rel_path(tail)
++    return tail
+ 
+-    The last, innermost context manager may take arbitrary arguments, but
+-    each successive context manager should accept the result from the
+-    previous as a single parameter.
+ 
+-    Like :func:`jaraco.functools.compose`, behavior works from right to
+-    left, so the context manager should be indicated from outermost to
+-    innermost.
++def strip_first_component(
++    member: tarfile.TarInfo,
++    path,
++) -> tarfile.TarInfo | None:
++    """Strip the first path component and enforce tarfile data_filter containment."""
++    new_name = _strip_component(member.name)
++    if new_name is None:
++        return None
++    if member.islnk():
++        new_link = _strip_component(member.linkname)
++        if new_link is None:
++            raise ValueError(f'Unsafe hardlink target: {member.linkname!r}')
++        stripped = member.replace(name=new_name, linkname=new_link, deep=False)
++    else:
++        stripped = member.replace(name=new_name, deep=False)
++    return tarfile.data_filter(stripped, path)
++
+ 
+-    Example, to create a context manager to change to a temporary
+-    directory:
++def _compose_two(inner, outer):
++    """Compose two context managers from inner to outer."""
+ 
+-    >>> temp_dir_as_cwd = _compose(pushd, temp_dir)
+-    >>> with temp_dir_as_cwd() as dir:
+-    ...     assert os.path.samefile(os.getcwd(), dir)
+-    """
++    @contextlib.contextmanager
++    def composed(*args, **kwargs):
++        with inner(*args, **kwargs) as saved, outer(saved) as res:
++            yield res
+ 
+-    def compose_two(inner, outer):
+-        def composed(*args, **kwargs):
+-            with inner(*args, **kwargs) as saved, outer(saved) as res:
+-                yield res
++    return composed
+ 
+-        return contextlib.contextmanager(composed)
+ 
+-    return functools.reduce(compose_two, reversed(cmgrs))
++def _compose(*cmgrs):
++    """Compose dependent context managers from outermost to innermost."""
++    return functools.reduce(_compose_two, reversed(cmgrs))
+ 
+ 
+-tarball_cwd = _compose(pushd, tarball)
+-"""
+-A tarball context with the current working directory pointing to the contents.
+-"""
++@contextlib.contextmanager
++def tarball_cwd(
++    url, target_dir: str | os.PathLike | None = None
++) -> Iterator[str | os.PathLike]:
++    """A tarball context with the current working directory pointing to its contents."""
++    with tarball(url, target_dir=target_dir) as target, pushd(target) as cwd:
++        yield cwd
+ 
+ 
+ def remove_readonly(func, path, exc_info):
+-    """
+-    Add support for removing read-only files on Windows.
+-    """
++    """Add support for removing read-only files on Windows."""
+     _, exc, _ = exc_info
+     if func in (os.rmdir, os.remove, os.unlink) and exc.errno == errno.EACCES:
+-        # change the file to be readable,writable,executable: 0777
+-        os.chmod(path, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
+-        # retry
++        os.chmod(path, stat.S_IRWXU)
+         func(path)
+     else:
+         raise
+ 
+ 
+ def robust_remover():
+-    return (
+-        functools.partial(shutil.rmtree, onerror=remove_readonly)
+-        if platform.system() == 'Windows'
+-        else shutil.rmtree
+-    )
++    """Return a platform-appropriate rmtree callable."""
++    if platform.system() == 'Windows':
++        return functools.partial(shutil.rmtree, onerror=remove_readonly)
++    return shutil.rmtree
+ 
+ 
+ @contextlib.contextmanager
+ def temp_dir(remover=shutil.rmtree):
+-    """
+-    Create a temporary directory context. Pass a custom remover
+-    to override the removal behavior.
+-
+-    >>> import pathlib
+-    >>> with temp_dir() as the_dir:
+-    ...     assert os.path.isdir(the_dir)
+-    >>> assert not os.path.exists(the_dir)
+-    """
+-    temp_dir = tempfile.mkdtemp()
++    """Create a temporary directory context and remove it on exit."""
++    path = tempfile.mkdtemp()
+     try:
+-        yield temp_dir
++        yield path
+     finally:
+-        remover(temp_dir)
++        remover(path)
+ 
+ 
+-robust_temp_dir = functools.partial(temp_dir, remover=robust_remover())
++@contextlib.contextmanager
++def robust_temp_dir(remover=None):
++    """Create a temporary directory using a platform-appropriate remover."""
++    if remover is None:
++        remover = robust_remover()
++    with temp_dir(remover=remover) as path:
++        yield path
++
++
++def _validate_repo_arg(value: str, name: str) -> None:
++    if value.startswith('-'):
++        raise ValueError(f'Invalid {name} starting with "-": {value!r}')
++
++
++def _build_clone_cmd(url: str, repo_dir: str, branch: str | None) -> list[str]:
++    exe = 'hg'
++    if 'git' in url:
++        exe = 'git'
++    cmd = [exe, 'clone', url, repo_dir]
++    if branch:
++        cmd.extend(['--branch', branch])
++    return cmd
+ 
+ 
+ @contextlib.contextmanager
+ def repo_context(
+     url, branch: str | None = None, quiet: bool = True, dest_ctx=robust_temp_dir
+ ):
+-    """
+-    Check out the repo indicated by url.
+-
+-    If dest_ctx is supplied, it should be a context manager
+-    to yield the target directory for the check out.
+-
+-    >>> repo = repo_context('https://github.com/jaraco/jaraco.context')
+-    >>> with repo as dest:
+-    ...     listing = os.listdir(dest)
+-    >>> 'README.rst' in listing
+-    True
+-    """
+-    exe = 'git' if 'git' in url else 'hg'
++    """Check out the repo indicated by url into a destination context."""
++    _validate_repo_arg(url, 'url')
++    if branch is not None:
++        _validate_repo_arg(branch, 'branch')
++    stream = None
++    if quiet:
++        stream = subprocess.DEVNULL
+     with dest_ctx() as repo_dir:
+-        cmd = [exe, 'clone', url, repo_dir]
+-        cmd.extend(['--branch', branch] * bool(branch))
+-        stream = subprocess.DEVNULL if quiet else None
++        cmd = _build_clone_cmd(url, repo_dir, branch)
+         subprocess.check_call(cmd, stdout=stream, stderr=stream)
+         yield repo_dir
+ 
+ 
+ class ExceptionTrap:
+-    """
+-    A context manager that will catch certain exceptions and provide an
+-    indication they occurred.
+-
+-    >>> with ExceptionTrap() as trap:
+-    ...     raise Exception()
+-    >>> bool(trap)
+-    True
+-
+-    >>> with ExceptionTrap() as trap:
+-    ...     pass
+-    >>> bool(trap)
+-    False
+-
+-    >>> with ExceptionTrap(ValueError) as trap:
+-    ...     raise ValueError("1 + 1 is not 3")
+-    >>> bool(trap)
+-    True
+-    >>> trap.value
+-    ValueError('1 + 1 is not 3')
+-    >>> trap.tb
+-    <traceback object at ...>
+-
+-    >>> with ExceptionTrap(ValueError) as trap:
+-    ...     raise Exception()
+-    Traceback (most recent call last):
+-    ...
+-    Exception
+-
+-    >>> bool(trap)
+-    False
+-    """
++    """Context manager catching specified exceptions and exposing match info."""
+ 
+     exc_info = None, None, None
+ 
+@@ -251,8 +229,8 @@
+         return self.exc_info[2]
+ 
+     def __exit__(self, *exc_info):
+-        type = exc_info[0]
+-        matches = type and issubclass(type, self.exceptions)
++        exc_type = exc_info[0]
++        matches = exc_type and issubclass(exc_type, self.exceptions)
+         if matches:
+             self.exc_info = exc_info
+         return matches
+@@ -261,23 +239,7 @@
+         return bool(self.type)
+ 
+     def raises(self, func, *, _test=bool):
+-        """
+-        Wrap func and replace the result with the truth
+-        value of the trap (True if an exception occurred).
+-
+-        First, give the decorator an alias to support Python 3.8
+-        Syntax.
+-
+-        >>> raises = ExceptionTrap(ValueError).raises
+-
+-        Now decorate a function that always fails.
+-
+-        >>> @raises
+-        ... def fail():
+-        ...     raise ValueError('failed')
+-        >>> fail()
+-        True
+-        """
++        """Wrap func and return whether a matching exception occurred."""
+ 
+         @functools.wraps(func)
+         def wrapper(*args, **kwargs):
+@@ -288,58 +250,16 @@
+         return wrapper
+ 
+     def passes(self, func):
+-        """
+-        Wrap func and replace the result with the truth
+-        value of the trap (True if no exception).
+-
+-        First, give the decorator an alias to support Python 3.8
+-        Syntax.
+-
+-        >>> passes = ExceptionTrap(ValueError).passes
+-
+-        Now decorate a function that always fails.
+-
+-        >>> @passes
+-        ... def fail():
+-        ...     raise ValueError('failed')
+-
+-        >>> fail()
+-        False
+-        """
++        """Wrap func and return whether no matching exception occurred."""
+         return self.raises(func, _test=operator.not_)
+ 
+ 
+ class suppress(contextlib.suppress, contextlib.ContextDecorator):
+-    """
+-    A version of contextlib.suppress with decorator support.
+-
+-    >>> @suppress(KeyError)
+-    ... def key_error():
+-    ...     {}['']
+-    >>> key_error()
+-    """
++    """A version of contextlib.suppress with decorator support."""
+ 
+ 
+ class on_interrupt(contextlib.ContextDecorator):
+-    """
+-    Replace a KeyboardInterrupt with SystemExit(1).
+-
+-    Useful in conjunction with console entry point functions.
+-
+-    >>> def do_interrupt():
+-    ...     raise KeyboardInterrupt()
+-    >>> on_interrupt('error')(do_interrupt)()
+-    Traceback (most recent call last):
+-    ...
+-    SystemExit: 1
+-    >>> on_interrupt('error', code=255)(do_interrupt)()
+-    Traceback (most recent call last):
+-    ...
+-    SystemExit: 255
+-    >>> on_interrupt('suppress')(do_interrupt)()
+-    >>> with __import__('pytest').raises(KeyboardInterrupt):
+-    ...     on_interrupt('ignore')(do_interrupt)()
+-    """
++    """Replace a KeyboardInterrupt with SystemExit(code), suppress, or ignore."""
+ 
+     def __init__(self, action='error', /, code=1):
+         self.action = action
+@@ -351,6 +271,6 @@
+     def __exit__(self, exctype, excinst, exctb):
+         if exctype is not KeyboardInterrupt or self.action == 'ignore':
+             return
+-        elif self.action == 'error':
++        if self.action == 'error':
+             raise SystemExit(self.code) from excinst
+         return self.action == 'suppress'
