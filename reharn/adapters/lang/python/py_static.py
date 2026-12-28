@@ -420,25 +420,141 @@ def _is_main_guard(stmt: ast.stmt) -> bool:
     return isinstance(test.left, ast.Name) and test.left.id == "__name__"
 
 
+_TYPING_MODULES: frozenset[str] = frozenset({"typing", "typing_extensions"})
+
+
+def _record_typing_import(
+    node: ast.Import,
+    typing_aliases: set[str],
+) -> None:
+    for alias in node.names:
+        if alias.name in _TYPING_MODULES:
+            typing_aliases.add(_alias_name(alias))
+
+
+def _record_overload_from_import(
+    node: ast.ImportFrom,
+    direct_overloads: set[str],
+) -> None:
+    if node.level != 0 or node.module not in _TYPING_MODULES:
+        return
+    for alias in node.names:
+        if alias.name == "overload":
+            direct_overloads.add(_alias_name(alias))
+
+
+def _collect_overload_aliases(tree: ast.Module) -> tuple[set[str], set[str]]:
+    typing_aliases: set[str] = set(_TYPING_MODULES)
+    direct_overloads: set[str] = {"overload"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            _record_typing_import(node, typing_aliases)
+        elif isinstance(node, ast.ImportFrom):
+            _record_overload_from_import(node, direct_overloads)
+    return (typing_aliases, direct_overloads)
+
+
+def _is_overload_decorator(
+    dec: ast.expr,
+    typing_aliases: set[str],
+    direct_overloads: set[str],
+) -> bool:
+    if isinstance(dec, ast.Name):
+        return dec.id in direct_overloads
+    if isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name):
+        return dec.attr == "overload" and dec.value.id in typing_aliases
+    return False
+
+
+def _is_overload_def(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    typing_aliases: set[str],
+    direct_overloads: set[str],
+) -> bool:
+    for dec in fn.decorator_list:
+        if _is_overload_decorator(dec, typing_aliases, direct_overloads):
+            return True
+    return False
+
+
+def _fn_first_lineno(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    lines = [fn.lineno] + [d.lineno for d in fn.decorator_list]
+    return min(lines)
+
+
+def _visit_fn_def(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    prefix: tuple[str, ...],
+    typing_aliases: set[str],
+    direct_overloads: set[str],
+    collected: list[tuple[str, int, ast.FunctionDef | ast.AsyncFunctionDef]],
+) -> None:
+    if _is_overload_def(fn, typing_aliases, direct_overloads):
+        return
+    qual = ".".join(prefix + (fn.name,))
+    collected.append((qual, _fn_first_lineno(fn), fn))
+    _walk_scope_defs(
+        fn,
+        prefix + (fn.name, "<locals>"),
+        typing_aliases,
+        direct_overloads,
+        collected,
+    )
+
+
+def _walk_scope_defs(
+    node: ast.AST,
+    prefix: tuple[str, ...],
+    typing_aliases: set[str],
+    direct_overloads: set[str],
+    collected: list[tuple[str, int, ast.FunctionDef | ast.AsyncFunctionDef]],
+) -> None:
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.ClassDef):
+            _walk_scope_defs(child, prefix + (child.name,), typing_aliases, direct_overloads, collected)
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _visit_fn_def(child, prefix, typing_aliases, direct_overloads, collected)
+        else:
+            _walk_scope_defs(child, prefix, typing_aliases, direct_overloads, collected)
+
+
+def _count_qualnames(
+    collected: list[tuple[str, int, ast.FunctionDef | ast.AsyncFunctionDef]],
+) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for qual, _, _ in collected:
+        counts[qual] = counts.get(qual, 0) + 1
+    return counts
+
+
+def _format_spot_id(file_path: str, qual: str, first_lineno: int, count: int) -> str:
+    if count > 1:
+        return f"{file_path}:{qual}:L{first_lineno}"
+    return f"{file_path}:{qual}"
+
+
 def _collect_defs_in_file(
     file_path: str,
     tree: ast.Module,
     spots: list[tuple[str, str, int, str]],
     metrics: list[ComplexityMetric],
 ) -> None:
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            qual = node.name
-            spots.append((f"{file_path}:{qual}", file_path, node.lineno, qual))
-            metrics.append(
-                ComplexityMetric(
-                    file=file_path,
-                    symbol=qual,
-                    cc=_compute_cc(node),
-                    nesting=_compute_nesting(node, 0),
-                    lines=_compute_lines(node),
-                )
+    typing_aliases, direct_overloads = _collect_overload_aliases(tree)
+    collected: list[tuple[str, int, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+    _walk_scope_defs(tree, (), typing_aliases, direct_overloads, collected)
+    counts = _count_qualnames(collected)
+    for qual, first_lineno, node in collected:
+        spot_id = _format_spot_id(file_path, qual, first_lineno, counts[qual])
+        spots.append((spot_id, file_path, first_lineno, qual))
+        metrics.append(
+            ComplexityMetric(
+                file=file_path,
+                symbol=qual,
+                cc=_compute_cc(node),
+                nesting=_compute_nesting(node, 0),
+                lines=_compute_lines(node),
             )
+        )
 
 
 _PURE_LOAD_BUILTINS: frozenset[str] = frozenset(

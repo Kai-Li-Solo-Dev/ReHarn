@@ -1,4 +1,4 @@
-# ReHarn 0.5.0
+# ReHarn 0.6.0
 
 > [English](README.md) | **繁體中文**
 
@@ -13,6 +13,8 @@ ReHarn 專為開發者修補與加固既有專案而設計：它會掃描真實�
 
 ## 已驗證成果
 
+- **ReHarn `0.6.0` 前置掃描規劃（`scan_plan_core`）、精簡 Zone 追蹤、操作者分離 HMAC 收據保管與 `local_gates` 拆分自我升級** — 以 ReHarn 重構自身（`4b28b69` → `0.6.0`，29 單元：14 個 `preserve` 單元 / 21 檔 SHA-256 完全一致，10 個 `adapt` 單元 + 5 個全新單元：`scan_plan_core`、`local_sandbox`、`local_receipts`、`local_scan`、`local_gate_stages`），將 2,725 行的 `local_gates.py` 拆分為 5 個高內聚模組（0 破壞性變更），新增純 stdlib `scan_plan_core` 做大專案批次掃描與高風險測試隔離、共設計 Python 3.11+ `co_qualname` + `first_lineno` 函式 ID（含 `@property`／條件式定義消歧與 `@overload` 略過）配整數索引 O(1) `compact_hits` 追蹤與 4 MiB 保 hit 壓縮、將 P7 逾時 flush 移入 Parent Supervisor（`select` 期限 + fork-safe 無鎖 `SIGTERM` `os._exit(124)`）、全面隔離沙箱 `HOME`（`bwrap` `/home/sandbox` 與重設 `0o700` `.reharn_home`）、強制 P9 操作者分離 canonical-JSON HMAC-SHA256 稽核收據保管（外部 `0o600` 金鑰 `O_NOFOLLOW` + `fstat`、必填 `--auditor-family`、`AUDIT_KEY_UNSANDBOXED_FORBIDDEN`、`gate kp4 --require-kp4-receipt` 綁定即時 `kp4.diff` SHA-256、全面封鎖 overlay/surface_tests symlink）、強化 P10 `doctor` 沙箱 PATH `python3` 與 `pip` `BLOCKING` 檢查、CI 啟用 Linux `bubblewrap` 完整 E2E，並達成 **全 29 單元 `0 dark`（`1,153/1,153` hit）**。**`641` 項盲測 + `242` 子測試全過**、**`3/3` 真實 `bwrap` E2E 通過**、**Claude Opus KP1c & KP4 `VERDICT: PASS`**。
+  - 簽核自我升級補丁：[`benchmarks/patches/reharn_self_4b28b69_kp4.diff`](benchmarks/patches/reharn_self_4b28b69_kp4.diff)
 - **ReHarn `0.5.0` Core vs. Supply 四介面重構與防偽造加固自我升級** — 以 ReHarn 重構自身（`c70e12a` → `0.5.0`，24 單元：10 個 `preserve` 單元 / 17 檔 SHA-256 完全一致，13 個 `adapt` 單元 + 1 個全新 `py_toolchain` 單元），將原本混雜的 `LanguageAdapter` 拆分為 4 個語言無關 Supply Port（`LanguageAdapter`、`TestSupply`、`ToolchainSupply`、`SandboxDriver`），導入雙行程 Parent Supervisor（父行程獨占 `nonce` + FD-3、`PR_SET_DUMPABLE=0`、防死鎖 framed pipe）、無條件 `FORBIDDEN_PROBE_TAMPER` 封鎖、排除 docstring 行數 + `--doctest-modules` 探索 + `verify_test_count_preserved` 防測試數退化、單檔 `--noconftest` 盲測隔離、純唯讀 `doctor --venv` `pip` 檢查，以及 Host-Agent 收據保管閘門（第 14 個 CLI 指令 `reharn record-audit`、`LEGACY_ROOT_MUTATED` KP0 雜湊比對、零暗點阻擋）。**`538` 項盲測 + `240` 子測試全過**、**`3/3` 真實 `bwrap` E2E 通過**、**Claude Opus KP1c & KP4 `VERDICT: PASS`**。
   - 簽核自我升級補丁：[`benchmarks/patches/reharn_self_c70e12a_kp4.diff`](benchmarks/patches/reharn_self_c70e12a_kp4.diff)
 - **ReHarn `0.4.4` Host-Agent 沙盒保管與雙層掃描自我升級** — 以 ReHarn 重構自身（`d3bb949` → `0.4.4`，23 單元：14 個 `preserve` 單元 / 21 檔 SHA-256 完全一致，9 個 `adapt` 單元），將 Host-Agent `scan`/`gate kp3`/`gate kp4` 全數接入 OS `bwrap`/`seatbelt` + Zone FD-3（預設 fail-closed）、加入完整 Map-to-Env 熱點與 `scan --unit <id>`、原生 Anthropic `/v1/messages` 支援與 `reharn --help`。**`426` 項盲測 + `89` 子測試全過**、**`3/3` 真實 `bwrap` E2E 通過**、**Claude Opus KP1c & KP4 `VERDICT: PASS`**。
@@ -58,11 +60,18 @@ ReHarn 專為開發者修補與加固既有專案而設計：它會掃描真實�
 ## 快速開始
 
 ```bash
-# 1. 驗證 ReHarn 自身測試
-PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py"
+# 1. 從 PyPI 安裝（或從原始碼安裝：pip install -e ".[dev]"）
+pip install reharn
 
-# 2. 設定 host-only 執行組態（API 模式）或依 docs/maintainer.zh-TW.md 執行（Host-Agent 模式）
-cp reharn.toml.example /tmp/reharn.toml
+# 2. 檢查安裝與沙箱就緒（需有含 pip 的 venv）
+reharn --help
+reharn doctor --venv /path/to/venv --json
+
+# 3. 驗證 ReHarn 自身盲測（從原始碼目錄執行）
+pytest -q --import-mode=importlib units/*/test_blind.py
+
+# 4. 產生 host-only 組態檔（API 模式）或依 docs/maintainer.zh-TW.md 執行（Host-Agent 模式）
+reharn init --mode api --output /tmp/reharn.toml
 ```
 
 ---
@@ -74,7 +83,7 @@ cp reharn.toml.example /tmp/reharn.toml
 | [**AI Agent Playbook**](docs/agent-playbook.zh-TW.md)（[EN](docs/agent-playbook.md)） | **所有 AI Agent（必讀）** | 不可妥協的角色邊界、盲寫規則、KP0–KP4 契約、退件規則。 |
 | [**Maintainer 操作手冊**](docs/maintainer.zh-TW.md)（[EN](docs/maintainer.md)） | **Host-Agent Maintainer** | KP0–KP4 逐步操作 SOP、人類檢查點 H1–H4、實戰踩雷筆記。 |
 | [**Map Review Skill**](skills/reharn-map-review/SKILL.md) | **Maintainer（KP1a -> KP1b）** | 鎖定 `structure_map.md` 前的三視角審閱流程（地圖訊號、根因、後果評估）。 |
-| [**架構與 23 單元契約**](structure_map.md) | **貢獻者 / 稽核者** | ReHarn 自身的 Core / Adapters / Porcelain + Plumbing Units 架構與不變量。 |
+| [**架構與 29 單元契約**](structure_map.md) | **貢獻者 / 稽核者** | ReHarn 自身的 Core / 4-Port Supply Adapters / Porcelain + Plumbing Units 架構與不變量。 |
 | [**驗收標準**](acceptance.md) | **稽核者** | KP0–KP4 通過與阻擋的驗收定義。 |
 | [**實戰紀錄與 CLI 佇列**](benchmarks/open_repo_targets.md) | **人類與 Maintainer** | 真實開源專案掃描總帳、簽核收據與 CLI C1–C6 進度。 |
 

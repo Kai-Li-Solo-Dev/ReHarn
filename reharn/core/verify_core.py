@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 
 from reharn.core.ir_core import (
@@ -15,6 +17,10 @@ from reharn.core.ir_core import (
 from reharn.core.role_contract_core import verify_cross_model_diversity
 
 _DECIDED_VERDICTS: tuple[str, ...] = ("ACCEPT", "WAIVE", "ACCEPTED", "WAIVED")
+_HMAC_DOMAIN: str = "reharn-audit-v1"
+_MIN_HMAC_KEY_BYTES: int = 32
+_SHA256_HEX_LEN: int = 64
+_HEX_CHARS: str = "0123456789abcdefABCDEF"
 
 
 def _make_finding(code: str, pointer: str, message: str) -> Finding:
@@ -206,3 +212,98 @@ def verify_auditor_report(
         combined.append(_make_finding("AUDIT_VERDICT_FAIL", report.scope, "Audit reported FAIL"))
     env = seal_envelope("verify_core", "system", (report.scope,), (), tuple(combined))
     return (env, decided)
+
+
+def _validate_hmac_key(key_bytes: object) -> str | None:
+    if not isinstance(key_bytes, bytes):
+        return "key_bytes must be bytes"
+    if len(key_bytes) < _MIN_HMAC_KEY_BYTES:
+        return f"key_bytes must be at least {_MIN_HMAC_KEY_BYTES} bytes"
+    return None
+
+
+def _validate_hmac_fields(fields: tuple[tuple[str, object], ...]) -> str | None:
+    for name, value in fields:
+        if not isinstance(value, str) or not value.strip():
+            return f"{name} must be a non-empty string"
+    return None
+
+
+def _build_receipt_payload(
+    stage: str,
+    scope_id: str,
+    receipt_fp: str,
+    builder_family: str,
+    auditor_family: str,
+) -> bytes:
+    items = [_HMAC_DOMAIN, stage, scope_id, receipt_fp, builder_family, auditor_family]
+    return json.dumps(items, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _prepare_receipt_payload(
+    key_bytes: object,
+    stage: str,
+    scope_id: str,
+    receipt_fp: str,
+    builder_family: str,
+    auditor_family: str,
+) -> tuple[bytes | None, str]:
+    key_err = _validate_hmac_key(key_bytes)
+    if key_err is not None:
+        return (None, key_err)
+    fields: tuple[tuple[str, object], ...] = (
+        ("stage", stage), ("scope_id", scope_id), ("receipt_fp", receipt_fp),
+        ("builder_family", builder_family), ("auditor_family", auditor_family),
+    )
+    field_err = _validate_hmac_fields(fields)
+    if field_err is not None:
+        return (None, field_err)
+    payload = _build_receipt_payload(stage, scope_id, receipt_fp, builder_family, auditor_family)
+    return (payload, "")
+
+
+def _is_valid_sha256_hex(sig: object) -> bool:
+    if not isinstance(sig, str) or len(sig) != _SHA256_HEX_LEN:
+        return False
+    for ch in sig:
+        if ch not in _HEX_CHARS:
+            return False
+    return True
+
+
+def compute_receipt_hmac(
+    key_bytes: bytes,
+    stage: str,
+    scope_id: str,
+    receipt_fp: str,
+    builder_family: str,
+    auditor_family: str,
+) -> str:
+    payload, err = _prepare_receipt_payload(
+        key_bytes, stage, scope_id, receipt_fp, builder_family, auditor_family
+    )
+    if payload is None:
+        raise ValueError(err)
+    return hmac.new(key_bytes, payload, hashlib.sha256).hexdigest()
+
+
+def verify_receipt_hmac(
+    key_bytes: bytes,
+    stage: str,
+    scope_id: str,
+    receipt_fp: str,
+    builder_family: str,
+    auditor_family: str,
+    signature_hex: str,
+) -> tuple[bool, str]:
+    payload, err = _prepare_receipt_payload(
+        key_bytes, stage, scope_id, receipt_fp, builder_family, auditor_family
+    )
+    if payload is None:
+        return (False, err)
+    if not _is_valid_sha256_hex(signature_hex):
+        return (False, "malformed signature hex")
+    expected = hmac.new(key_bytes, payload, hashlib.sha256).hexdigest()
+    if hmac.compare_digest(expected, signature_hex.lower()):
+        return (True, "ok")
+    return (False, "signature mismatch")

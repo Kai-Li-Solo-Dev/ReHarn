@@ -1,92 +1,123 @@
-# ReHarn `0.5.0` KP1a Reconstruction Map — Core vs. Supply 4-Port Architecture, Two-Process Zone Supervisor & Role-Custody Hardening (24 Units)
+# ReHarn `0.6.0` Locked Structure Map — Pre-Scan Planner (`scan_plan_core`), Compact Zone Tracing, Anti-Forgery Audit Custody, Sandbox Hygiene & `local_gates` Decomposition (29 Units)
 
 ## KP0 Baseline Summary
 
-- **Legacy Repo**: `/home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_050/_legacy_base` (`0.4.4`, read-only)
+- **Legacy Repo**: `/home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_060/_legacy_base` (`0.5.0`, commit `4b28b69`, read-only)
 - **KP0 Surface Baseline (`metadata/surface_baseline.json`)**:
-  - `baseline_fp`: `a710caee6c9a3886381cf2562954d8d3aeb973553692642d6ee6f105d2ee0de4`
+  - `baseline_fp`: `e085d76c09f383549876ddade58c1e7dd2e456b7b4ad55e35eff28bcb16a6177`
   - `lang`: `python`
-  - `reharn/` package files: `30` (`23` units + `7` `__init__.py` markers)
-  - `env_signal_count`: `93` (`dynamic_env_count`: `3`)
-  - `CLI entrypoint`: `reharn = reharn.units.cli:main` (expanding from 13 to 14 registered verbs: 6 Porcelain All-API + 8 Plumbing Host-Agent including `record-audit`, plus `--help`/`-h`/`help`)
+  - `reharn/` package files: `31` (`24` units + `7` `__init__.py` markers)
+  - `env_signal_count`: `82` (`dynamic_env_count`: `2`)
+  - `CLI entrypoint`: `reharn = reharn.units.cli:main` (14 registered verbs: 6 Porcelain All-API + 8 Plumbing Host-Agent including `record-audit`, plus `--help`/`-h`/`help`)
+  - `public_inventory.json`: `166` exports, `115` function signatures, `1` CLI script, `15` env keys
 
-## Architectural Upgrade Summary (`0.4.4` -> `0.5.0`)
+## Architectural Upgrade Summary (`0.5.0` -> `0.6.0`)
 
-### 1. Core vs. Supply 4-Port Split (Multi-Language Ready: Python, Go, Rust, C, Blood)
-- **`ir_core` (`adapt`)**:
-  - Add frozen `TestDiscoveryPlan(test_paths: tuple[str, ...], doctest_paths: tuple[str, ...], runner_hint: str, config_files: tuple[str, ...], extra_args: tuple[str, ...] = ())` registered in `IR_RECORD_TYPES`.
-  - Add optional `baseline_test_count: int = 0` on `SurfaceBaseline` (preserving backward compatibility with existing callers).
-- **`ports_core` (`adapt`, `INTENTIONAL_BREAK` on `LanguageAdapter` field narrowing)**:
-  - Split the overloaded 12-op `LanguageAdapter` into 3 orthogonal, language-neutral Supply ports (+ unchanged 5-op `SandboxDriver`), removing `pytest`/`pip` from port names and ops (while `pipeline_core` CLI `--test-runner` choices and `HarnessConfig.target_venv` remain for backward compatibility until a future multi-language config schema update):
-    1. `LanguageAdapter` (8 static ops): `observe_legacy`, `extract_public_surface`, `parse_and_map`, `extract_links`, `extract_signature_ir`, `validate_signatures`, `extract_static_env`, `validate_blind_test_ast`.
-    2. `TestSupply` (4 ops): `discover_test_plan`, `stage_blind_test_path`, `build_zone_probe_invocation`, `parse_fd_trace`.
-    3. `ToolchainSupply` (4 ops): `check_toolchain`, `resolve_supply_mounts`, `build_check_steps`, `build_publish_steps` — single owner for `doctor` preflight, language-specific read-only supply path declarations (`venv`, `~/.blood`, `CARGO_HOME`, `GOMODCACHE`), compile/verify checks, and KP4 publish smoke.
-    4. `SandboxDriver` (unchanged 5 ops): `stage_slice`, `resolve_runtime_mounts`, `probe_driver`, `run_in_room`, `run_publish_steps`.
-  - Add `validate_test_supply` and `validate_toolchain_supply` validators alongside `validate_language_adapter`, `validate_sandbox_driver`, and `resolve_plugin_id`.
-- **`zone_chain_core` (`adapt`)**:
-  - Add `verify_test_count_preserved(baseline_passed: int, post_passed: int, pointer: str) -> tuple[Finding, ...]` emitting blocking `TEST_COUNT_REGRESSION` whenever `baseline_passed > 0 and post_passed < baseline_passed`.
+### 1. Co-Designed Zone Trace Format & Qualified Spot IDs (P1 + P2)
+- **`py_static` (`adapt`, `adapter_lang`)**:
+  - Replace flat `ast.walk(tree)` function collection in `_collect_defs_in_file` with a recursive scope-tracking walker tracking enclosing `ClassDef` (`Cls.method`) and enclosing `FunctionDef`/`AsyncFunctionDef` (`outer.<locals>.inner`), matching Python 3.11+ `co_qualname`.
+  - Skip `@overload` / `@typing.overload` / `@typing_extensions.overload` stub definitions (non-executable type-checker stubs).
+  - Compute `first_lineno = min([node.lineno] + [d.lineno for d in node.decorator_list])` (matching CPython's `code.co_firstlineno` on decorated functions and `@property` accessors) for BOTH the `SpotTable` line field AND `:L<first_lineno>` disambiguation.
+  - Emit qualified spot IDs `<relpath>:<qualname>` when `(relpath, qualname)` is unique in the file; when 2 or more definitions share `(relpath, qualname)` (including `@property` getter/setter/deleter AND conditional `if`/`else` definitions), append `:L<first_lineno>` to **ALL** of them (`<relpath>:<qualname>:L<first_lineno>`).
+  - Emit `ComplexityMetric.symbol` using the qualified symbol name.
+- **`py_zone_probe` (`adapt`, `adapter_lang`)**:
+  - **Qualified Runtime Matching (P2)**: `_build_spot_index` indexes spots by `(relpath, qualname)` (and for `:L<first_lineno>` disambiguated definitions, by `(relpath, qualname, first_lineno)`) plus `src/`-stripped aliases; `_make_tracer` matches using `frame.f_code.co_qualname` (Python 3.11+, falling back to `co_name`) and `frame.f_code.co_firstlineno` for disambiguated definitions (covering both `@property` accessors and conditional definitions).
+  - **Deduplicated Compact Trace Format & O(1) Fast Hit Tracking (P1)**: `_make_tracer` maps `spot_id -> int` indices on the child pipe, tracks `hit_spots` separately as an O(unique spots) deduplicated list, and deduplicates `chain_map[ep]` per entrypoint. When running large repos in `compact_hits` mode (signaled by `scan_plan_core`), uses a `seen_codes` O(1) skip set keyed by `(co_filename, co_qualname, co_firstlineno)` (NOT raw `CodeType` objects, which ignore `co_filename` in `__eq__`) so alternating call loops incur near-zero overhead and integer-indexed payloads stay tiny (< 5 KB for 1,000+ spots). The **Parent Supervisor** decodes integer spot indices back into string spot IDs using `cfg["spots"]` (failing with `malformed_child_trace` on any out-of-range index) before writing FD-3, so FD-3 remains string spot IDs compatible with `parse_verified_fd_trace`.
+  - **Graceful Chain Compaction & Supervisor-Owned Deadline Flush (P1, P7)**: Before framing on the child pipe, if the serialized JSON payload with full `chains` would exceed `_MAX_FRAME_BYTES` (4 MiB), `_child_main` compacts `chains` into a single O(unique spots) summary chain `[{"chain_id": "c0", "entrypoint": "<truncated_summary>", "ordered_spots": hit_spots}]` and appends `"chains_truncated"` to `failure_categories` (non-fatal when tests pass). For P7 timeout hit preservation, the probe stdin JSON carries optional `trace_mode` (`"full_chains"` | `"compact_hits"`, default `"full_chains"`) and `deadline_sec` (`int`, default `0` = disabled; `--timeout` requires `>= 5` seconds, and `local_sandbox` sets `deadline_sec = max(1, timeout_sec - 2)` with `grace_sec = min(1.5, max(0.2, (timeout_sec - deadline_sec) * 0.5))`). When `deadline_sec > 0` expires inside the **Parent Supervisor**, the supervisor sends `SIGTERM` ONLY to the child process and waits up to `grace_sec` for the child's lock-free `SIGTERM` handler (which MUST NOT acquire `trace_lock`, guards against double-flush, writes partial `hit_spots` with `exit_code = 124`, and exits `124`). If the child does not exit within `grace_sec`, the supervisor `SIGKILL`s the child and still writes a nonce-signed `exit_code = 124`, `fault_origin = "environment_error"`, `failure_categories = ("timeout",)` frame with empty hits to FD-3. `_validate_child_trace` accepts `child_rc == 124` matching `exit_code == 124`. `room_driver`'s outer timeout remains the hard last-resort kill switch (`SIGKILL`) while returning any FD-3 bytes already drained.
+  - **Environment Fault Classification (P8)**: Detect sandbox/environment failures (such as `"Could not determine home directory"` or sandbox path permission errors) inside `_run_with_pytest` / `_run_with_unittest` and classify them as `fault_origin = "environment_error"` with category `"sandbox_env_error"`.
+- **`scan_plan_core` (`reconstruct`, NEW `core`, zero-I/O)**:
+  - Pure deterministic pre-scan planner (`classify_test_risks`, `plan_repo_scan`, `merge_batch_traces`) that runs BEFORE invoking any sandbox: inspects spot count, discovered `test_paths` / `doctest_paths`, and static AST risk tags (`pty_risk` for `pexpect`/`pty`/`termios`, `network_risk` for `socket`/`urllib`/`requests`/`http.client`) to choose `single_shot` + `full_chains` (small repos) vs `batched` + `compact_hits` (medium/large repos, isolating risky files into dedicated batches).
+  - Deterministically merges multi-batch `ProbeTrace`s into a unified `ChainLock` + per-batch diagnostics so one failing/timed-out/PTY test file never wipes out hits from other batches.
+- **`zone_chain_core` (`adapt`, `core`)**:
+  - Extend `_is_env_category` to classify `"sandbox"`, `"home_dir"`, `"timeout"`, `"oversized"`, and `"no_tests_collected"` categories as `"environment_error"` rather than `"unit_under_test"`.
 
-### 2. Python Supply Layer & Two-Process Zone Security
-- **`py_static` (`adapt`)**:
-  - Exclude leading function docstring lines from `_compute_lines()` so `max_lines <= 25` never forces deleting doctests.
-  - Statically block probe-tampering primitives (`FORBIDDEN_PROBE_TAMPER`) in BOTH `parse_and_map_python` and `validate_blind_test_ast` even when `os`/`sys`/`threading` are whitelisted in `allowed_meta_imports`: `sys._getframe`, `sys.settrace`, `sys.setprofile`, `sys.monitoring`, `sys._current_frames`, `threading.settrace`, `os._exit`, AND dynamic `getattr(<os|sys|threading>, <forbidden_attr>)` (including aliased and `from ... import ...` forms).
-- **`py_zone_probe` (`adapt`, implements Python `TestSupply`)**:
-  - `discover_test_plan(repo_files, config_texts=())` detects `pytest.ini`, `pyproject.toml`, `setup.cfg`, and `tox.ini` `--doctest-modules` in addition to `test_*.py`/`*_test.py`.
-  - `stage_blind_test_path(work_dir, unit_id, test_file)` computes a traversal-safe staged path inside `work_dir`.
-  - `build_zone_probe_invocation(...)` runs a **Two-Process Parent Supervisor** inside the sandbox:
-    - Parent process owns `probe_nonce` and FD 3, calls Linux `PR_SET_DUMPABLE=0` (via `ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)` best-effort in the supervisor script) to block `/proc/<ppid>/mem` and `/proc/<ppid>/fd` inspection, strips `probe_nonce` from child stdin/env, and spawns the untrusted test child with `close_fds=True`.
-    - Communicates over a dedicated one-shot framed internal pipe (rejecting empty, malformed, oversized, or multiple JSON frames), verifies consistency between child `returncode` and reported `exit_code`/`cases_passed`, fails closed on `os._exit(0)` or missing/truncated child trace, and preserves `test_plan.extra_args` (e.g. `--doctest-modules`) and `test_plan.doctest_paths`.
-    - **Residual Risk**: When a unit whitelists `os`/`sys`, in-process tampering inside the untrusted child cannot be 100% eliminated by OS process separation alone; this is mitigated in depth by static `FORBIDDEN_PROBE_TAMPER` + KP4 cross-family diff audit, and verified by negative forgery tests.
-  - `build_publish_gate_steps` moves out of `py_zone_probe` into `py_toolchain`; retired `0.4.4` functions `discover_legacy_tests` and `build_zone_pytest_invocation` (along with `ports_core.LanguageAdapter` 12->8 field narrowing) are explicitly declared as `INTENTIONAL_BREAK` in `[surface.*]` for H1 human review.
-- **`py_toolchain` (`reconstruct`, NEW `reharn/adapters/lang/python/py_toolchain.py`, implements Python `ToolchainSupply`)**:
-  - Single owner for `check_python_toolchain` (checks `bin/python`/`bin/python3`, standalone uv CPython warning, AND `pip` availability warning suggesting `uv venv --seed --python /usr/bin/python3`), `resolve_python_supply_mounts`, `build_python_check_steps`, and `build_publish_gate_steps`.
-  - **Mount Boundary Division (`mount_builder` vs. `py_toolchain`)**: `mount_builder` (`preserve`) remains the generic OS sandbox mount staging/validation helper (`stage_room_slice`, `resolve_runtime_mounts`), while `py_toolchain.resolve_python_supply_mounts` owns Python-specific read-only supply path declarations (`target_venv`, resolved base Python prefix, `wheelhouse_dir`) so future Go/Rust/C/Blood toolchains plug in cleanly without touching `mount_builder`.
-- **`adapter_registry` (`adapt`)**:
-  - Expose `get_language_adapter`, `get_test_supply`, `get_toolchain_supply`, and `get_sandbox_driver` (validating each port via `ports_core`).
+### 2. Full Failure & Diagnostic Propagation (P3, P4, P5)
+- **P3 (Rich Scan Failure Diagnostics in `local_sandbox` + `local_scan`)**:
+  - `local_sandbox.run_zone_in_sandbox` and `run_cmd_in_sandbox` capture and return a bounded, secret-redacted stderr tail (`sanitize_display_output`) alongside `(rc, trace, chain_lock)`.
+  - `local_scan` propagates `trace.failure_categories`, `trace.fault_origin`, and the redacted stderr tail directly into `SCAN_TESTS_FAILED` / `SCAN_TESTS_TIMEOUT` finding messages and details rather than reporting only the exit code.
+- **P4 (Dark Spot Visibility in `local_scan`)**:
+  - `scan` includes dark spot names (bounded list in `details["dark_spots"]` and full sorted list in `surface_baseline.json`) and emits a non-blocking `WARNING` finding (`SCAN_DARK_SPOTS_PRESENT`) whenever `dark_count > 0`, while keeping `ok: true` (exit `0`) for reconnaissance scans.
+- **P5 (Explicit `UncheckedItem` Output in `local_sandbox` + `local_gate_stages`)**:
+  - `local_sandbox.seal_and_format_receipt` explicitly includes all `UncheckedItem` entries in receipt `details` (`unchecked_count`, `unchecked_scope` formatted as deterministic JSON list of `{"item": ..., "reason": ...}` in JSON mode or semicolon-separated `item: reason` entries in text mode) whenever `unchecked` is non-empty, guaranteeing `gate` never returns `ok: false` without an explicit explanation.
 
-### 3. Orchestration, `record-audit` & Host-Agent Role-Custody Hardening
-- **`room_runner`, `stage_baseline_map`, `stage_unit_verify` (`adapt`)**:
-  - Wire `TestSupply` and `ToolchainSupply` via `adapter_registry` (zero `build_zone_pytest_invocation` calls).
-  - Record `baseline_test_count` in KP0 `SurfaceBaseline` / `surface_baseline.json` and enforce `zone_chain_core.verify_test_count_preserved` in KP4.
-- **`pipeline_core` (`adapt`) + `cli` (`adapt`) + `host_ops` (`adapt`) — Host-Agent Audit Receipt Registration (`record-audit`)**:
-  - Register 14th CLI verb `record-audit` in `pipeline_core` (`reharn record-audit --stage kp1c|kp2b|kp4 --report <path> --legacy-repo <path> [--unit <id>] [--run-dir <path>] [--map <path>] [--builder-family <fam>] [--auditor-family <fam>] [--json]`), dispatched in `cli` -> `host_ops.run_record_audit(...)`.
-  - Add `--allow-unverified-receipts` boolean flag strictly scoped to `gate` in `pipeline_core`.
-  - `host_ops.run_record_audit` (adding `verify_core` to `host_ops` `depends_on`, clean `unit -> core`):
-    - Validates the JSON `AuditReport` via `verify_core.parse_audit_report` + `verify_core.verify_auditor_report` (enforcing `builder_family != auditor_family`, verbatim citations in source texts, exact file SHA-256 fingerprints, and zero blocking findings on `PASS`), and for `kp2b` also verifies `pipeline_core.verify_kp3_audit_seal` (`slice_fp`, `design_fp`, `test_fp`).
-    - Atomically writes the verified receipt to `<base_dir>/metadata/receipts/<stage>_<scope_id>.json` AND updates `<base_dir>/metadata/receipts/index.json` storing `expected_fp` (SHA-256 of receipt), `stage`, `scope_id`, `builder_family`, `auditor_family`, and target fingerprints.
-  - `host_ops.run_host_doctor` delegates `--venv` checks to `adapter_registry.get_toolchain_supply("python").check_toolchain(venv_path)`.
-- **`local_gates` (`adapt`)**:
-  - Wire `TestSupply` and `ToolchainSupply` (zero `build_zone_pytest_invocation` calls).
-  - **Pre-Execution Blind Test AST Gating**: Call `adapter.validate_blind_test_ast(test_source, internal_modules, unit.allowed_env)` on `test_blind.py` BEFORE executing any blind test in `scan --unit`, `gate kp3`, and `gate kp4`.
-  - **Zero-Dark Enforcement**: Enforce `zone_chain_core.verify_zero_dark_and_mocks` in BOTH `gate kp3` and `gate kp4`, blocking when `dark_spots > 0` or `zone_hit_count == 0` on non-empty spot tables.
-  - **Baseline Integrity & Test-Count Regression**:
-    - `run_local_scan`: include `baseline_test_count` AND `baseline_test_plan` (`test_paths`, `doctest_paths`, `extra_args`) **inside** the hashed core object BEFORE computing `baseline_fp` (so any tampering invalidates `baseline_fp`).
-    - `_gate_kp4`: when `surface_baseline.json` has `baseline_test_count > 0` and `baseline_test_plan`, replay that exact repo test plan on `target_root` inside the sandbox via `TestSupply` to measure `post_passed`, then enforce `zone_chain_core.verify_test_count_preserved(baseline_passed, post_passed, target_root)`. When `baseline_test_count == 0` (e.g. static-only scan or `--test-cmd` without structured trace), emit `UncheckedItem("test_count_regression", "No structured KP0 baseline_test_count available")` rather than silently skipping.
-  - **Role-Custody / Anti-Maintainer-Self-Edit Guards**:
-    1. **KP0 Hash-Based `LEGACY_ROOT_MUTATED` + Auxiliary `LEGACY_ROOT_DIRTY`**: Whenever `metadata/surface_baseline.json` exists, `gate kp3` and `gate kp4` compare live `legacy_root` `file_hashes` directly against KP0 `surface_baseline.json` `file_hashes` — any mismatch emits blocking `LEGACY_ROOT_MUTATED` (catching both `git commit` bypass and non-git `_legacy_base`). Retain `git status --porcelain` (`LEGACY_ROOT_DIRTY`) as an auxiliary check when `.git` exists.
-    2. **Fail-Closed Host-Agent Audit Receipt Verification**:
-       - Default-on in `gate kp3` (requires verified `kp1c` map + selected `kp2b` unit receipts) and `gate kp4` (requires verified `kp1c` + all active `kp2b` unit receipts): reads `<base_dir>/metadata/receipts/index.json` + receipt files, verifies receipt SHA-256 against `expected_fp`, re-runs `verify_core.verify_auditor_report` (checking current `structure_map.md` / `design.md` / `test_blind.py` SHA-256, cross-family diversity, verbatim citations, zero blocking findings) and `verify_kp3_audit_seal` for `kp2b`. Missing/invalid receipts emit blocking `AUDIT_RECEIPT_MISSING` / `AUDIT_RECEIPT_INVALID`.
-       - Explicit opt-out `--allow-unverified-receipts` (boolean flag on `gate`): skips receipt blocking for local dev / deterministic unit tests and emits `UncheckedItem("audit_receipt_custody", "explicitly bypassed via --allow-unverified-receipts")` (resolving to exit `1` via `resolve_exit_code`).
-       - **Residual Risk**: Under a single local OS user, `record-audit` + `gate` prevents accidental or drifting Maintainer bypasses, while intentional local forging by a compromised host user remains a residual risk mitigated by external cross-family CLI execution and human KP1b/KP4 review.
+### 3. Configurable Scan Modes, Batched Execution & Sandbox Hygiene (P6, P7, P8)
+- **P6 (Explicit Scan Modes & Doctest-Aware Auto-Discovery in `pipeline_core` + `scan_plan_core` + `local_scan`)**:
+  - Register `--run-tests` boolean flag on `scan` in `pipeline_core`.
+  - `local_scan` ALWAYS calls `test_supply.discover_test_plan(repo_files, config_texts)` (reading `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`) and explicitly reports `scan_mode` (`static_only | zone_auto | zone_paths | cmd`):
+    - `static_only` (no `--run-tests`, `--test-paths`, or `--test-cmd`): skips sandbox tests, reports `discovered_test_count` / `discovered_doctest_count`, and does NOT emit a misleading `SCAN_DARK_SPOTS_PRESENT` warning.
+    - `zone_auto` (`--run-tests` or `--test-paths auto`): plans and executes full discovered `test_paths` + `doctest_paths` + `extra_args` (minus `--exclude-tests`) via `scan_plan_core` (batched for medium/large repos).
+    - `zone_paths` (`--test-paths <csv>`): executes specified paths (preserving discovered `extra_args` and matching doctests, minus `--exclude-tests`) via `scan_plan_core`.
+- **P7 (Configurable `--timeout` & Supervisor-Owned Deadline Flush in `pipeline_core`, `room_driver`, `py_zone_probe`, `local_sandbox`, `local_scan`, `local_gate_stages`)**:
+  - Register `--timeout <seconds>` (validated positive integer, default `60`, applied **per batch** in batched scans/replays) on `scan` and `gate` in `pipeline_core`.
+  - `local_sandbox.run_zone_in_sandbox` injects `deadline_sec = max(1, timeout_sec - 2)` and `trace_mode` (`"full_chains"` | `"compact_hits"`) into the probe stdin JSON payload before invoking `room_driver.run_room_process(..., timeout_sec)`.
+  - Inside the sandbox, the Parent Supervisor enforces `deadline_sec`, sends `SIGTERM` only to the child, receives the child's flushed partial frame, signs it with `nonce`, and writes it to FD-3 (`exit_code = 124`, `fault_origin = "environment_error"`, `failure_categories = ("timeout",)`). `room_driver._finish_proc` retains outer `SIGKILL` as the last-resort safety net and preserves any FD-3 bytes drained before timeout cleanup.
+- **P8 (Isolated Sandbox `HOME` in `room_driver`)**:
+  - `room_driver` NEVER forwards host `HOME`. For `bwrap`, `_wrap_bwrap` creates `/home/sandbox` inside `--tmpfs /home` (`--dir /home/sandbox`) and sets `child_env["HOME"] = "/home/sandbox"`. For `seatbelt` / `clean_dir`, `room_driver` creates a dedicated empty temporary directory `<work_dir>/.reharn_home` and sets `child_env["HOME"]` to it.
 
-### 4. Migration & Post-KP4 Sync Scope
-- **`tests/test_e2e_open_repo.py` (`adapt`)**: Update BOTH line 561 (`adapter.build_zone_pytest_invocation`) AND line 592 (`adapter.parse_fd_trace`) to use `adapter_registry.get_test_supply("python")` (`build_zone_probe_invocation` with `TestDiscoveryPlan`, and `parse_fd_trace`).
-- **Post-KP4 Repository Sync (outside `reharn/` overlay)**: After KP4 passes, synchronize `units/*/test_blind.py` (including new `units/py_toolchain/test_blind.py`), bump `pyproject.toml` to `0.5.0`, and update docs (`README.md`, `docs/agent-playbook.md`, `structure_map.md`) and archived benchmark patches.
+### 4. Strict Anti-Forgery Audit Receipt Custody with Operator Separation (P9)
+- **Threat Model (Operator Separation — Locked at H2)**:
+  - Because HMAC-SHA256 is symmetric, the host-only `0o600` signing key MUST be held exclusively by the **Human / CI operator** under a **separate OS UID, separate host, or CI secret store** (never placed in the repo, run-dir, overlay, target-repo, venv, or readable by the Maintainer AI agent; `0o600` + `st_uid == geteuid()` does NOT protect against same-UID processes). HMAC proves operator sign-off on a verified report, not live model execution; the operator must obtain or confirm the cross-family auditor report before signing and run gates from a trusted ReHarn installation.
+  - During development, the Maintainer agent runs `gate kp3`/`kp4 --allow-unverified-receipts` to receive deterministic diagnostics (which emits `UncheckedItem("audit_receipt_custody", ...)` -> exit `1`, never green).
+  - Combining `--audit-key` (or `REHARN_AUDIT_KEY_FILE`) with `--allow-unsandboxed` (`clean_dir`) MUST fail closed (`AUDIT_KEY_UNSANDBOXED_FORBIDDEN`) before executing any tests, preventing untrusted code from reading the key path or file under the operator's UID.
+  - Only the Human / CI operator holding the external key executes signed `reharn record-audit --audit-key <path> --auditor-family <fam>` and green `reharn gate kp3|kp4 --audit-key <path>`.
+- **`verify_core` (`adapt`, `core`, zero I/O, pure stdlib `hmac` + `hashlib` + `json`)**:
+  - Add `compute_receipt_hmac(key_bytes, stage, scope_id, receipt_fp, builder_family, auditor_family) -> str` and constant-time `verify_receipt_hmac(key_bytes, stage, scope_id, receipt_fp, builder_family, auditor_family, signature_hex) -> tuple[bool, str]` over canonical compact JSON `json.dumps(["reharn-audit-v1", stage, scope_id, receipt_fp, builder_family, auditor_family], separators=(",", ":"), ensure_ascii=True)` (eliminating delimiter-injection ambiguity), failing closed if `len(key_bytes) < 32` or any field is empty.
+- **`trust_store_io` (`adapt`, `unit`)**:
+  - Single privileged owner of host-only signing key loading via `load_audit_signing_key(key_path: str | None, forbidden_roots: tuple[str, ...]) -> tuple[bytes | None, str]`.
+  - Reads explicit `--audit-key <path>` or `REHARN_AUDIT_KEY_FILE` (declared in `trust_store_io.allowed_env`), opening with `os.open(..., os.O_RDONLY | os.O_NOFOLLOW)` and validating via `os.fstat(fd)` (no TOCTOU race): regular file (`S_ISREG`), owner matches `os.geteuid()`, strict `0o600` permissions (`(st_mode & 0o077) == 0`), resolved path strictly outside ALL `forbidden_roots`, and `>= 32` bytes of key material.
+- **`pipeline_core` (`adapt`, `core`)**:
+  - Add `--audit-key` value flag to `record-audit` and `gate`.
+  - Add `--require-kp4-receipt` boolean flag strictly scoped to `gate`.
+- **`host_ops.run_record_audit` (`adapt`, `unit`)**:
+  - **Requires explicit `--auditor-family`** (fails closed with `RECORD_AUDIT_MISSING_AUDITOR_FAMILY` if omitted; never falls back to `report.auditor_family`).
+  - After validating `AuditReport` via `verify_core.verify_auditor_report` (+ `verify_kp3_audit_seal` for `kp2b`), loads the host-only key via `trust_store_io.load_audit_signing_key` (passing all roots known to `record-audit`: `legacy_root` and `base_dir`; `gate` enforces full `forbidden_roots` including `overlay`, `target_repo`, and `venv`) and **fails closed** (`AUDIT_KEY_UNAVAILABLE` / `AUDIT_KEY_INSECURE`) if no valid external key is provided — rejecting unsigned/self-filled receipts.
+  - Signs the receipt with `verify_core.compute_receipt_hmac` and writes `custody_scheme = "hmac-sha256-v1"` and `hmac_sha256` into `metadata/receipts/index.json`.
+- **`local_receipts` (`reconstruct`, `unit`, called by `local_gate_stages`)**:
+  - Unless explicitly bypassed with `--allow-unverified-receipts` (which emits `UncheckedItem("audit_receipt_custody", ...)` -> exit `1`), loads the host-only key via `trust_store_io.load_audit_signing_key` (with full `forbidden_roots`: `legacy_root`, `base_dir`, `overlay_dir`, `target_repo`, `venv_path`) and verifies every required receipt (`kp1c:map` + selected `kp2b:<unit>` in `gate kp3`; `kp1c:map` + all active `kp2b:<unit>` in `gate kp4`, plus `kp4:kp4` when `--require-kp4-receipt` is set):
+    1. Rejects missing or unsigned receipts (`AUDIT_RECEIPT_MISSING` / `AUDIT_RECEIPT_UNSIGNED`),
+    2. Verifies receipt SHA-256 against `expected_fp`,
+    3. Verifies constant-time HMAC-SHA256 via `verify_core.verify_receipt_hmac` (`AUDIT_RECEIPT_SIGNATURE_INVALID`),
+    4. Re-runs `verify_core.verify_auditor_report` (+ `verify_kp3_audit_seal` for `kp2b`) against live artifacts,
+    5. When `require_kp4=True`, compares `live_diff_fp` (SHA-256 of the live `diff_text` returned by `repo_io.apply_overlay_as_patch` in the current `gate kp4` run) against the `kp4.diff` fingerprint in the signed KP4 receipt, emitting `BLOCKING` `AUDIT_RECEIPT_STALE_DIFF` on mismatch (blocking post-audit overlay tampering).
+  - Staged KP4 workflow (Human/CI operator holds key): run `gate kp4` (verifies signed `kp1c` + all `kp2b` receipts + full system/batched-replay/publish-wheel gates) -> `export-patch` -> `record-audit --stage kp4 --auditor-family <fam> --audit-key <key>` -> `gate kp4 --require-kp4-receipt --audit-key <key>` (verifies signed `kp4` receipt bound to live `diff_text` SHA-256).
 
-## Architecture Synthesis & Surgical Cut Plan (`0.4.4` -> `0.5.0`)
+### 5. `doctor` Default `python3` Check (P10)
+- **`py_toolchain` (`adapt`, `adapter_lang`)**:
+  - When `check_python_toolchain(None)` is called (no `--venv`), resolve `python3` strictly using the sandbox room's effective PATH (`shutil.which("python3", path="/usr/bin:/bin")`) with **no fallback to host `sys.executable`** (if missing from `/usr/bin:/bin`, emit **`BLOCKING`** `DOCTOR_PYTHON_MISSING`).
+  - For BOTH `--venv` and default `python3`, inspect the resolved interpreter's prefix for exact `pip` binaries (`bin/pip`, `bin/pip3`, `bin/pip3.<minor>` — NEVER matching `pipx`/`pipenv`) or `site-packages/pip` / `dist-packages/pip`, emitting **`BLOCKING`** `DOCTOR_VENV_PIP_MISSING` whenever `pip` is unavailable.
+- **`host_ops.run_host_doctor` (`adapt`, `unit`)**:
+  - Always invoke `adapter_registry.get_toolchain_supply("python").check_toolchain(venv_path)` even when `--venv` is omitted, reporting the inspected Python binary and propagating any `DOCTOR_VENV_PIP_MISSING` / `DOCTOR_UV_STANDALONE_PYTHON` findings.
 
-- **Topology**: 3-Layer / 5-Tier Strict DAG (`24` units: `core` 1–9 -> `adapter_lang` 10–12 | `adapter_sandbox` 13–14 -> `adapter_registry` 15 -> `unit` 16–24). Zero tier exceptions, zero circular dependencies.
-- **Cut Ratio (`31` `reharn/` package files + `1` e2e test file)**:
-  - **`preserve` (17 of 31 package files = 54.8%; 10 of 24 units)**: Byte-for-byte SHA-256 locked to KP0 `surface_baseline.json` (`7` `__init__.py` markers + `role_contract_core`, `map_core`, `map_to_env_core`, `verify_core`, `room_core`, `mount_builder`, `room_driver`, `repo_io`, `trust_store_io`, `model_gateway`).
-  - **`adapt` (13 of 24 units + `tests/test_e2e_open_repo.py`)**: `ir_core`, `ports_core`, `zone_chain_core`, `pipeline_core`, `py_static`, `py_zone_probe`, `adapter_registry`, `room_runner`, `stage_baseline_map`, `stage_unit_verify`, `local_gates`, `host_ops`, `cli`, plus `tests/test_e2e_open_repo.py`.
-  - **`reconstruct` (1 NEW unit)**: `py_toolchain` (`reharn/adapters/lang/python/py_toolchain.py`).
+### 6. Decomposition of `local_gates.py` (2,725 Lines -> 5 Cohesive `unit`-Tier Modules)
+- **`local_sandbox`** (`reconstruct`, NEW `reharn/units/local_sandbox.py`): Shared Host-Agent sandbox execution (`run_zone_in_sandbox`, `run_cmd_in_sandbox`), isolated tree copy, `resolve_local_paths`, `resolve_timeout_sec`, `verify_legacy_integrity` (`LEGACY_ROOT_MUTATED` + auxiliary `LEGACY_ROOT_DIRTY`), redacted stderr tail capture (P3), and `seal_and_format_receipt` with explicit `UncheckedItem` rendering (P5).
+- **`local_receipts`** (`reconstruct`, NEW `reharn/units/local_receipts.py`): Cryptographic HMAC-SHA256 audit receipt verification (`verify_stage_audit_receipts`) for `kp1c`, `kp2b`, and `kp4` (P9).
+- **`local_scan`** (`reconstruct`, NEW `reharn/units/local_scan.py`): Standalone repo & `--unit` scan (`execute_local_scan`) implementing P3, P4, P6, and P7.
+- **`local_gate_stages`** (`reconstruct`, NEW `reharn/units/local_gate_stages.py`): Deterministic `gate kp1`, `gate kp3`, and `gate kp4` evaluation (`execute_local_gate`) delegating to `local_sandbox` and `local_receipts`.
+- **`local_gates`** (`adapt`, `reharn/units/local_gates.py`): Thin public facade (~250 lines) preserving ALL 4 existing public entrypoints (`run_local_scan`, `run_local_gate`, `run_export_patch`, `run_local_report`) with zero breaking changes to `cli` or external callers.
+
+### 7. Post-KP4 Repository Sync Plan (P11 + P12)
+Outside the `reharn/` package overlay, after KP4 passes:
+1. **P11 (CI `real_bwrap` E2E)**: Update `.github/workflows/ci.yml` on Linux to install `bubblewrap` (`sudo apt-get install -y bubblewrap`) and run the full KP0->KP4 `real_bwrap` E2E test suite (removing `-k "not real_bwrap"`).
+2. **P12 (Self Zero-Dark + `repo_io` Blind Test Compatibility)**:
+   - Update `units/repo_io/test_blind.py` so `REHARN_CONFIG` tests comply with `py_static.validate_blind_test_ast` (`DYNAMIC_ENV_READ`) and pass `reharn scan --unit repo_io`.
+   - Re-scan all 29 units under the new P2 qualified spot IDs and add blind tests across all units with dark spots (including `map_core`, `room_core`, `room_driver`, `trust_store_io`, `verify_core`, `py_static`, `room_runner`, `stage_baseline_map`, `scan_plan_core`, and the 4 new `local_*` units) until ReHarn achieves `0` dark spots across its entire self-codebase.
+3. **Version & Doc Sync**: Bump `pyproject.toml` to `0.6.0` and synchronize `spec.md`, `acceptance.md`, `structure_map.md`, `README.md`, `README.zh-TW.md`, `docs/agent-playbook.md`, and `docs/maintainer.md` (including Operator Separation rules for P9) to `0.6.0` (29 units).
+
+## Architecture Synthesis & Surgical Cut Plan (`0.5.0` -> `0.6.0`)
+
+- **Topology**: 3-Layer / 5-Tier Strict DAG (`29` units: `core` 1–10 -> `adapter_lang` 11–13 | `adapter_sandbox` 14–15 -> `adapter_registry` 16 -> `unit` 17–29). Zero tier exceptions, zero circular dependencies.
+- **Cut Ratio (`36` `reharn/` package files)**:
+  - **`preserve` (21 of 36 package files = 58.3%; 14 of 29 units)**: Byte-for-byte SHA-256 locked to KP0 `surface_baseline.json` (`7` `__init__.py` markers + `ir_core`, `ports_core`, `role_contract_core`, `map_core`, `map_to_env_core`, `room_core`, `mount_builder`, `adapter_registry`, `repo_io`, `model_gateway`, `room_runner`, `stage_baseline_map`, `stage_unit_verify`, `cli`).
+  - **`adapt` (10 of 29 units)**: `zone_chain_core`, `verify_core`, `pipeline_core`, `py_static`, `py_zone_probe`, `py_toolchain`, `room_driver`, `trust_store_io`, `local_gates`, `host_ops`.
+  - **`reconstruct` (5 NEW units)**: `scan_plan_core`, `local_sandbox`, `local_receipts`, `local_scan`, `local_gate_stages`.
+- **Public Surface Compatibility**: `0` `INTENTIONAL_BREAK`s; all 166 exports and 115 public signatures from `0.5.0` remain `KEEP_COMPAT`.
 
 ## Map Metadata, Target Policy, Tier Policy, Repo Cut & Public Surface
 
 ```toml
 [map_meta]
-version = "0.5.0"
-baseline_commit = "0.4.4"
+version = "0.6.0"
+baseline_commit = "4b28b69"
 scenarios_sha256 = ""
 
 [target_policy]
@@ -120,6 +151,12 @@ unit = ["core", "adapter_registry", "unit"]
 [ir_schema]
 TestDiscoveryPlan = "test_paths:tuple[str,...], doctest_paths:tuple[str,...], runner_hint:str, config_files:tuple[str,...], extra_args:tuple[str,...]=()"
 SurfaceBaseline = "legacy_fp:str, surfaces:tuple[SurfaceEntry,...], surface_tests_fp:str, public_inventory:PublicSurfaceInventory, live_files:tuple[str,...], baseline_fp:str, unchecked_scope:tuple[UncheckedItem,...]=(), baseline_test_count:int=0"
+SpotTable = "spots:tuple[tuple[str,str,int,str],...] where line is first_lineno=min([node.lineno]+[d.lineno for d in node.decorator_list]); spot_id is '<relpath>:<qualname>' when unique, or '<relpath>:<qualname>:L<first_lineno>' on ALL definitions sharing (relpath, qualname) (including @property accessors and conditional defs)"
+ProbeTrace = "nonce:str, exit_code:int, cases_passed:int, cases_failed:int, failure_categories:tuple[str,...], fault_origin:str, chains:tuple[ExecutionChain,...], hit_spots:tuple[str,...], internal_mock:bool"
+ScanBatch = "defined in scan_plan_core (ir_core preserved): batch_id:str, test_paths:tuple[str,...], doctest_paths:tuple[str,...], extra_args:tuple[str,...], risk_tags:tuple[str,...], timeout_sec:int"
+ScanExecutionPlan = "defined in scan_plan_core (ir_core preserved): strategy:str ('single_shot'|'batched'), trace_mode:str ('full_chains'|'compact_hits'), batches:tuple[ScanBatch,...], total_test_files:int"
+BatchTraceResult = "defined in scan_plan_core (ir_core preserved): batch_id:str, test_paths:tuple[str,...], exit_code:int, trace:ProbeTrace, stderr_tail:str, risk_tags:tuple[str,...]"
+MergedScanResult = "defined in scan_plan_core (ir_core preserved): chain_lock:ChainLock, cases_passed:int, cases_failed:int, failed_batches:tuple[tuple[str,int,str,tuple[str,...],str],...], all_passed:bool, partial_batches:bool"
 
 [port_schema]
 LanguageAdapter = "frozen port dataclass defined in ports_core holding the 8 static language_adapter_port callables"
@@ -164,7 +201,7 @@ required_ops = [
   "run_publish_steps",
 ]
 
-# --- Repo Cut Plan (17 preserve + 13 adapt + 1 reconstruct = 31 package files, plus 1 adapt test file) ---
+# --- Repo Cut Plan (21 preserve + 10 adapt + 5 reconstruct = 36 package files) ---
 
 [repo_cut.pkg_init]
 path = "reharn/__init__.py"
@@ -217,230 +254,248 @@ rationale = "Empty package marker."
 
 [repo_cut.ir_core]
 path = "reharn/core/ir_core.py"
-cut_scope = "adapt"
+cut_scope = "preserve"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Add frozen TestDiscoveryPlan registered in IR_RECORD_TYPES and optional baseline_test_count: int = 0 on SurfaceBaseline."
+rationale = "Frozen IR dataclasses already carry failure_categories, fault_origin, hit_spots, chains, UncheckedItem, and TestDiscoveryPlan; untouched in 0.6.0."
 
 [repo_cut.ports_core]
 path = "reharn/core/ports_core.py"
-cut_scope = "adapt"
+cut_scope = "preserve"
 subsystem = "core"
-compat_verdict = "INTENTIONAL_BREAK"
-rationale = "Split 12-op LanguageAdapter into 8-op LanguageAdapter + 4-op TestSupply + 4-op ToolchainSupply (+ unchanged 5-op SandboxDriver) with validators; LanguageAdapter field reduction (12->8) is declared INTENTIONAL_BREAK."
+compat_verdict = "KEEP_COMPAT"
+rationale = "4-port contracts already clean and stable from 0.5.0; untouched in 0.6.0."
 
 [repo_cut.role_contract_core]
 path = "reharn/core/role_contract_core.py"
 cut_scope = "preserve"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Single role source of truth and blindness wall; untouched in 0.5.0."
+rationale = "Role contracts, blindness wall, and display redaction; untouched in 0.6.0."
 
 [repo_cut.map_core]
 path = "reharn/core/map_core.py"
 cut_scope = "preserve"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Structure map parser and DAG validator; untouched in 0.5.0."
+rationale = "Structure map parser and DAG validator; untouched in 0.6.0 (dark spots closed via blind tests in post-KP4 sync)."
 
 [repo_cut.map_to_env_core]
 path = "reharn/core/map_to_env_core.py"
 cut_scope = "preserve"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Map-to-Env structural and security engine hardened in 0.4.4; untouched in 0.5.0."
+rationale = "Map-to-Env structural and security engine; untouched in 0.6.0."
 
 [repo_cut.zone_chain_core]
 path = "reharn/core/zone_chain_core.py"
 cut_scope = "adapt"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Add verify_test_count_preserved emitting blocking TEST_COUNT_REGRESSION when baseline_passed > 0 and post_passed < baseline_passed."
+rationale = "P8: classify sandbox/home_dir/timeout/oversized/no_tests_collected categories as environment_error rather than unit_under_test."
 
 [repo_cut.verify_core]
 path = "reharn/core/verify_core.py"
-cut_scope = "preserve"
+cut_scope = "adapt"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Cold audit report parser and verifier; untouched in 0.5.0."
+rationale = "P9: add pure stdlib HMAC-SHA256 receipt signing and constant-time verification (compute_receipt_hmac, verify_receipt_hmac)."
 
 [repo_cut.room_core]
 path = "reharn/core/room_core.py"
 cut_scope = "preserve"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Uses only the 8 static LanguageAdapter ops; untouched in 0.5.0."
+rationale = "HarnessConfig, RoomManifest, and SystemFnCall dispatch; untouched in 0.6.0."
 
 [repo_cut.pipeline_core]
 path = "reharn/core/pipeline_core.py"
 cut_scope = "adapt"
 subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Register 14th CLI verb record-audit (--stage kp1c|kp2b|kp4, --report, --legacy-repo, optional --unit/--run-dir/--map/--builder-family/--auditor-family/--json) and add --allow-unverified-receipts boolean flag strictly scoped to 'gate'."
+rationale = "P6/P7/P9: add --run-tests on scan, --timeout (positive int, default 60) on scan/gate, --audit-key on record-audit/gate, and --require-kp4-receipt boolean flag on gate."
+
+[repo_cut.scan_plan_core]
+path = "reharn/core/scan_plan_core.py"
+cut_scope = "reconstruct"
+subsystem = "core"
+compat_verdict = "KEEP_COMPAT"
+rationale = "NEW pure-stdlib core pre-scan planner and multi-batch trace merger enabling scalable scanning of medium and large repositories with risky-file batch isolation."
 
 [repo_cut.py_static]
 path = "reharn/adapters/lang/python/py_static.py"
 cut_scope = "adapt"
 subsystem = "adapter_lang"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Exclude leading function docstrings from _compute_lines() and statically block sys._getframe, sys.settrace, sys.setprofile, sys.monitoring, sys._current_frames, threading.settrace, os._exit, and dynamic getattr(<os|sys|threading>, <forbidden_attr>) (FORBIDDEN_PROBE_TAMPER) even when os/sys/threading are whitelisted."
+rationale = "P2: emit qualified spot IDs (<relpath>:<qualname>) tracking class and enclosing function scopes, skip @overload stubs, and disambiguate duplicate conditional defs with :L<lineno>."
 
 [repo_cut.py_zone_probe]
 path = "reharn/adapters/lang/python/py_zone_probe.py"
 cut_scope = "adapt"
 subsystem = "adapter_lang"
-compat_verdict = "INTENTIONAL_BREAK"
-rationale = "Implement Python TestSupply (discover_test_plan with doctest config detection, stage_blind_test_path, hardened two-process Parent Supervisor with PR_SET_DUMPABLE=0 and one-shot framed pipe, parse_verified_fd_trace); move build_publish_gate_steps to py_toolchain and retire discover_legacy_tests / build_zone_pytest_invocation."
+compat_verdict = "KEEP_COMPAT"
+rationale = "P1/P2/P8: match runtime frames via co_qualname + line fallback, deduplicate per-entrypoint chains separately from hit_spots with graceful 4MB summary compaction, and classify sandbox errors as environment_error."
 
 [repo_cut.py_toolchain]
 path = "reharn/adapters/lang/python/py_toolchain.py"
-cut_scope = "reconstruct"
+cut_scope = "adapt"
 subsystem = "adapter_lang"
 compat_verdict = "KEEP_COMPAT"
-rationale = "NEW Python ToolchainSupply unit owning check_python_toolchain (venv/uv/pip), resolve_python_supply_mounts, build_python_check_steps, and build_publish_gate_steps."
+rationale = "P10: when venv_path is omitted, inspect the actual python3 binary KP4 publish gate will execute (including pip availability across site-packages and dist-packages)."
 
 [repo_cut.mount_builder]
 path = "reharn/adapters/sandbox/mount_builder.py"
 cut_scope = "preserve"
 subsystem = "adapter_sandbox"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Generic OS sandbox mount staging/validation helper; language-specific supply path declarations live in ToolchainSupply."
+rationale = "Generic OS sandbox mount staging/validation helper; untouched in 0.6.0."
 
 [repo_cut.room_driver]
 path = "reharn/adapters/sandbox/room_driver.py"
-cut_scope = "preserve"
+cut_scope = "adapt"
 subsystem = "adapter_sandbox"
 compat_verdict = "KEEP_COMPAT"
-rationale = "OS isolation sandbox driver hardened in 0.4.4; untouched in 0.5.0."
+rationale = "P7/P8: provision dedicated empty temporary HOME inside sandbox (never host HOME) and preserve partial FD-3 bytes drained before timeout cleanup."
 
 [repo_cut.adapter_registry]
 path = "reharn/adapters/registry.py"
-cut_scope = "adapt"
+cut_scope = "preserve"
 subsystem = "adapter_registry"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Expose get_language_adapter (8 static ops), get_test_supply (4 ops), get_toolchain_supply (4 ops), and get_sandbox_driver (5 ops)."
+rationale = "4-port plugin registry unchanged in 0.6.0."
 
 [repo_cut.repo_io]
 path = "reharn/units/repo_io.py"
 cut_scope = "preserve"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Dual-tree file I/O and overlay patch applier hardened in 0.4.4; untouched in 0.5.0."
+rationale = "Dual-tree file I/O and overlay patch applier; untouched in 0.6.0."
 
 [repo_cut.trust_store_io]
 path = "reharn/units/trust_store_io.py"
-cut_scope = "preserve"
+cut_scope = "adapt"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Privileged out-of-repo trust-root state I/O; untouched in 0.5.0."
+rationale = "P9: add load_audit_signing_key reading --audit-key or REHARN_AUDIT_KEY_FILE with strict 0o600 permissions outside repo and run-dir."
 
 [repo_cut.model_gateway]
 path = "reharn/units/model_gateway.py"
 cut_scope = "preserve"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "OpenAI/Anthropic HTTP model gateway hardened in 0.4.4; untouched in 0.5.0."
+rationale = "OpenAI/Anthropic HTTP model gateway; untouched in 0.6.0."
 
 [repo_cut.room_runner]
 path = "reharn/units/room_runner.py"
-cut_scope = "adapt"
+cut_scope = "preserve"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Wire TestSupply and ToolchainSupply via adapter_registry in _exec_zone_probe (zero build_zone_pytest_invocation calls)."
+rationale = "All-API clean-room runner; untouched in 0.6.0."
 
 [repo_cut.stage_baseline_map]
 path = "reharn/units/stage_baseline_map.py"
-cut_scope = "adapt"
+cut_scope = "preserve"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Wire TestSupply and ToolchainSupply via adapter_registry; pass config_texts to discover_test_plan and record baseline_test_count on SurfaceBaseline."
+rationale = "Porcelain All-API KP0-KP1c orchestrator; untouched in 0.6.0."
 
 [repo_cut.stage_unit_verify]
 path = "reharn/units/stage_unit_verify.py"
-cut_scope = "adapt"
+cut_scope = "preserve"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Wire TestSupply and ToolchainSupply via adapter_registry; enforce zone_chain_core.verify_test_count_preserved in KP4."
+rationale = "Porcelain All-API KP2a-KP4 orchestrator; untouched in 0.6.0."
+
+[repo_cut.local_sandbox]
+path = "reharn/units/local_sandbox.py"
+cut_scope = "reconstruct"
+subsystem = "units"
+compat_verdict = "KEEP_COMPAT"
+rationale = "NEW unit split from local_gates.py: shared sandbox execution, --timeout wiring (P7), redacted stderr tail capture (P3), legacy integrity guards, and explicit UncheckedItem receipt formatting (P5)."
+
+[repo_cut.local_receipts]
+path = "reharn/units/local_receipts.py"
+cut_scope = "reconstruct"
+subsystem = "units"
+compat_verdict = "KEEP_COMPAT"
+rationale = "NEW unit split from local_gates.py: P9 cryptographic HMAC-SHA256 audit receipt verification for kp1c, kp2b, and kp4 (--require-kp4-receipt)."
+
+[repo_cut.local_scan]
+path = "reharn/units/local_scan.py"
+cut_scope = "reconstruct"
+subsystem = "units"
+compat_verdict = "KEEP_COMPAT"
+rationale = "NEW unit split from local_gates.py: standalone repo and --unit scan with P3 diagnostics, P4 dark-spot listing + warning, P6 doctest discovery, and P7 timeout + partial hits."
+
+[repo_cut.local_gate_stages]
+path = "reharn/units/local_gate_stages.py"
+cut_scope = "reconstruct"
+subsystem = "units"
+compat_verdict = "KEEP_COMPAT"
+rationale = "NEW unit split from local_gates.py: deterministic gate kp1, kp3, and kp4 evaluators with P5 explicit unchecked reporting, P7 timeout, P8 environment_error handling, and P9 signed receipt checks."
 
 [repo_cut.local_gates]
 path = "reharn/units/local_gates.py"
 cut_scope = "adapt"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Wire TestSupply/ToolchainSupply, gate blind test AST pre-execution, enforce verify_zero_dark_and_mocks, KP0 file_hashes LEGACY_ROOT_MUTATED + auxiliary git LEGACY_ROOT_DIRTY, index.json-backed verify_auditor_report receipt custody, baseline_test_plan/count hashed into baseline_fp and replayed in gate kp4."
+rationale = "Thin facade preserving run_local_scan, run_local_gate, run_export_patch, and run_local_report while delegating scan/gate/sandbox/receipts to cohesive sibling units."
 
 [repo_cut.host_ops]
 path = "reharn/units/host_ops.py"
 cut_scope = "adapt"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Add run_record_audit (verifying and indexing KP1c/KP2b/KP4 receipts via verify_core) and delegate doctor --venv checks to ToolchainSupply.check_toolchain."
+rationale = "P9/P10: enforce HMAC-SHA256 host-key signing in record-audit (rejecting unsigned receipts) and always check default python3 toolchain in doctor when --venv is omitted."
 
 [repo_cut.cli]
 path = "reharn/units/cli.py"
-cut_scope = "adapt"
+cut_scope = "preserve"
 subsystem = "units"
 compat_verdict = "KEEP_COMPAT"
-rationale = "Dispatch new record-audit plumbing verb (14 total CLI verbs) to host_ops.run_record_audit."
-
-[repo_cut.e2e_open_repo_test]
-path = "tests/test_e2e_open_repo.py"
-cut_scope = "adapt"
-subsystem = "tests"
-compat_verdict = "KEEP_COMPAT"
-rationale = "Update direct adapter calls at BOTH line 561 (build_zone_pytest_invocation) and line 592 (parse_fd_trace) to use adapter_registry.get_test_supply('python') with TestDiscoveryPlan."
+rationale = "14-verb CLI dispatcher already forwards raw_opts and preserves JSON/text receipts; untouched in 0.6.0."
 
 [repo_cut.preserve_hashes]
 "reharn/__init__.py" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 "reharn/adapters/__init__.py" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 "reharn/adapters/lang/__init__.py" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 "reharn/adapters/lang/python/__init__.py" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"reharn/adapters/registry.py" = "71b93f270eb37e97e1595b78c22a8403e09f0378d80866d7d068d1d93e381140"
 "reharn/adapters/sandbox/__init__.py" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 "reharn/adapters/sandbox/mount_builder.py" = "bdc4775a757fd46e3b8e53f9789f40207ae287dab11b2b5d5d4201d221264211"
-"reharn/adapters/sandbox/room_driver.py" = "e89a69962f3871f336a452d0acc306de206a38725b81acace9b2c90404b66b80"
 "reharn/core/__init__.py" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"reharn/core/ir_core.py" = "329c52a9144046000ffb5ecd5aa87176ec38819cfb7427bf7d34bf1295d9b251"
 "reharn/core/map_core.py" = "630a8d3257b406cb271969717ab2523eb6bee6ab27ecb3135bb71fc2d19377dc"
 "reharn/core/map_to_env_core.py" = "cb3396443e9e3e97538e26034c9bbf8f22beb88073eb38845f8742d09d66cd71"
+"reharn/core/ports_core.py" = "ea327ad61ec8c7382b6e955b86793fe2c2ca0cf30a5ac52969afc5402a204051"
 "reharn/core/role_contract_core.py" = "6e315c5079c52271098ee70b8ec6ba538a27fea211cdbcd337dbfba81c52c97c"
 "reharn/core/room_core.py" = "666e5c052b5f079f7725bdbdc78ab298bc9e28aa5863c3305171daea73e02ecd"
-"reharn/core/verify_core.py" = "8dfecca99e009a0d975f9f7eb450624d31921c21d1f23813b364f229be31c312"
 "reharn/units/__init__.py" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"reharn/units/cli.py" = "59353edb24c971eb9bfb1e9e72a6d5d581d7739781cf11fe7e73ac47d9b4a28b"
 "reharn/units/model_gateway.py" = "f97cd565f24a851167ad745a216cca6809ca6e0df72e337edba1f7a8890019de"
 "reharn/units/repo_io.py" = "bdd289368831c880189186a7fc98426d93826edafd7e2863491dd4b7940cf2a1"
-"reharn/units/trust_store_io.py" = "7d3cd06de151356ce63cd992b22d6bcb5864793ec093b0bed53f2d4b1ad46c3f"
+"reharn/units/room_runner.py" = "06795e64f7763e58abdb790b6a36955f5354bcd308784316239f93c4bba07e8f"
+"reharn/units/stage_baseline_map.py" = "008dfed4e20bbeae0c71f1c225b6610396f71c0ca81080dc1181a33e58543f8d"
+"reharn/units/stage_unit_verify.py" = "e08ab69a6f426a247b03b00a8c14c6fef5db618068aa0f2b584e20b4b65d6a54"
 
 [surface.cli_reharn]
 surface_id = "reharn"
 kind = "cli"
 entrypoint = "reharn.units.cli:main"
-description = "Primary ReHarn CLI supporting 6 Porcelain All-API verbs, 8 Plumbing Host-Agent verbs (adding record-audit), and --help/-h usage."
+description = "Primary ReHarn CLI supporting 6 Porcelain All-API verbs, 8 Plumbing Host-Agent verbs (with --timeout, --audit-key, --require-kp4-receipt), and --help/-h usage."
 keep_verdict = "KEEP_COMPAT"
 
-[surface.narrowed_language_adapter]
-surface_id = "LanguageAdapter"
+[surface.local_gates_api]
+surface_id = "local_gates"
 kind = "public_api"
-entrypoint = "reharn.core.ports_core:LanguageAdapter"
-description = "Narrowed in 0.5.0 4-port split from 12 ops to 8 static ops; 4 runtime/supply ops moved to TestSupply and ToolchainSupply."
-keep_verdict = "INTENTIONAL_BREAK"
-
-[surface.retired_discover_legacy_tests]
-surface_id = "discover_legacy_tests"
-kind = "public_api"
-entrypoint = "reharn.adapters.lang.python.py_zone_probe:discover_legacy_tests"
-description = "Retired in 0.5.0 4-port split; replaced by TestSupply.discover_test_plan returning TestDiscoveryPlan."
-keep_verdict = "INTENTIONAL_BREAK"
-
-[surface.retired_build_zone_pytest_invocation]
-surface_id = "build_zone_pytest_invocation"
-kind = "public_api"
-entrypoint = "reharn.adapters.lang.python.py_zone_probe:build_zone_pytest_invocation"
-description = "Retired in 0.5.0 4-port split; replaced by language-neutral TestSupply.build_zone_probe_invocation with two-process Parent Supervisor."
-keep_verdict = "INTENTIONAL_BREAK"
+entrypoint = "reharn.units.local_gates"
+description = "Preserves run_local_scan, run_local_gate, run_export_patch, and run_local_report as a thin facade over local_sandbox, local_receipts, local_scan, and local_gate_stages."
+keep_verdict = "KEEP_COMPAT"
 ```
 
 ## Units
 
-### Layer 1: `core` (Orders 1–9)
+### Layer 1: `core` (Orders 1–10)
 
 ```toml
 [unit.ir_core]
@@ -448,16 +503,12 @@ unit_id = "ir_core"
 order = 1
 file = "reharn/core/ir_core.py"
 zone = "core"
-cut_scope = "adapt"
+cut_scope = "preserve"
 depends_on = []
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Define all frozen immutable IR dataclasses (adding TestDiscoveryPlan and SurfaceBaseline.baseline_test_count), validate deep immutability, compute SHA-256 fingerprints, seal FactEnvelope records, and resolve fail-closed exit codes."
-invariants = [
-  "Retains all 4 public signatures and all existing IR dataclasses unchanged",
-  "Adds frozen TestDiscoveryPlan(test_paths: tuple[str, ...], doctest_paths: tuple[str, ...], runner_hint: str, config_files: tuple[str, ...], extra_args: tuple[str, ...] = ()) registered in IR_RECORD_TYPES",
-  "Adds optional baseline_test_count: int = 0 on SurfaceBaseline (default 0 preserves backward compatibility; validate_ir_record rejects negative or bool baseline_test_count)",
-]
+responsibility = "Define all frozen immutable IR dataclasses, validate deep immutability, compute SHA-256 fingerprints, seal FactEnvelope records, and resolve fail-closed exit codes."
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -473,16 +524,12 @@ unit_id = "ports_core"
 order = 2
 file = "reharn/core/ports_core.py"
 zone = "core"
-cut_scope = "adapt"
+cut_scope = "preserve"
 depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "Define 4 orthogonal language-neutral port dataclasses (8-op LanguageAdapter, 4-op TestSupply, 4-op ToolchainSupply, 5-op SandboxDriver) and validate plugin operation sets."
-invariants = [
-  "Splits LanguageAdapter to 8 static ops (observe_legacy, extract_public_surface, parse_and_map, extract_links, extract_signature_ir, validate_signatures, extract_static_env, validate_blind_test_ast); 12->8 narrowing declared INTENTIONAL_BREAK",
-  "Defines TestSupply (4 ops: discover_test_plan, stage_blind_test_path, build_zone_probe_invocation, parse_fd_trace) and ToolchainSupply (4 ops: check_toolchain, resolve_supply_mounts, build_check_steps, build_publish_steps) with zero pytest/pip in port names or ops",
-  "SandboxDriver remains unchanged (5 ops); retains validate_language_adapter, validate_sandbox_driver, resolve_plugin_id and adds validate_test_supply, validate_toolchain_supply",
-]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -504,7 +551,7 @@ depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "Own the single declarative source of truth for all 5 AI roles + human, typed SystemFnSpec schemas, blindness walls, cross-model diversity checks, display redaction, and deterministic role packet contracts."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -528,7 +575,7 @@ depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "Parse structure_map.md TOML contracts, validate acyclic unit DAG and cross-unit handoffs, slice unit orders, and parse/validate DesignSpec and BlindTestSuite."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -553,7 +600,7 @@ depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "Map-to-Env structural and security verification engine with fail-closed preserve-hash completeness checks, exact INTENTIONAL_BREAK matching, and multi-module signature diff support."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -579,10 +626,10 @@ cut_scope = "adapt"
 depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Zone execution chain locking, fault origin classification, and baseline test-count preservation verification."
+responsibility = "Zone execution chain locking, fault origin classification (including sandbox/environment failure categories), and baseline test-count preservation verification."
 invariants = [
-  "Retains all 5 existing public signatures unchanged",
-  "Adds verify_test_count_preserved(baseline_passed: int, post_passed: int, pointer: str) -> tuple[Finding, ...] emitting blocking TEST_COUNT_REGRESSION when baseline_passed > 0 and post_passed < baseline_passed (returns () when baseline_passed <= 0 or post_passed >= baseline_passed)",
+  "Retains all 6 existing public signatures unchanged",
+  "classify_probe_fault classifies sandbox, home_dir, timeout, oversized, and no_tests_collected failure categories as environment_error rather than unit_under_test",
 ]
 max_cc = 6
 max_nesting = 3
@@ -601,12 +648,16 @@ unit_id = "verify_core"
 order = 7
 file = "reharn/core/verify_core.py"
 zone = "core"
-cut_scope = "preserve"
+cut_scope = "adapt"
 depends_on = ["ir_core", "role_contract_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Cold audit report parsing and verification."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+responsibility = "Cold audit report parsing, verification, and pure-stdlib HMAC-SHA256 audit receipt signing/verification."
+invariants = [
+  "Retains all 5 existing public signatures unchanged",
+  "compute_receipt_hmac computes canonical HMAC-SHA256 over compact JSON ['reharn-audit-v1', stage, scope_id, receipt_fp, builder_family, auditor_family] using stdlib hmac+hashlib+json and rejects keys < 32 bytes or empty fields",
+  "verify_receipt_hmac validates receipt signatures using constant-time hmac.compare_digest and fails closed on empty/malformed inputs",
+]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -616,6 +667,8 @@ public_signatures = [
   "def build_human_cards(items: tuple[HumanCard, ...]) -> tuple[HumanCard, ...]:",
   "def parse_audit_report(raw_json: str) -> AuditReport:",
   "def verify_auditor_report(report: AuditReport, source_texts: tuple[tuple[str, str], ...], expected_fingerprints: tuple[tuple[str, str], ...], builder_family: str, dispatched_auditor_family: str, optional_history: tuple[DecisionRecord, ...]) -> tuple[FactEnvelope, tuple[tuple[str, Finding], ...]]:",
+  "def compute_receipt_hmac(key_bytes: bytes, stage: str, scope_id: str, receipt_fp: str, builder_family: str, auditor_family: str) -> str:",
+  "def verify_receipt_hmac(key_bytes: bytes, stage: str, scope_id: str, receipt_fp: str, builder_family: str, auditor_family: str, signature_hex: str) -> tuple[bool, str]:",
 ]
 
 [unit.room_core]
@@ -628,7 +681,7 @@ depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "map_to
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "HarnessConfig parsing, RoomManifest admission, and zero-I/O SystemFnCall dispatch."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -648,11 +701,11 @@ cut_scope = "adapt"
 depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Parse/validate all 14 CLI commands (adding record-audit) plus --help/-h/help, compute canonical WorkspaceLayout paths, enforce REQUIRED_STAGE_GATES, route KP2b/KP3/KP4 outcomes, and format deterministic JSON/text CLI receipts."
+responsibility = "Parse/validate all 14 CLI commands (adding --run-tests on scan, --timeout on scan/gate, --audit-key on record-audit/gate, and --require-kp4-receipt on gate), compute canonical WorkspaceLayout paths, enforce REQUIRED_STAGE_GATES, route KP2b/KP3/KP4 outcomes, and format deterministic JSON/text CLI receipts."
 invariants = [
   "Retains all 9 public signatures unchanged",
-  "Registers 14th CLI verb 'record-audit' (requires --stage kp1c|kp2b|kp4, --report, --legacy-repo; requires --unit when --stage kp2b; accepts optional --run-dir, --map, --builder-family, --auditor-family, --json)",
-  "Adds --allow-unverified-receipts boolean flag strictly scoped to 'gate' (rejected on unrelated commands), preserving existing --allow-unsandboxed and --test-runner scoping on 'scan' and 'gate'",
+  "Adds --run-tests boolean flag on scan, --timeout value flag on scan and gate (validated integer >= 5 seconds, rejecting < 5 or non-integer values with CLI_INVALID_FLAG_VALUE)",
+  "Adds --audit-key value flag on record-audit and gate, and --require-kp4-receipt boolean flag strictly scoped to gate",
 ]
 max_cc = 6
 max_nesting = 3
@@ -668,25 +721,50 @@ public_signatures = [
   "def plan_seam_roundtrip(impacted_units: tuple[str, ...], roundtrip_count: int, max_roundtrips: int) -> tuple[str, tuple[str, ...], bool]:",
   "def format_cli_receipt(command: str, ok: bool, summary: str, details: tuple[tuple[str, str], ...], findings: tuple[Finding, ...], as_json: bool) -> str:",
 ]
+
+[unit.scan_plan_core]
+unit_id = "scan_plan_core"
+order = 10
+file = "reharn/core/scan_plan_core.py"
+zone = "core"
+cut_scope = "reconstruct"
+depends_on = ["ir_core", "zone_chain_core"]
+allowed_env = []
+allowed_meta_imports = []
+responsibility = "Zero-I/O pre-scan strategy planner and multi-batch trace merger enabling scalable repo scanning with risky-file isolation."
+invariants = [
+  "Pure stdlib, zero I/O, frozen dataclasses (ScanBatch, ScanExecutionPlan, BatchTraceResult, MergedScanResult)",
+  "classify_test_risks statically scans test file texts for PTY risk (pexpect, pty, termios) and network risk (socket, urllib, requests, http.client, httpx)",
+  "plan_repo_scan selects single_shot + full_chains for small repos (<= 20 test files and <= 500 spots with no isolated risky files) and batched + compact_hits for medium/large repos, isolating risky files into dedicated batches and chunking normal files into deterministic bounded batches",
+  "merge_batch_traces unions hit_spots, merges chains, aggregates cases_passed/cases_failed, isolates failed/timed-out batches with exact fault_origin and failure_categories, and seals the unified ChainLock via zone_chain_core.seal_chain_lock",
+]
+max_cc = 6
+max_nesting = 3
+max_lines = 25
+public_signatures = [
+  "def classify_test_risks(test_files: tuple[tuple[str, str], ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:",
+  "def plan_repo_scan(spot_count: int, test_plan: TestDiscoveryPlan, test_risks: tuple[tuple[str, tuple[str, ...]], ...], timeout_sec: int = 60, max_batch_size: int = 8) -> ScanExecutionPlan:",
+  "def merge_batch_traces(spot_table: SpotTable, batch_results: tuple[BatchTraceResult, ...]) -> MergedScanResult:",
+]
 ```
 
-### Layer 2: `adapters` (Orders 10–15)
+### Layer 2: `adapters` (Orders 11–16)
 
 ```toml
 [unit.py_static]
 unit_id = "py_static"
-order = 10
+order = 11
 file = "reharn/adapters/lang/python/py_static.py"
 zone = "adapter_lang"
 cut_scope = "adapt"
 depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Python Map-to-Env static adapter with docstring-excluded line counting and unconditional static blocking of probe-tampering primitives."
+responsibility = "Python Map-to-Env static adapter emitting qualified spot IDs (<relpath>:<qualname>, skipping @overload stubs, disambiguating duplicate conditional defs with :L<lineno>) with docstring-excluded line counting and static probe-tamper blocking."
 invariants = [
   "Retains all 8 public signatures unchanged",
-  "_compute_lines() excludes leading function docstring lines (ast.Expr of string ast.Constant as first body statement) so max_lines <= 25 never forces deleting doctests",
-  "Statically blocks sys._getframe, sys.settrace, sys.setprofile, sys.monitoring, sys._current_frames, threading.settrace, os._exit, AND dynamic getattr(<os|sys|threading>, <forbidden_attr>) with blocking FORBIDDEN_PROBE_TAMPER in both parse_and_map_python and validate_blind_test_ast even when os/sys/threading are in allowed_meta_imports (including aliased and from-import forms)",
+  "_collect_defs_in_file tracks enclosing ClassDef and FunctionDef/AsyncFunctionDef scopes to emit qualified spot IDs (<relpath>:<qualname>, matching Python 3.11+ co_qualname), skips @overload/@typing.overload/@typing_extensions.overload stubs, computes first_lineno = min([node.lineno] + [d.lineno for d in node.decorator_list]) for both SpotTable line and ID suffix, and appends :L<first_lineno> to ALL definitions sharing (relpath, qualname) including @property getter/setter/deleter and conditional defs",
+  "Preserves docstring-excluded _compute_lines() and unconditional FORBIDDEN_PROBE_TAMPER blocking",
 ]
 max_cc = 6
 max_nesting = 3
@@ -704,19 +782,20 @@ public_signatures = [
 
 [unit.py_zone_probe]
 unit_id = "py_zone_probe"
-order = 11
+order = 12
 file = "reharn/adapters/lang/python/py_zone_probe.py"
 zone = "adapter_lang"
 cut_scope = "adapt"
 depends_on = ["ir_core"]
 allowed_env = []
 allowed_meta_imports = []
-responsibility = "Python TestSupply adapter implementing config-aware doctest discovery, traversal-safe blind test path staging, hardened two-process Parent Supervisor Zone execution, and nonce-verified FD-3 trace parsing."
+responsibility = "Python TestSupply adapter with qualified co_qualname+lineno matching, compact integer-indexed tracing with O(1) hit-skip mode, 4MB hit-preserving compaction, SIGTERM partial-hit flush, sandbox environment_error classification, and hardened two-process Parent Supervisor."
 invariants = [
-  "Implements all 4 TestSupply ops: discover_test_plan, stage_blind_test_path, build_zone_probe_invocation, parse_verified_fd_trace",
-  "discover_test_plan(repo_files, config_texts=()) discovers test_*.py/*_test.py and detects --doctest-modules in pytest.ini, pyproject.toml, setup.cfg, and tox.ini (populating doctest_paths, config_files, and extra_args)",
-  "build_zone_probe_invocation runs a hardened Two-Process Parent Supervisor inside the sandbox: parent sets PR_SET_DUMPABLE=0 on Linux (best-effort via ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)), owns probe_nonce and FD 3, strips probe_nonce before spawning untrusted child with close_fds=True over a dedicated one-shot framed internal pipe (rejecting empty, malformed, oversized, or multiple JSON frames), verifies consistency between child returncode and trace exit_code/cases_passed, fails closed on os._exit(0) or missing/corrupt child trace, and preserves extra_args (e.g. --doctest-modules) and doctest_paths",
-  "Preserves threading.settrace + sys.settrace multi-thread tracing, conditional --import-mode=importlib for duplicate test basenames, explicit test_runner ('auto'|'pytest'|'unittest'), Python 3.12 setUpClass exit-code-5 safety, and CSPRNG FD-3 nonce verification",
+  "Retains all 4 TestSupply public signatures unchanged",
+  "Runtime tracer matches via frame.f_code.co_qualname (Python 3.11+) plus frame.f_code.co_firstlineno for ALL :L<first_lineno> disambiguated definitions (including @property accessors and conditional definitions)",
+  "Probe stdin JSON accepts optional trace_mode ('full_chains'|'compact_hits', default 'full_chains') and deadline_sec (int, default 0); child pipe sends compact integer spot indices which the Parent Supervisor decodes back to string spot IDs via cfg['spots'] (rejecting out-of-range indices as malformed_child_trace); compact_hits keys seen_codes by (co_filename, co_qualname, co_firstlineno) and compacts chains to an O(unique spots) summary if > 4 MiB",
+  "When deadline_sec > 0 expires, the Parent Supervisor sends SIGTERM only to the child, waits up to grace_sec for child's lock-free SIGTERM handler (no trace_lock, single-flush guard, exits 124) to flush partial hit_spots, SIGKILLs child if grace expires, and writes a nonce-signed frame to FD-3 with exit_code=124, fault_origin='environment_error', and failure_categories including 'timeout' (_validate_child_trace accepts child_rc == 124 matching exit_code == 124)",
+  "Detects sandbox/environment errors (such as missing HOME directory errors) and classifies them as fault_origin='environment_error' with category 'sandbox_env_error'",
 ]
 max_cc = 6
 max_nesting = 3
@@ -730,19 +809,18 @@ public_signatures = [
 
 [unit.py_toolchain]
 unit_id = "py_toolchain"
-order = 12
+order = 13
 file = "reharn/adapters/lang/python/py_toolchain.py"
 zone = "adapter_lang"
-cut_scope = "reconstruct"
+cut_scope = "adapt"
 depends_on = ["ir_core"]
 allowed_env = []
-allowed_meta_imports = ["os", "pathlib", "subprocess", "sys"]
-responsibility = "Python ToolchainSupply adapter: single owner for doctor venv/uv/pip preflight checks, Python-specific read-only supply path declarations, compile/verify check steps, and KP4 clean-install wheel smoke + publish steps."
+allowed_meta_imports = ["os", "pathlib", "shutil", "subprocess", "sys"]
+responsibility = "Python ToolchainSupply adapter: single owner for doctor python3/venv/uv/pip preflight checks, Python-specific read-only supply path declarations, compile/verify check steps, and KP4 clean-install wheel smoke + publish steps."
 invariants = [
-  "Implements all 4 ToolchainSupply ops: check_python_toolchain, resolve_python_supply_mounts, build_python_check_steps, build_publish_gate_steps",
-  "check_python_toolchain checks bin/python (or bin/python3) existence (BLOCKING DOCTOR_VENV_MISSING), warns on standalone uv CPython (WARNING DOCTOR_UV_STANDALONE_PYTHON), AND checks pip availability (WARNING DOCTOR_VENV_PIP_MISSING suggesting 'uv venv --seed --python /usr/bin/python3')",
-  "resolve_python_supply_mounts declares Python-specific read-only supply paths (target_venv, base Python prefix rejecting home-root/root escapes, wheelhouse_dir), cleanly separated from preserved generic OS mount_builder",
-  "build_publish_gate_steps preserves the exact 0.4.4 signature and wheel build + isolated smoke import + surface test verification behavior",
+  "Retains all 4 ToolchainSupply public signatures unchanged",
+  "When venv_path is None/empty, check_python_toolchain resolves python3 strictly via sandbox room PATH (shutil.which('python3', path='/usr/bin:/bin'), emitting BLOCKING DOCTOR_PYTHON_MISSING if absent with no fallback to host sys.executable)",
+  "For both --venv and default python3, checks exact pip executables (pip, pip3, pip3.<minor>; never pipx/pipenv) and site-packages/pip or dist-packages/pip, emitting BLOCKING DOCTOR_VENV_PIP_MISSING if missing",
 ]
 max_cc = 6
 max_nesting = 3
@@ -756,7 +834,7 @@ public_signatures = [
 
 [unit.mount_builder]
 unit_id = "mount_builder"
-order = 13
+order = 14
 file = "reharn/adapters/sandbox/mount_builder.py"
 zone = "adapter_sandbox"
 cut_scope = "preserve"
@@ -764,7 +842,7 @@ depends_on = ["ir_core", "role_contract_core"]
 allowed_env = []
 allowed_meta_imports = ["os", "pathlib", "tempfile", "open"]
 responsibility = "Generic OS sandbox read-only slice and runtime mount staging/validation helper."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -775,15 +853,19 @@ public_signatures = [
 
 [unit.room_driver]
 unit_id = "room_driver"
-order = 14
+order = 15
 file = "reharn/adapters/sandbox/room_driver.py"
 zone = "adapter_sandbox"
-cut_scope = "preserve"
+cut_scope = "adapt"
 depends_on = ["ir_core"]
 allowed_env = ["PATH", "LANG", "LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "TERM"]
 allowed_meta_imports = ["os", "shutil", "signal", "subprocess"]
-responsibility = "OS isolation sandbox driver with real bwrap smoke probing, static non-secret host-env custody, concurrent FD-3 pipe draining, and fail-closed allowlist handling."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+responsibility = "OS isolation sandbox driver provisioning an isolated empty temporary HOME inside the sandbox (never host HOME), concurrent FD-3 pipe draining with SIGTERM grace flush on timeout, and fail-closed allowlist handling."
+invariants = [
+  "Retains all 3 public signatures unchanged",
+  "Never passes host HOME into the sandbox; sets HOME=/home/sandbox (created via --dir /home/sandbox under --tmpfs /home) for bwrap and <work_dir>/.reharn_home for seatbelt/clean_dir",
+  "On subprocess.TimeoutExpired, kills the outer sandbox process group as the last-resort safety net and joins the FD-3 reader briefly to return any partial FD-3 bytes already written by the supervisor alongside exit code 124",
+]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -795,18 +877,15 @@ public_signatures = [
 
 [unit.adapter_registry]
 unit_id = "adapter_registry"
-order = 15
+order = 16
 file = "reharn/adapters/registry.py"
 zone = "adapter_registry"
-cut_scope = "adapt"
+cut_scope = "preserve"
 depends_on = ["ports_core", "py_static", "py_zone_probe", "py_toolchain", "mount_builder", "room_driver"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "4-port adapter plugin registry resolving and validating LanguageAdapter, TestSupply, ToolchainSupply, and SandboxDriver plugins."
-invariants = [
-  "Retains list_installed_languages, get_language_adapter, list_installed_room_drivers, get_sandbox_driver and adds get_test_supply, get_toolchain_supply",
-  "Validates each returned port against ports_core validators before returning and raises ValueError on unknown lang/driver",
-]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -820,12 +899,12 @@ public_signatures = [
 ]
 ```
 
-### Layer 3: `units` (Orders 16–24)
+### Layer 3: `units` (Orders 17–29)
 
 ```toml
 [unit.repo_io]
 unit_id = "repo_io"
-order = 16
+order = 17
 file = "reharn/units/repo_io.py"
 zone = "unit"
 cut_scope = "preserve"
@@ -833,7 +912,7 @@ depends_on = ["ir_core"]
 allowed_env = ["REHARN_CONFIG"]
 allowed_meta_imports = ["os", "pathlib", "shutil", "tempfile", "open"]
 responsibility = "Dual-tree file I/O and overlay patch applier with fail-closed preserve_hashes completeness verification."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -849,15 +928,18 @@ public_signatures = [
 
 [unit.trust_store_io]
 unit_id = "trust_store_io"
-order = 17
+order = 18
 file = "reharn/units/trust_store_io.py"
 zone = "unit"
-cut_scope = "preserve"
+cut_scope = "adapt"
 depends_on = ["ir_core"]
-allowed_env = ["XDG_STATE_HOME"]
+allowed_env = ["XDG_STATE_HOME", "REHARN_AUDIT_KEY_FILE"]
 allowed_meta_imports = ["os", "pathlib", "sys", "tempfile", "open"]
-responsibility = "Privileged out-of-repo trust-root state I/O."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+responsibility = "Privileged out-of-repo trust-root state I/O and host-only 0o600 external audit signing key loader."
+invariants = [
+  "Retains all 11 existing public signatures unchanged",
+  "load_audit_signing_key reads key_path or REHARN_AUDIT_KEY_FILE via os.open(O_RDONLY|O_NOFOLLOW) + os.fstat(fd), enforces regular file, st_uid == os.geteuid(), strict 0o600 permissions, >= 32 bytes, and resolved path strictly outside all forbidden_roots (legacy_root, run-dir, overlay, target_repo, venv), failing closed otherwise",
+]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -873,11 +955,12 @@ public_signatures = [
   "def read_verified_audit_receipt(trust_root_dir: str, repo_id: str, stage: str, scope_id: str, expected_fp: str) -> str:",
   "def append_audit_event(events_path: str, event_json: str) -> None:",
   "def read_trust_file(trust_root_dir: str, rel_path: str) -> str:",
+  "def load_audit_signing_key(key_path: str | None, forbidden_roots: tuple[str, ...]) -> tuple[bytes | None, str]:",
 ]
 
 [unit.model_gateway]
 unit_id = "model_gateway"
-order = 18
+order = 19
 file = "reharn/units/model_gateway.py"
 zone = "unit"
 cut_scope = "preserve"
@@ -885,7 +968,7 @@ depends_on = ["ir_core", "role_contract_core"]
 allowed_env = ["XDG_STATE_HOME", "HOME", "REHARN_BUILDER_API_KEY", "REHARN_AUDITOR_API_KEY", "REHARN_API_KEY"]
 allowed_meta_imports = ["os", "urllib", "open"]
 responsibility = "HTTP model gateway supporting both OpenAI Chat Completions and Anthropic Messages wire formats with 0o700/0o600 host key custody."
-invariants = ["Preserved byte-for-byte from 0.4.4."]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -895,18 +978,15 @@ public_signatures = [
 
 [unit.room_runner]
 unit_id = "room_runner"
-order = 19
+order = 20
 file = "reharn/units/room_runner.py"
 zone = "unit"
-cut_scope = "adapt"
+cut_scope = "preserve"
 depends_on = ["ir_core", "ports_core", "role_contract_core", "room_core", "map_to_env_core", "zone_chain_core", "adapter_registry", "repo_io", "model_gateway"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "All-API clean-room runner wired to 4-port TestSupply and ToolchainSupply via adapter_registry."
-invariants = [
-  "Retains all 3 public signatures unchanged",
-  "_exec_zone_probe resolves TestSupply and ToolchainSupply via adapter_registry (using stage_blind_test_path, build_zone_probe_invocation, parse_fd_trace, and resolve_supply_mounts) with zero build_zone_pytest_invocation calls",
-]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -918,19 +998,15 @@ public_signatures = [
 
 [unit.stage_baseline_map]
 unit_id = "stage_baseline_map"
-order = 20
+order = 21
 file = "reharn/units/stage_baseline_map.py"
 zone = "unit"
-cut_scope = "adapt"
+cut_scope = "preserve"
 depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "map_to_env_core", "zone_chain_core", "verify_core", "room_core", "pipeline_core", "adapter_registry", "repo_io", "trust_store_io", "room_runner"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "Porcelain All-API KP0-KP1c orchestrator wired to TestSupply and ToolchainSupply, recording baseline_test_count in KP0 SurfaceBaseline."
-invariants = [
-  "Retains both public signatures unchanged",
-  "Uses adapter_registry.get_test_supply(lang) and adapter_registry.get_toolchain_supply(lang) for KP0 test plan discovery (passing pytest.ini/pyproject.toml/setup.cfg/tox.ini config_texts), supply mounts, Zone probe invocation, and FD-3 trace parsing",
-  "Records baseline_test_count = trace.cases_passed in SurfaceBaseline and surface_baseline.json",
-]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -941,19 +1017,15 @@ public_signatures = [
 
 [unit.stage_unit_verify]
 unit_id = "stage_unit_verify"
-order = 21
+order = 22
 file = "reharn/units/stage_unit_verify.py"
 zone = "unit"
-cut_scope = "adapt"
+cut_scope = "preserve"
 depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "map_to_env_core", "zone_chain_core", "verify_core", "room_core", "pipeline_core", "adapter_registry", "repo_io", "trust_store_io", "room_runner"]
 allowed_env = []
 allowed_meta_imports = []
 responsibility = "Porcelain All-API KP2a-KP4 orchestrator wired to TestSupply and ToolchainSupply, enforcing baseline test-count preservation in KP4."
-invariants = [
-  "Retains all 4 public signatures unchanged",
-  "Uses adapter_registry.get_test_supply and adapter_registry.get_toolchain_supply for KP4 zone probing, supply mounts, and publish smoke steps (zero build_zone_pytest_invocation or adapter.build_publish_steps calls)",
-  "Reads baseline_test_count from KP0 surface_baseline.json and enforces zone_chain_core.verify_test_count_preserved in KP4 _gate_zone",
-]
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25
@@ -964,24 +1036,118 @@ public_signatures = [
   "def run_status(legacy_root: str) -> tuple[FactEnvelope, str]:",
 ]
 
+[unit.local_sandbox]
+unit_id = "local_sandbox"
+order = 23
+file = "reharn/units/local_sandbox.py"
+zone = "unit"
+cut_scope = "reconstruct"
+depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "zone_chain_core", "pipeline_core", "adapter_registry", "repo_io", "trust_store_io"]
+allowed_env = []
+allowed_meta_imports = ["os", "pathlib", "shutil", "subprocess", "sys", "tempfile", "open"]
+responsibility = "Shared Host-Agent sandbox execution, workspace path/timeout resolution, KP0 legacy integrity guards, redacted stderr tail capture, and explicit UncheckedItem receipt formatting."
+invariants = [
+  "resolve_timeout_sec parses --timeout (default 60) and wires it into run_zone_in_sandbox (injecting trace_mode and deadline_sec=max(1, timeout_sec-2) into the probe stdin JSON payload) and run_cmd_in_sandbox (P7)",
+  "run_zone_in_sandbox and run_cmd_in_sandbox return bounded, secret-redacted stderr tail via role_contract_core.sanitize_display_output (P3)",
+  "seal_and_format_receipt explicitly serializes all UncheckedItem entries into receipt details whenever unchecked_scope is non-empty so ok: false always has an explicit explanation (P5)",
+  "verify_legacy_integrity checks live legacy_root file_hashes against KP0 surface_baseline.json (LEGACY_ROOT_MUTATED) plus auxiliary git status --porcelain (LEGACY_ROOT_DIRTY)",
+]
+max_cc = 6
+max_nesting = 3
+max_lines = 25
+public_signatures = [
+  "def resolve_local_paths(legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:",
+  "def resolve_timeout_sec(opts: tuple[tuple[str, str], ...], default_sec: int = 60) -> int:",
+  "def seal_and_format_receipt(command: str, source: str, details: tuple[tuple[str, str], ...], unchecked: tuple[UncheckedItem, ...], findings: tuple[Finding, ...], as_json: bool) -> tuple[FactEnvelope, str]:",
+  "def verify_legacy_integrity(legacy_root: str, metadata_dir: str) -> tuple[Finding, ...]:",
+  "def run_zone_in_sandbox(legacy_root: str, work_dir: str, lang_id: str, stage: str, unit_id: str | None, spot_table: SpotTable, cut_modules: tuple[str, ...], test_plan: TestDiscoveryPlan, extra_ro_dirs: tuple[str, ...], opts: tuple[tuple[str, str], ...], trace_mode: str = 'full_chains') -> tuple[int, ProbeTrace, ChainLock, str, tuple[UncheckedItem, ...], tuple[Finding, ...]]:",
+  "def run_cmd_in_sandbox(legacy_root: str, work_dir: str, lang_id: str, test_cmd: str, opts: tuple[tuple[str, str], ...]) -> tuple[int, str, tuple[UncheckedItem, ...], tuple[Finding, ...]]:",
+]
+
+[unit.local_receipts]
+unit_id = "local_receipts"
+order = 24
+file = "reharn/units/local_receipts.py"
+zone = "unit"
+cut_scope = "reconstruct"
+depends_on = ["ir_core", "map_core", "verify_core", "pipeline_core", "trust_store_io", "local_sandbox"]
+allowed_env = []
+allowed_meta_imports = ["os", "open"]
+responsibility = "Fail-closed Host-Agent audit receipt custody verifier enforcing external host-key HMAC-SHA256 signatures and live artifact verification across kp1c, kp2b, and kp4."
+invariants = [
+  "Operator Separation (H2): HMAC key is held exclusively by Human/CI operator under a separate UID/host/CI secret; Maintainer uses --allow-unverified-receipts (emitting UncheckedItem('audit_receipt_custody', ...) -> exit 1); combining --audit-key with --allow-unsandboxed (clean_dir) fails closed with AUDIT_KEY_UNSANDBOXED_FORBIDDEN before running any tests",
+  "Loads host-only 0o600 signing key via trust_store_io.load_audit_signing_key(--audit-key, forbidden_roots=(legacy_root, base_dir, overlay_dir, target_repo, venv_path)) and verifies constant-time HMAC-SHA256 via verify_core.verify_receipt_hmac (AUDIT_RECEIPT_SIGNATURE_INVALID)",
+  "Verifies kp1c:map and required kp2b:<unit> receipts in gate kp3/kp4; when require_kp4=True (--require-kp4-receipt), also verifies kp4:kp4 receipt AND requires its kp4.diff fingerprint to equal live_diff_fp (SHA-256 of current apply_overlay_as_patch diff_text), emitting BLOCKING AUDIT_RECEIPT_STALE_DIFF on mismatch",
+]
+max_cc = 6
+max_nesting = 3
+max_lines = 25
+public_signatures = [
+  "def verify_stage_audit_receipts(legacy_root: str, metadata_dir: str, map_path: str, units_dir: str, opts: tuple[tuple[str, str], ...], units: tuple[UnitContract, ...], surfaces: tuple[SurfaceEntry, ...], required_units: tuple[UnitContract, ...], require_kp4: bool = False, live_diff_fp: str | None = None) -> tuple[tuple[UncheckedItem, ...], tuple[Finding, ...]]:",
+]
+
+[unit.local_scan]
+unit_id = "local_scan"
+order = 25
+file = "reharn/units/local_scan.py"
+zone = "unit"
+cut_scope = "reconstruct"
+depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "map_to_env_core", "zone_chain_core", "pipeline_core", "scan_plan_core", "adapter_registry", "repo_io", "local_sandbox"]
+allowed_env = []
+allowed_meta_imports = ["os", "tempfile", "open"]
+responsibility = "Zero-LLM standalone KP0 repo scan and --unit scan with explicit scan modes, pre-scan batch planning via scan_plan_core, doctest-aware discovery, configurable timeout, dark-spot listing, and rich failure diagnostics."
+invariants = [
+  "Explicitly distinguishes scan_mode (static_only | zone_auto | zone_paths | cmd), always running discover_test_plan and reporting discovered_test_count / discovered_doctest_count",
+  "Uses scan_plan_core.classify_test_risks, plan_repo_scan, and merge_batch_traces to execute medium/large repos in isolated batches with compact tracing so one failing/timed-out batch never discards hits from other batches",
+  "P3: propagates trace.failure_categories, trace.fault_origin, and redacted stderr tail into SCAN_TESTS_FAILED / SCAN_TESTS_TIMEOUT findings",
+  "P4: when dynamic Zone tests run, lists dark spot names in details and surface_baseline.json and emits non-blocking WARNING finding SCAN_DARK_SPOTS_PRESENT when dark spots exist while keeping ok: true for reconnaissance",
+  "P6/P7: wires --run-tests, --test-paths, --exclude-tests, and --timeout through scan_plan_core and local_sandbox, preserving partial hit_spots on timeout",
+]
+max_cc = 6
+max_nesting = 3
+max_lines = 25
+public_signatures = [
+  "def execute_local_scan(legacy_root: str, lang: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+]
+
+[unit.local_gate_stages]
+unit_id = "local_gate_stages"
+order = 26
+file = "reharn/units/local_gate_stages.py"
+zone = "unit"
+cut_scope = "reconstruct"
+depends_on = ["ir_core", "ports_core", "map_core", "map_to_env_core", "zone_chain_core", "pipeline_core", "scan_plan_core", "adapter_registry", "repo_io", "local_sandbox", "local_receipts"]
+allowed_env = []
+allowed_meta_imports = ["os", "shutil", "tempfile", "open"]
+responsibility = "Deterministic Host-Agent KP1, KP3, and KP4 gate evaluator enforcing blind-test AST gating, zero-dark Zone locks, signed audit receipt custody, batched baseline replay, publish wheel gate, and explicit unchecked-scope output."
+invariants = [
+  "Delegates sandbox execution to local_sandbox (honoring per-batch --timeout) and signed receipt custody to local_receipts (honoring --audit-key, --require-kp4-receipt, and passing live_diff_fp = compute_fingerprint(applied.diff_text.encode('utf-8')) from apply_overlay_as_patch so post-audit overlay tampering triggers AUDIT_RECEIPT_STALE_DIFF)",
+  "Pre-execution blind test AST gating, verify_zero_dark_and_mocks, KP0 file_hashes LEGACY_ROOT_MUTATED guard, and KP4 batched baseline_test_plan replay via scan_plan_core + verify_test_count_preserved (recording UncheckedItem if KP0 baseline had partial batch failures)",
+  "Executes toolchain_supply.build_publish_steps via sandbox_driver.run_publish_steps during gate kp4 when a surface_tests_dir (<base_dir>/surface_tests or <target_root>/tests) exists and toolchain is ready, or emits explicit UncheckedItem('kp4_publish_gate', ...) otherwise",
+  "P5: formats all gate receipts via local_sandbox.seal_and_format_receipt so every UncheckedItem is explicitly listed whenever present",
+  "P8: preserves environment_error fault origin without misattributing sandbox failures to unit_under_test",
+]
+max_cc = 6
+max_nesting = 3
+max_lines = 25
+public_signatures = [
+  "def execute_local_gate(stage: str, legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:",
+]
+
 [unit.local_gates]
 unit_id = "local_gates"
-order = 22
+order = 27
 file = "reharn/units/local_gates.py"
 zone = "unit"
 cut_scope = "adapt"
-depends_on = ["ir_core", "ports_core", "map_core", "map_to_env_core", "zone_chain_core", "verify_core", "pipeline_core", "adapter_registry", "repo_io", "trust_store_io"]
+depends_on = ["ir_core", "map_core", "map_to_env_core", "pipeline_core", "repo_io", "local_sandbox", "local_scan", "local_gate_stages"]
 allowed_env = []
-allowed_meta_imports = ["os", "pathlib", "shutil", "subprocess", "sys", "tempfile", "open"]
-responsibility = "Zero-LLM Host-Agent plumbing unit wired to TestSupply/ToolchainSupply, gating blind test AST pre-execution, enforcing zero-dark Zone locks, KP0 file_hashes legacy integrity, index.json-backed verify_auditor_report receipt custody, and baseline test-count replay."
+allowed_meta_imports = ["os", "tempfile", "open"]
+responsibility = "Thin public facade preserving run_local_scan, run_local_gate, run_export_patch, and run_local_report while delegating scan and gate execution to cohesive sibling units."
 invariants = [
   "Retains all 4 public signatures unchanged and never modifies legacy_root",
-  "Wires TestSupply (get_test_supply) and ToolchainSupply (get_toolchain_supply) via adapter_registry with zero build_zone_pytest_invocation calls",
-  "Calls adapter.validate_blind_test_ast(test_source, internal_modules, unit.allowed_env) on test_blind.py BEFORE executing any blind test in scan --unit, gate kp3, and gate kp4",
-  "Enforces zone_chain_core.verify_zero_dark_and_mocks in gate kp3 and gate kp4 so dark_spots > 0 or zone_hit_count == 0 (on non-empty spot tables) is BLOCKING",
-  "Legacy integrity guard: whenever metadata/surface_baseline.json exists, gate kp3 and gate kp4 compare live legacy_root file_hashes against KP0 surface_baseline.json file_hashes (emitting blocking LEGACY_ROOT_MUTATED on any mismatch); keeps git status --porcelain (LEGACY_ROOT_DIRTY) as an auxiliary check when .git exists",
-  "Fail-closed Host-Agent audit receipt custody: by default gate kp3 (kp1c + selected kp2b) and gate kp4 (kp1c + all active kp2b) read <base_dir>/metadata/receipts/index.json + receipt files, verify receipt SHA-256 against expected_fp, re-run verify_core.verify_auditor_report (current file SHA-256s, builder_family != auditor_family, verbatim citations, zero blocking findings) and verify_kp3_audit_seal for kp2b (blocking AUDIT_RECEIPT_MISSING / AUDIT_RECEIPT_INVALID); passing --allow-unverified-receipts bypasses receipt blocking and emits UncheckedItem('audit_receipt_custody', ...) resolving to exit 1",
-  "run_local_scan includes baseline_test_count AND baseline_test_plan (test_paths, doctest_paths, extra_args) INSIDE the hashed core object before computing baseline_fp; _gate_kp4 replays baseline_test_plan on target_root inside sandbox via TestSupply and enforces verify_test_count_preserved (or emits UncheckedItem('test_count_regression', ...) when baseline_test_count == 0)",
+  "Delegates run_local_scan to local_scan.execute_local_scan and run_local_gate to local_gate_stages.execute_local_gate",
+  "Retains run_export_patch and run_local_report using local_sandbox helpers",
 ]
 max_cc = 6
 max_nesting = 3
@@ -995,18 +1161,18 @@ public_signatures = [
 
 [unit.host_ops]
 unit_id = "host_ops"
-order = 23
+order = 28
 file = "reharn/units/host_ops.py"
 zone = "unit"
 cut_scope = "adapt"
 depends_on = ["ir_core", "ports_core", "role_contract_core", "map_core", "verify_core", "pipeline_core", "adapter_registry", "repo_io", "trust_store_io"]
 allowed_env = ["PATH"]
 allowed_meta_imports = ["os", "pathlib", "shutil", "subprocess", "sys"]
-responsibility = "Zero-LLM Host-Agent plumbing unit for packet, doctor (delegating --venv checks to ToolchainSupply.check_toolchain), init, and record-audit receipt verification/indexing."
+responsibility = "Zero-LLM Host-Agent plumbing unit for packet, doctor (always checking target or default python3 toolchain), init, and cryptographically signed record-audit receipt registration."
 invariants = [
-  "Retains run_role_packet, run_host_doctor, run_host_init unchanged and adds run_record_audit",
-  "Delegates doctor --venv checks to adapter_registry.get_toolchain_supply('python').check_toolchain(venv_path) instead of duplicating venv/uv/pip logic",
-  "run_record_audit validates JSON AuditReport via verify_core.parse_audit_report + verify_core.verify_auditor_report (builder_family != auditor_family, verbatim citations, exact file SHA-256s, zero blocking findings on PASS) and verify_kp3_audit_seal for kp2b, then atomically writes <base_dir>/metadata/receipts/<stage>_<scope_id>.json and updates <base_dir>/metadata/receipts/index.json with expected_fp, stage, scope_id, builder_family, auditor_family, and target fingerprints",
+  "Retains all 4 public signatures unchanged",
+  "P10: run_host_doctor always invokes adapter_registry.get_toolchain_supply('python').check_toolchain(venv_path) even when --venv is omitted, checking the sandbox PATH python3 binary KP4 publish gate uses",
+  "P9: run_record_audit requires explicit --auditor-family (fails closed with RECORD_AUDIT_MISSING_AUDITOR_FAMILY if omitted; never falls back to report.auditor_family), loads host-only 0o600 signing key via trust_store_io.load_audit_signing_key(--audit-key, (legacy_root, base_dir)) (full overlay/target_repo/venv forbidden_roots are enforced by gate), fails closed if missing/insecure (rejecting unsigned receipts), computes canonical-JSON HMAC-SHA256 via verify_core.compute_receipt_hmac, and stores custody_scheme='hmac-sha256-v1' + hmac_sha256 in metadata/receipts/index.json",
 ]
 max_cc = 6
 max_nesting = 3
@@ -1020,18 +1186,15 @@ public_signatures = [
 
 [unit.cli]
 unit_id = "cli"
-order = 24
+order = 29
 file = "reharn/units/cli.py"
 zone = "unit"
-cut_scope = "adapt"
+cut_scope = "preserve"
 depends_on = ["ir_core", "role_contract_core", "pipeline_core", "stage_baseline_map", "stage_unit_verify", "local_gates", "host_ops"]
 allowed_env = []
 allowed_meta_imports = ["sys"]
-responsibility = "Thin 14-verb CLI dispatcher (adding record-audit -> host_ops.run_record_audit) with clean --help/-h/help usage rendering (exit 0)."
-invariants = [
-  "Retains run_cli and main public signatures unchanged",
-  "Dispatches record-audit verb to host_ops.run_record_audit while preserving all 13 existing verbs and --help/-h/help behavior",
-]
+responsibility = "Thin 14-verb CLI dispatcher with clean --help/-h/help usage rendering and display secret redaction."
+invariants = ["Preserved byte-for-byte from 0.5.0."]
 max_cc = 6
 max_nesting = 3
 max_lines = 25

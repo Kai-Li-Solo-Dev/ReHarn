@@ -21,6 +21,10 @@ MINIMAL_PATH = "/usr/bin:/bin"
 
 _BWRAP_SMOKE_TIMEOUT_SEC = 5
 
+_BWRAP_SANDBOX_HOME = "/home/sandbox"
+
+_LOCAL_SANDBOX_HOME_NAME = ".reharn_home"
+
 _BWRAP_SYS_DIRS: tuple[str, ...] = (
     "/usr",
     "/lib",
@@ -70,6 +74,22 @@ def _build_scrubbed_env(manifest: RoomManifest) -> dict[str, str]:
     return child_env
 
 
+def _reset_local_home_dir(home_dir: str) -> str:
+    if os.path.islink(home_dir) or os.path.isfile(home_dir):
+        os.unlink(home_dir)
+    elif os.path.isdir(home_dir):
+        shutil.rmtree(home_dir)
+    os.mkdir(home_dir, 0o700)
+    return home_dir
+
+
+def _resolve_sandbox_home(manifest: RoomManifest) -> str:
+    if manifest.driver_name == "bwrap":
+        return _BWRAP_SANDBOX_HOME
+    home_dir = os.path.join(manifest.work_dir, _LOCAL_SANDBOX_HOME_NAME)
+    return _reset_local_home_dir(home_dir)
+
+
 def _bwrap_mount_args(mount: SupplyMount) -> tuple[str, ...]:
     if mount.read_only:
         return ("--ro-bind", mount.source_path, mount.target_path)
@@ -101,6 +121,7 @@ def _wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...
         "bwrap", "--unshare-all", "--die-with-parent",
         "--proc", "/proc", "--dev", "/dev",
         "--tmpfs", "/tmp", "--tmpfs", "/home",
+        "--dir", _BWRAP_SANDBOX_HOME,
     ]
     cmd.extend(_bwrap_sys_binds())
     if manifest.network_mode == "online":
@@ -205,13 +226,19 @@ def _prepare_fd3_pipe() -> tuple[int, int, int | None]:
     return (r_fd, w_fd, saved_3)
 
 
-def _run_timeout_cleanup(proc: subprocess.Popen[bytes]) -> tuple[int, bytes, bytes, bytes]:
+def _run_timeout_cleanup(
+    proc: subprocess.Popen[bytes],
+    reader: threading.Thread | None,
+    fd3_chunks: list[bytes],
+) -> tuple[int, bytes, bytes, bytes]:
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     except OSError:
         proc.kill()
     proc.wait()
-    return (124, b"", b"timeout", b"")
+    if reader is not None:
+        reader.join(timeout=2.0)
+    return (124, b"", b"timeout", b"".join(list(fd3_chunks)))
 
 
 def _popen_proc(
@@ -264,10 +291,7 @@ def _finish_proc(
     try:
         out_bytes, err_bytes = proc.communicate(input=stdin_bytes, timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        timeout_res = _run_timeout_cleanup(proc)
-        if reader is not None:
-            reader.join(timeout=2.0)
-        return timeout_res
+        return _run_timeout_cleanup(proc, reader, fd3_chunks)
     if reader is not None:
         reader.join(timeout=5.0)
     return (proc.returncode, out_bytes, err_bytes, b"".join(fd3_chunks))
@@ -388,6 +412,7 @@ def run_room_process(
 ) -> tuple[int, bytes, bytes, bytes]:
     child_env = _build_scrubbed_env(manifest)
     wrapped = _wrap_driver_argv(manifest, argv)
+    child_env["HOME"] = _resolve_sandbox_home(manifest)
     capture_fd3 = manifest.child_trace_fd is not None
     return _run_with_fd3(
         wrapped,

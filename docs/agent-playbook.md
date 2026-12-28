@@ -1,4 +1,4 @@
-# ReHarn AI Agent Playbook (v0.5.0)
+# ReHarn AI Agent Playbook (v0.6.0)
 
 > **English** | [繁體中文](agent-playbook.zh-TW.md)
 
@@ -76,4 +76,4 @@ Before scanning or dispatching any role, the Maintainer **MUST** confirm the 5-r
 
 1. **Cross-Model Diversity**: `overall_auditor` and `cold_auditor` must use a different model family from `restructure_agent` / `architect` / `code_builder`.
 2. **Host-Only `reharn.toml`**: `reharn.toml` owns endpoints, `room_driver`, `target_venv`, `network_mode`, and budgets only — never `TargetPolicy` or `[repo_cut]` (owned solely by `structure_map.md`).
-3. **Receipt-Only Reporting**: Report only verified command exit codes, gate findings, test counts, and audit verdicts. Never claim pass without running the gate.
+3. **Receipt-Only Reporting & Operator Separation (P9)**: Report only verified command exit codes, gate findings, test counts, and audit verdicts. Never claim pass without running the gate. Under Host-Agent mode, the external `0o600` HMAC signing key (`--audit-key` / `REHARN_AUDIT_KEY_FILE`) MUST be held exclusively by the Human / CI operator under a separate UID, separate host, or CI secret store — never given to the Maintainer agent. Maintainer uses `--allow-unverified-receipts` (exit `1`) for dev diagnostics, while the Human / CI operator signs verified reports (`reharn record-audit --auditor-family <fam> --audit-key <path>`) and runs green `gate kp3` / `gate kp4 --require-kp4-receipt`.

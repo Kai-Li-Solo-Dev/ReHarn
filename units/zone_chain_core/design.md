@@ -19,7 +19,7 @@ from reharn.core.ir_core import (
     compute_fingerprint,
 )
 ```
-Pure stdlib only. Zero I/O, zero `ast.IfExp`, `allowed_env = []`, `allowed_meta_imports = []`.
+Pure stdlib only. Zero I/O, zero `ast.IfExp`, zero load events, `allowed_env = []`, `allowed_meta_imports = []`.
 
 ## Public Signatures
 ```python
@@ -36,7 +36,7 @@ def impacted_units_from_breaks(units: tuple[UnitContract, ...], data_graph: Data
 ### 1. `seal_chain_lock(spot_table: SpotTable, traces: tuple[ProbeTrace, ...]) -> ChainLock`
 - Merge all `ExecutionChain` records from `traces`, deduplicating by `(chain.chain_id, chain.entrypoint, chain.ordered_spots)` and sorting deterministically by `(chain.chain_id, chain.entrypoint)`.
 - Compute `hit_set` as the union of all `trace.hit_spots` across `traces`.
-- Compute `all_spots` as the set of `spot[0]` (spot_id) from `spot_table.spots`.
+- Compute `all_spots` as the set of `spot[0]` (`spot_id`) from `spot_table.spots`.
 - `dark_spots = tuple(sorted(all_spots - hit_set))`.
 - `mock_cut = any(trace.internal_mock for trace in traces)`.
 - Build exact JSON payload:
@@ -62,7 +62,7 @@ def impacted_units_from_breaks(units: tuple[UnitContract, ...], data_graph: Data
   - `suggestion = "Restore missing or failing tests so post_passed >= baseline_passed."`
 
 ### 4. `classify_probe_fault(trace: ProbeTrace, unit_file: str, test_file: str) -> str`
-**CRITICAL INVARIANT — `environment_error` passthrough**:
+**CRITICAL INVARIANT — `environment_error` passthrough & P8 environment fault classification**:
 1. **FIRST CHECK (highest priority, unmasked)**:
    - If `trace.fault_origin == "environment_error"`: return `"environment_error"` immediately without inspecting `exit_code`, `failure_categories`, `unit_file`, or `test_file`.
    - Never mask or downgrade `environment_error` into `blind_test_bug` or `unit_under_test`.
@@ -70,7 +70,7 @@ def impacted_units_from_breaks(units: tuple[UnitContract, ...], data_graph: Data
 3. If `trace.fault_origin in ("blind_test_bug", "unit_under_test")`: return `trace.fault_origin`.
 4. Otherwise iterate `trace.failure_categories` in order with **per-category first-match-wins** evaluation (for each single category `cat`, compute `lower = cat.lower()` for case-insensitive matching and test rules in strict order `test_bug -> env -> unit_file`, returning immediately on the first matching category — NOT scanning all categories for `test_bug` before checking `env`):
    - `test_bug`: if `(bool(test_file) and test_file.lower() in lower)` (empty-string guard on `test_file`) or `lower.startswith(("test_bug", "blind_test"))`: return `"blind_test_bug"`.
-   - `env`: if any token in `("env", "nonce_mismatch", "missing_trace")` is in `lower`: return `"environment_error"`.
+   - `env` (extended in `0.6.0` for P8): if any token in `("env", "nonce_mismatch", "missing_trace", "sandbox", "home_dir", "timeout", "oversized", "no_tests_collected")` is a substring of `lower`: return `"environment_error"`.
    - `unit_file`: if `bool(unit_file) and unit_file.lower() in lower` (empty-string guard on `unit_file`): return `"unit_under_test"`.
 5. If no category matched and `(trace.cases_failed > 0 or trace.internal_mock)`: return `"unit_under_test"`.
 6. Fallback (fail-closed): return `"environment_error"`.
@@ -86,7 +86,7 @@ def impacted_units_from_breaks(units: tuple[UnitContract, ...], data_graph: Data
 - Return sorted unique tuple of impacted `unit_id`s.
 
 ## Helper Decomposition
-- `_make_finding(code: str, pointer: str, message: str) -> Finding`
+- `_make_finding(code: str, pointer: str, message: str, suggestion: str = "Ensure 0 DARK spots and 0 MOCK_CUT on reconstructed backbone.") -> Finding`
 - `_collect_unique_chains(traces: tuple[ProbeTrace, ...]) -> tuple[ExecutionChain, ...]`
 - `_collect_hit_spots(traces: tuple[ProbeTrace, ...]) -> set[str]`
 - `_build_reverse_graph(data_graph: DataGraph) -> dict[str, set[str]]`
@@ -102,4 +102,4 @@ def impacted_units_from_breaks(units: tuple[UnitContract, ...], data_graph: Data
 ## Constraints
 - Every function must satisfy `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
 - Zero `ast.IfExp` (no inline ternary expressions).
-- Pure stdlib only; no filesystem, network, or environment access.
+- Pure stdlib only; no filesystem, network, or environment access; zero load events.

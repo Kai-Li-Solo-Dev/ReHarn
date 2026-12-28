@@ -1,4 +1,4 @@
-# ReHarn AI Agent Playbook (v0.5.0)
+# ReHarn AI Agent Playbook (v0.6.0)
 
 > [English](agent-playbook.md) | **繁體中文**
 

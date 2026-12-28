@@ -740,6 +740,245 @@ class TestPyStatic(unittest.TestCase):
         )
         self.assertEqual(py_static.validate_blind_test_ast(src, (), ()), ())
 
+    # --- 0.6.0 Dark-Spot Closure: _literal_str_elts (__all__ handling) ---
+
+    def test_060_extract_python_public_surface_dunder_all_literal_str_elts(self) -> None:
+        list_src = (
+            "__all__ = ['alpha', 'Beta', 123]\n"
+            "def alpha() -> int:\n"
+            "    return 1\n"
+            "def hidden_public() -> int:\n"
+            "    return 2\n"
+            "class Beta:\n"
+            "    pass\n"
+        )
+        tuple_src = (
+            "__all__ = ('gamma',)\n"
+            "def gamma() -> str:\n"
+            "    return 'g'\n"
+            "def extra() -> str:\n"
+            "    return 'e'\n"
+        )
+        inv = py_static.extract_python_public_surface(
+            (("pkg/a.py", list_src), ("pkg/b.py", tuple_src)),
+            "",
+        )
+        self.assertEqual(inv.exports, ("Beta", "alpha", "gamma"))
+        self.assertNotIn("hidden_public", inv.exports)
+        self.assertNotIn("extra", inv.exports)
+
+    # --- 0.6.0 Upgrade Tests (P2): Qualified Spot IDs, @overload, first_lineno & Duplicate Disambiguation ---
+
+    def test_060_qualified_spot_ids_same_method_across_two_classes(self) -> None:
+        src = (
+            "class A:\n"
+            "    def to_dict(self) -> dict:\n"
+            "        return {'a': 1}\n"
+            "\n"
+            "class B:\n"
+            "    def to_dict(self) -> dict:\n"
+            "        return {'b': 2}\n"
+            "\n"
+            "class Outer:\n"
+            "    class Inner:\n"
+            "        def run(self) -> int:\n"
+            "            return 3\n"
+        )
+        obs_spots, obs_metrics, _, _ = py_static.observe_legacy_python((("pkg/models.py", src),))
+        map_spots, map_metrics, _, findings = py_static.parse_and_map_python(
+            (("pkg/models.py", src),),
+            (),
+            _default_policy(),
+        )
+        self.assertEqual(findings, ())
+        expected_spots = (
+            ("pkg/models.py:A.to_dict", "pkg/models.py", 2, "A.to_dict"),
+            ("pkg/models.py:B.to_dict", "pkg/models.py", 6, "B.to_dict"),
+            ("pkg/models.py:Outer.Inner.run", "pkg/models.py", 11, "Outer.Inner.run"),
+        )
+        self.assertEqual(obs_spots.spots, expected_spots)
+        self.assertEqual(map_spots.spots, expected_spots)
+        self.assertEqual(
+            tuple(m.symbol for m in obs_metrics),
+            ("A.to_dict", "B.to_dict", "Outer.Inner.run"),
+        )
+        self.assertEqual(
+            tuple(m.symbol for m in map_metrics),
+            ("A.to_dict", "B.to_dict", "Outer.Inner.run"),
+        )
+
+    def test_060_qualified_spot_ids_nested_functions_and_methods(self) -> None:
+        src = (
+            "def outer(x: int) -> int:\n"
+            "    def inner(y: int) -> int:\n"
+            "        def leaf() -> int:\n"
+            "            return y\n"
+            "        return leaf()\n"
+            "    class LocalCls:\n"
+            "        def act(self) -> int:\n"
+            "            return x\n"
+            "    return inner(LocalCls().act())\n"
+            "\n"
+            "class Cls:\n"
+            "    async def method(self) -> int:\n"
+            "        async def helper() -> int:\n"
+            "            return 1\n"
+            "        return await helper()\n"
+        )
+        spots, metrics, _, _ = py_static.observe_legacy_python((("pkg/nested.py", src),))
+        expected_ids = (
+            "pkg/nested.py:outer",
+            "pkg/nested.py:outer.<locals>.inner",
+            "pkg/nested.py:outer.<locals>.inner.<locals>.leaf",
+            "pkg/nested.py:outer.<locals>.LocalCls.act",
+            "pkg/nested.py:Cls.method",
+            "pkg/nested.py:Cls.method.<locals>.helper",
+        )
+        self.assertEqual(tuple(s[0] for s in spots.spots), expected_ids)
+        self.assertEqual(
+            tuple(m.symbol for m in metrics),
+            (
+                "outer",
+                "outer.<locals>.inner",
+                "outer.<locals>.inner.<locals>.leaf",
+                "outer.<locals>.LocalCls.act",
+                "Cls.method",
+                "Cls.method.<locals>.helper",
+            ),
+        )
+
+    def test_060_skips_overload_stubs_all_forms(self) -> None:
+        src = (
+            "import typing\n"
+            "import typing as t\n"
+            "import typing_extensions\n"
+            "import typing_extensions as te\n"
+            "from typing import overload\n"
+            "from typing import overload as ov\n"
+            "from typing_extensions import overload as te_ov\n"
+            "\n"
+            "@overload\n"
+            "def parse(x: int) -> int: ...\n"
+            "@typing.overload\n"
+            "def parse(x: str) -> str: ...\n"
+            "@t.overload\n"
+            "def parse(x: bytes) -> bytes: ...\n"
+            "@typing_extensions.overload\n"
+            "def parse(x: float) -> float: ...\n"
+            "@te.overload\n"
+            "def parse(x: bool) -> bool: ...\n"
+            "@ov\n"
+            "def parse(x: list) -> list: ...\n"
+            "@te_ov\n"
+            "def parse(x: dict) -> dict: ...\n"
+            "def parse(x: object) -> object:\n"
+            "    return x\n"
+            "\n"
+            "class Svc:\n"
+            "    @typing.overload\n"
+            "    def get(self, k: int) -> int: ...\n"
+            "    def get(self, k: object) -> object:\n"
+            "        return k\n"
+        )
+        spots, metrics, _, _ = py_static.observe_legacy_python((("pkg/ov.py", src),))
+        expected_spots = (
+            ("pkg/ov.py:parse", "pkg/ov.py", 23, "parse"),
+            ("pkg/ov.py:Svc.get", "pkg/ov.py", 29, "Svc.get"),
+        )
+        self.assertEqual(spots.spots, expected_spots)
+        self.assertEqual(tuple(m.symbol for m in metrics), ("parse", "Svc.get"))
+
+    def test_060_property_accessors_and_multi_decorator_first_lineno(self) -> None:
+        src = (
+            "def wrap_a(fn):\n"
+            "    return fn\n"
+            "\n"
+            "class Box:\n"
+            "    @property\n"
+            "    def val(self) -> int:\n"
+            "        return 1\n"
+            "\n"
+            "    @wrap_a\n"
+            "    @val.setter\n"
+            "    def val(self, v: int) -> None:\n"
+            "        pass\n"
+            "\n"
+            "    @val.deleter\n"
+            "    def val(self) -> None:\n"
+            "        pass\n"
+            "\n"
+            "    @property\n"
+            "    def readonly(self) -> int:\n"
+            "        return 2\n"
+        )
+        obs_spots, obs_metrics, _, _ = py_static.observe_legacy_python((("pkg/box.py", src),))
+        map_spots, map_metrics, _, findings = py_static.parse_and_map_python(
+            (("pkg/box.py", src),),
+            (),
+            _default_policy(),
+        )
+        self.assertEqual(findings, ())
+        expected_spots = (
+            ("pkg/box.py:wrap_a", "pkg/box.py", 1, "wrap_a"),
+            ("pkg/box.py:Box.val:L5", "pkg/box.py", 5, "Box.val"),
+            ("pkg/box.py:Box.val:L9", "pkg/box.py", 9, "Box.val"),
+            ("pkg/box.py:Box.val:L14", "pkg/box.py", 14, "Box.val"),
+            ("pkg/box.py:Box.readonly", "pkg/box.py", 18, "Box.readonly"),
+        )
+        self.assertEqual(obs_spots.spots, expected_spots)
+        self.assertEqual(map_spots.spots, expected_spots)
+        self.assertEqual(
+            tuple(m.symbol for m in obs_metrics),
+            ("wrap_a", "Box.val", "Box.val", "Box.val", "Box.readonly"),
+        )
+        self.assertEqual(
+            tuple(m.symbol for m in map_metrics),
+            ("wrap_a", "Box.val", "Box.val", "Box.val", "Box.readonly"),
+        )
+
+    def test_060_conditional_if_else_duplicate_defs_disambiguated_all(self) -> None:
+        src = (
+            "FLAG = True\n"
+            "def dec(fn):\n"
+            "    return fn\n"
+            "\n"
+            "if FLAG:\n"
+            "    @dec\n"
+            "    def choose() -> int:\n"
+            "        return 1\n"
+            "else:\n"
+            "    def choose() -> int:\n"
+            "        return 2\n"
+            "\n"
+            "class Impl:\n"
+            "    if FLAG:\n"
+            "        def op(self) -> int:\n"
+            "            return 10\n"
+            "    else:\n"
+            "        def op(self) -> int:\n"
+            "            return 20\n"
+        )
+        obs_spots, obs_metrics, _, _ = py_static.observe_legacy_python((("pkg/cond.py", src),))
+        map_spots, _, _, findings = py_static.parse_and_map_python(
+            (("pkg/cond.py", src),),
+            (),
+            _default_policy(),
+        )
+        self.assertEqual(findings, ())
+        expected_spots = (
+            ("pkg/cond.py:dec", "pkg/cond.py", 2, "dec"),
+            ("pkg/cond.py:choose:L6", "pkg/cond.py", 6, "choose"),
+            ("pkg/cond.py:choose:L10", "pkg/cond.py", 10, "choose"),
+            ("pkg/cond.py:Impl.op:L15", "pkg/cond.py", 15, "Impl.op"),
+            ("pkg/cond.py:Impl.op:L18", "pkg/cond.py", 18, "Impl.op"),
+        )
+        self.assertEqual(obs_spots.spots, expected_spots)
+        self.assertEqual(map_spots.spots, expected_spots)
+        self.assertEqual(
+            tuple(m.symbol for m in obs_metrics),
+            ("dec", "choose", "choose", "Impl.op", "Impl.op"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

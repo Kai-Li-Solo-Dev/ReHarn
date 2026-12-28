@@ -952,6 +952,114 @@ class TestRoomCore(unittest.TestCase):
         assert res2 is not None
         self.assertFalse(res2.ok)
 
+    def test_submit_audit_report_valid_and_invalid(self) -> None:
+        cfg, _ = room_core.parse_harness_config(_VALID_TOML)
+        manifest, findings = room_core.build_room_manifest(
+            "KP1c", "overall_auditor", None, "/work", cfg, (), (), False
+        )
+        self.assertIsNotNone(manifest)
+        self.assertEqual(findings, ())
+        assert manifest is not None
+        role_spec = rcc.get_role_spec("overall_auditor", "KP1c", None)
+        ctx = ir_core.DispatchContext(None, None, "", False, 0)
+
+        valid_report = json.dumps(
+            {
+                "scope": "KP1c_map",
+                "verdict": "PASS",
+                "auditor_family": "anthropic",
+                "target_fingerprints": [["structure_map.md", "abc123"]],
+                "findings": [],
+                "citations": [["structure_map.md", "version"]],
+            }
+        )
+        ok_call = ir_core.SystemFnCall(
+            "a1",
+            "submit_audit_report",
+            "KP1c",
+            "overall_auditor",
+            None,
+            json.dumps({"report_json": valid_report}),
+        )
+        res_ok, eff_ok = room_core.dispatch_system_fn(ok_call, manifest, role_spec, (), None, ctx)
+        self.assertIsNone(eff_ok)
+        self.assertIsNotNone(res_ok)
+        assert res_ok is not None
+        self.assertTrue(res_ok.ok)
+        self.assertEqual(res_ok.payload_json, valid_report)
+
+        bad_call = ir_core.SystemFnCall(
+            "a2",
+            "submit_audit_report",
+            "KP1c",
+            "overall_auditor",
+            None,
+            json.dumps({"report_json": "{not-valid-json"}),
+        )
+        res_bad, eff_bad = room_core.dispatch_system_fn(bad_call, manifest, role_spec, (), None, ctx)
+        self.assertIsNone(eff_bad)
+        self.assertIsNotNone(res_bad)
+        assert res_bad is not None
+        self.assertFalse(res_bad.ok)
+        self.assertIn("DISPATCH_AUDIT_INVALID", {f.code for f in res_bad.findings})
+
+    def test_submit_reconstruction_map_accepts_dict_cli_scripts_and_rejects_malformed(self) -> None:
+        manifest, role_spec, ctx = _build_kp1a_context()
+        call = ir_core.SystemFnCall(
+            "m_dict",
+            "submit_reconstruction_map",
+            "KP1a",
+            "restructure_agent",
+            None,
+            json.dumps({"reconstruction_map_md": _SAMPLE_MAP_MD}),
+        )
+        dict_inv = json.dumps(
+            {
+                "exports": ["demo.keep.kept_fn", "demo.core.run_demo"],
+                "signatures": [],
+                "cli_scripts": {"demo-cli": "demo.core:run_demo", "old-cli": "demo.old:main"},
+                "env_keys": [],
+            }
+        )
+        res_ok, _ = room_core.dispatch_system_fn(
+            call,
+            manifest,
+            role_spec,
+            (
+                ("public_inventory.json", dict_inv),
+                ("surface_baseline.json", _valid_surface_baseline_json()),
+            ),
+            None,
+            ctx,
+        )
+        self.assertIsNotNone(res_ok)
+        assert res_ok is not None
+        self.assertTrue(res_ok.ok)
+
+        bad_dict_inv = json.dumps(
+            {
+                "exports": ["demo.core.run_demo"],
+                "signatures": [],
+                "cli_scripts": {"demo-cli": 123},
+                "env_keys": [],
+            }
+        )
+        res_bad, _ = room_core.dispatch_system_fn(
+            call,
+            manifest,
+            role_spec,
+            (
+                ("public_inventory.json", bad_dict_inv),
+                ("surface_baseline.json", _valid_surface_baseline_json()),
+            ),
+            None,
+            ctx,
+        )
+        self.assertIsNotNone(res_bad)
+        assert res_bad is not None
+        self.assertFalse(res_bad.ok)
+        self.assertIn("MAP_MISSING_PUBLIC_INVENTORY", {f.code for f in res_bad.findings})
+
 
 if __name__ == "__main__":
     unittest.main()

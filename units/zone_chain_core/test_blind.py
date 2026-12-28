@@ -68,6 +68,11 @@ class TestZoneChainCore(unittest.TestCase):
             zcc.classify_probe_fault(test_bug, "u.py", "test_u.py"),
             "blind_test_bug",
         )
+        unit_fault = ir_core.ProbeTrace("n", 1, 0, 1, (), "unit_under_test", (), (), False)
+        self.assertEqual(
+            zcc.classify_probe_fault(unit_fault, "u.py", "test_u.py"),
+            "unit_under_test",
+        )
 
     def test_build_unit_diagnosis_positive_and_invalid(self) -> None:
         lock = ir_core.ChainLock((), (), False, "0" * 64)
@@ -179,6 +184,13 @@ class TestZoneChainCore(unittest.TestCase):
             zcc.classify_probe_fault(case_insensitive_test, "u.py", "test_u.py"),
             "blind_test_bug",
         )
+        prefix_blind_test = ir_core.ProbeTrace(
+            "n", 1, 0, 1, ("BLIND_TEST_SYNTAX_ERROR",), "none", (), (), False
+        )
+        self.assertEqual(
+            zcc.classify_probe_fault(prefix_blind_test, "u.py", "test_u.py"),
+            "blind_test_bug",
+        )
         case_insensitive_unit = ir_core.ProbeTrace(
             "n", 1, 0, 0, ("AssertionError in U.PY",), "none", (), (), False
         )
@@ -200,6 +212,69 @@ class TestZoneChainCore(unittest.TestCase):
             zcc.classify_probe_fault(unit_fail_fallback, "u.py", "test_u.py"),
             "unit_under_test",
         )
+        mock_only_unit_fail = ir_core.ProbeTrace(
+            "n", 0, 1, 0, (), "none", (), (), True
+        )
+        self.assertEqual(
+            zcc.classify_probe_fault(mock_only_unit_fail, "u.py", "test_u.py"),
+            "unit_under_test",
+        )
+
+    def test_classify_probe_fault_new_env_categories_classified_as_environment_error(self) -> None:
+        categories = (
+            "sandbox_env_error",
+            "SANDBOX_PERMISSION_DENIED",
+            "home_dir_missing",
+            "HOME_DIR_UNRESOLVABLE",
+            "timeout",
+            "batch_TIMEOUT_exceeded",
+            "oversized_trace_frame",
+            "OVERSIZED_PAYLOAD",
+            "no_tests_collected",
+            "pytest_NO_TESTS_COLLECTED",
+            "missing_trace",
+            "env_setup_failed",
+        )
+        for cat in categories:
+            trace = ir_core.ProbeTrace(
+                nonce="n",
+                exit_code=1,
+                cases_passed=0,
+                cases_failed=2,
+                failure_categories=(cat,),
+                fault_origin="none",
+                chains=(),
+                hit_spots=(),
+                internal_mock=False,
+            )
+            self.assertEqual(
+                zcc.classify_probe_fault(trace, "u.py", "test_u.py"),
+                "environment_error",
+                msg=f"category {cat!r} should classify as environment_error",
+            )
+
+    def test_classify_probe_fault_new_env_category_precedence_and_first_match(self) -> None:
+        env_first = ir_core.ProbeTrace(
+            "n", 1, 0, 1, ("sandbox_failed", "test_bug:later"), "none", (), (), False
+        )
+        self.assertEqual(
+            zcc.classify_probe_fault(env_first, "u.py", "test_u.py"),
+            "environment_error",
+        )
+        test_bug_same_cat = ir_core.ProbeTrace(
+            "n", 1, 0, 1, ("test_bug:timeout_in_fixture",), "none", (), (), False
+        )
+        self.assertEqual(
+            zcc.classify_probe_fault(test_bug_same_cat, "u.py", "test_u.py"),
+            "blind_test_bug",
+        )
+        env_overrides_unit_file_same_cat = ir_core.ProbeTrace(
+            "n", 1, 0, 1, ("timeout while importing u.py",), "none", (), (), False
+        )
+        self.assertEqual(
+            zcc.classify_probe_fault(env_overrides_unit_file_same_cat, "u.py", "test_u.py"),
+            "environment_error",
+        )
 
     def test_impacted_units_from_breaks_multi_hop_transitive_bfs_with_cycle(self) -> None:
         u1 = ir_core.UnitContract("u1", 1, "a.py", "core", "reconstruct", (), (), (), "r", (), 6, 3, 25, ())
@@ -217,6 +292,12 @@ class TestZoneChainCore(unittest.TestCase):
         )
         impacted = zcc.impacted_units_from_breaks((u1, u2, u3, u4, u5), dg, ("a.py",))
         self.assertEqual(impacted, ("u1", "u2", "u3", "u4"))
+
+    def test_impacted_units_from_breaks_empty_and_unknown_seeds(self) -> None:
+        u1 = ir_core.UnitContract("u1", 1, "a.py", "core", "reconstruct", (), (), (), "r", (), 6, 3, 25, ())
+        dg = ir_core.DataGraph((("a.py", ()),))
+        self.assertEqual(zcc.impacted_units_from_breaks((u1,), dg, ()), ())
+        self.assertEqual(zcc.impacted_units_from_breaks((u1,), dg, ("missing.py",)), ())
 
 
 if __name__ == "__main__":

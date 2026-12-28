@@ -995,6 +995,35 @@ class TestStageBaselineMap(unittest.TestCase):
                 self.assertNotEqual(ir_core.resolve_exit_code((denied_env,)), 0)
                 self.assertEqual(denied_reason, "denied")
 
+    def test_kp1c_manifest_error_seals_blocking_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = os.path.join(tmp, "state")
+            legacy = os.path.join(tmp, "legacy")
+            os.makedirs(xdg)
+            _seed_legacy_repo(legacy)
+            bad_cfg = dataclasses.replace(_make_config(), room_driver="invalid_driver")
+            baseline_json = json.dumps({"unchecked_scope": []}, sort_keys=True)
+
+            with _isolated_trust_root(xdg):
+                trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
+                layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
+                _write_text(layout["reconstruction_map"], "# Map\n")
+                trust_store_io.write_surface_baseline(trust_root, repo_id, baseline_json)
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (bad_cfg, ())))
+                    stack.enter_context(
+                        _patch_dep(
+                            "reharn.units.trust_store_io",
+                            "verify_human_attestation",
+                            lambda _tr: (True, "APPROVED"),
+                        )
+                    )
+                    env, _ = stage_baseline_map.run_approve_and_audit_map(legacy)
+
+                self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
+                self.assertTrue(len(env.findings) > 0)
+
 
 if __name__ == "__main__":
     unittest.main()

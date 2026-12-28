@@ -347,6 +347,43 @@ class TestMapCore(unittest.TestCase):
         self.assertEqual([entry[0] for entry in spec.symbols], ["valid_endpoint"])
         self.assertEqual(spec.symbols[0][1], expected_valid)
 
+    def test_parse_structure_map_repo_cut_plan_and_validation(self) -> None:
+        cut_section = (
+            "[repo_cut.keep]\n"
+            'path = "pkg/keep.py"\n'
+            'cut_scope = "preserve"\n'
+            'subsystem = "legacy"\n'
+            'compat_verdict = "KEEP_COMPAT"\n'
+            'rationale = "keep untouched"\n\n'
+            "[repo_cut.core]\n"
+            'path = "pkg/core.py"\n'
+            'cut_scope = "reconstruct"\n'
+            'subsystem = "core"\n'
+            'compat_verdict = "KEEP_COMPAT"\n'
+            'rationale = "rebuild"\n\n'
+            "[repo_cut.preserve_hashes]\n"
+            '"pkg/keep.py" = "abc123"\n'
+        )
+        valid_md = _SAMPLE_MAP.replace("[ir_schema]", cut_section + "\n[ir_schema]")
+        _, _, cut_plan, _, _ = map_core.parse_structure_map(valid_md)
+        self.assertEqual(len(cut_plan.entries), 2)
+        self.assertEqual(cut_plan.preserve_hashes, (("pkg/keep.py", "abc123"),))
+
+        bad_scope_md = _SAMPLE_MAP.replace(
+            "[ir_schema]",
+            '[repo_cut.bad]\npath = "pkg/bad.py"\ncut_scope = "unknown"\n\n[ir_schema]',
+        )
+        with self.assertRaises(ValueError):
+            map_core.parse_structure_map(bad_scope_md)
+
+        conflict_md = _SAMPLE_MAP.replace(
+            "[ir_schema]",
+            '[repo_cut.a]\npath = "pkg/dup.py"\ncut_scope = "preserve"\n\n'
+            '[repo_cut.b]\npath = "pkg/dup.py"\ncut_scope = "adapt"\n\n[ir_schema]',
+        )
+        with self.assertRaises(ValueError):
+            map_core.parse_structure_map(conflict_md)
+
 
 if __name__ == "__main__":
     unittest.main()

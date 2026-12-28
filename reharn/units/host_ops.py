@@ -25,12 +25,17 @@ from reharn.core.pipeline_core import (
     verify_kp3_audit_seal,
 )
 from reharn.core.role_contract_core import build_role_packet_contract
-from reharn.core.verify_core import parse_audit_report, verify_auditor_report
+from reharn.core.verify_core import (
+    compute_receipt_hmac,
+    parse_audit_report,
+    verify_auditor_report,
+)
 from reharn.units.repo_io import read_repo_file_bounded, write_atomic_text
-from reharn.units.trust_store_io import resolve_trust_root
+from reharn.units.trust_store_io import load_audit_signing_key, resolve_trust_root
 
 _UNIT_ID = "host_ops"
 _TRUST_TIER = "HOST_PLUMBING"
+_CUSTODY_SCHEME = "hmac-sha256-v1"
 _VALID_INIT_MODES = ("host_agent", "api")
 _VALID_AUDIT_STAGES = ("kp1c", "kp2b", "kp4")
 _STAGE_TO_SCOPE = {
@@ -448,20 +453,23 @@ def _check_dev_pts() -> tuple[str, list[Finding]]:
     return ("missing", [finding])
 
 
-def _check_target_venv(venv_path: str) -> tuple[str, list[Finding]]:
+def _check_python_toolchain(venv_path: str | None) -> tuple[str, list[Finding]]:
     try:
         tc = get_toolchain_supply("python")
-        venv_status, tc_findings = tc.check_toolchain(venv_path)
+        py_status, tc_findings = tc.check_toolchain(venv_path)
     except Exception as exc:
+        pointer = "python3"
+        if venv_path is not None:
+            pointer = venv_path
         finding = _make_finding(
             "DOCTOR_TOOLCHAIN_UNAVAILABLE",
             "BLOCKING",
-            venv_path,
+            pointer,
             str(exc),
-            "ensure python ToolchainSupply is available and venv path is valid",
+            "ensure python ToolchainSupply is available and python3/venv path is valid",
         )
         return ("missing", [finding])
-    return (venv_status, list(tc_findings))
+    return (py_status, list(tc_findings))
 
 
 def _nearest_existing_dir(path: str) -> str:
@@ -532,24 +540,11 @@ def _check_legacy_git_clean(legacy_root: str) -> tuple[str, list[Finding]]:
     return _run_git_status(legacy_root)
 
 
-def run_host_doctor(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
-    as_json = _opt_bool(opts, "json")
-    legacy_root = _opt_get(opts, "legacy-repo")
-    venv_path = _opt_get(opts, "venv")
-    findings: list[Finding] = []
-    bwrap_status, bwrap_f = _check_bwrap_driver()
-    pts_status, pts_f = _check_dev_pts()
-    trust_status, trust_f = _check_trust_root_writable(legacy_root)
-    findings.extend(bwrap_f + pts_f + trust_f)
-    details: list[tuple[str, str]] = [("bwrap", bwrap_status), ("dev_pts", pts_status), ("trust_root_writable", trust_status)]
-    if venv_path is not None:
-        venv_status, venv_f = _check_target_venv(venv_path)
-        findings.extend(venv_f)
-        details.append(("venv_python", venv_status))
-    if legacy_root is not None:
-        git_status, git_f = _check_legacy_git_clean(legacy_root)
-        findings.extend(git_f)
-        details.append(("legacy_git_clean", git_status))
+def _finalize_doctor(
+    details: list[tuple[str, str]],
+    findings: list[Finding],
+    as_json: bool,
+) -> tuple[FactEnvelope, str]:
     ok = not _is_blocking(findings)
     summary = "doctor checks passed"
     if not ok:
@@ -557,6 +552,31 @@ def run_host_doctor(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, st
     env = seal_envelope("host_ops.doctor", _TRUST_TIER, ("host_ops.doctor",), (), tuple(findings))
     receipt = format_cli_receipt("doctor", ok, summary, tuple(details), tuple(findings), as_json)
     return (env, receipt)
+
+
+def run_host_doctor(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
+    as_json = _opt_bool(opts, "json")
+    legacy_root = _opt_get(opts, "legacy-repo")
+    venv_path = _opt_get(opts, "venv")
+    bwrap_status, bwrap_f = _check_bwrap_driver()
+    pts_status, pts_f = _check_dev_pts()
+    trust_status, trust_f = _check_trust_root_writable(legacy_root)
+    py_status, py_f = _check_python_toolchain(venv_path)
+    findings = bwrap_f + pts_f + trust_f + py_f
+    py_key = "default_python"
+    if venv_path is not None:
+        py_key = "venv_python"
+    details: list[tuple[str, str]] = [
+        ("bwrap", bwrap_status),
+        ("dev_pts", pts_status),
+        ("trust_root_writable", trust_status),
+        (py_key, py_status),
+    ]
+    if legacy_root is not None:
+        git_status, git_f = _check_legacy_git_clean(legacy_root)
+        findings.extend(git_f)
+        details.append(("legacy_git_clean", git_status))
+    return _finalize_doctor(details, findings, as_json)
 
 
 def _render_init_template(mode: str) -> str:
@@ -799,11 +819,14 @@ def _build_receipt_index_entry(
     report: AuditReport,
     builder_family: str,
     auditor_family: str,
+    sig_hex: str,
 ) -> dict[str, object]:
     return {
         "auditor_family": auditor_family,
         "builder_family": builder_family,
+        "custody_scheme": _CUSTODY_SCHEME,
         "expected_fp": expected_fp,
+        "hmac_sha256": sig_hex,
         "receipt_file": receipt_file,
         "scope": report.scope,
         "scope_id": scope_id,
@@ -820,19 +843,20 @@ def _write_verified_receipt(
     report: AuditReport,
     builder_family: str,
     auditor_family: str,
-) -> tuple[str, str, str]:
+    expected_fp: str,
+    sig_hex: str,
+) -> tuple[str, str]:
     receipts_dir = os.path.join(base_dir, "metadata", "receipts")
     receipt_file = f"{stage}_{scope_id}.json"
     receipt_path = os.path.join(receipts_dir, receipt_file)
     index_path = os.path.join(receipts_dir, "index.json")
-    expected_fp = compute_fingerprint(raw_report.encode("utf-8"))
     write_atomic_text(receipt_path, raw_report)
     index = _load_receipt_index(index_path)
     index[f"{stage}:{scope_id}"] = _build_receipt_index_entry(
-        stage, scope_id, receipt_file, expected_fp, report, builder_family, auditor_family
+        stage, scope_id, receipt_file, expected_fp, report, builder_family, auditor_family, sig_hex
     )
     write_atomic_text(index_path, json.dumps(index, indent=2, sort_keys=True) + "\n")
-    return (receipt_path, index_path, expected_fp)
+    return (receipt_path, index_path)
 
 
 def _normalize_audit_stage(stage: str, opts: tuple[tuple[str, str], ...]) -> tuple[str, Finding | None]:
@@ -885,12 +909,128 @@ def _resolve_audit_targets(
     return (base_dir, scope_id, sources, expected_fps, err)
 
 
-def _resolve_families(opts: tuple[tuple[str, str], ...], report: AuditReport) -> tuple[str, str]:
+def _resolve_families(opts: tuple[tuple[str, str], ...]) -> tuple[str, str, Finding | None]:
     builder_family = _opt_str(opts, "builder-family")
     auditor_family = _opt_str(opts, "auditor-family")
     if not auditor_family:
-        auditor_family = report.auditor_family.strip()
-    return (builder_family, auditor_family)
+        err = _make_finding(
+            "RECORD_AUDIT_MISSING_AUDITOR_FAMILY",
+            "BLOCKING",
+            "auditor-family",
+            "--auditor-family is required and cannot fall back to report.auditor_family",
+            "pass explicit --auditor-family <family> for the external cross-family auditor",
+        )
+        return ("", "", err)
+    return (builder_family, auditor_family, None)
+
+
+def _load_signing_key(
+    opts: tuple[tuple[str, str], ...],
+    legacy_root: str,
+    base_dir: str,
+) -> tuple[bytes | None, Finding | None]:
+    key_path = _opt_get(opts, "audit-key")
+    key_bytes, reason = load_audit_signing_key(key_path, (legacy_root, base_dir))
+    if key_bytes is not None:
+        return (key_bytes, None)
+    code = "AUDIT_KEY_INSECURE"
+    if reason == "audit_key_missing":
+        code = "AUDIT_KEY_UNAVAILABLE"
+    pointer = "audit-key"
+    if key_path:
+        pointer = key_path
+    err = _make_finding(
+        code,
+        "BLOCKING",
+        pointer,
+        f"audit signing key rejected: {reason}",
+        "provide a host-only 0o600 signing key (>= 32 bytes) outside legacy_root and run_dir via --audit-key or REHARN_AUDIT_KEY_FILE",
+    )
+    return (None, err)
+
+
+def _sign_and_store_audit(
+    base_dir: str,
+    stage: str,
+    scope_id: str,
+    raw_report: str,
+    report: AuditReport,
+    builder_family: str,
+    auditor_family: str,
+    key_bytes: bytes,
+) -> tuple[tuple[str, str, str, str] | None, Finding | None]:
+    expected_fp = compute_fingerprint(raw_report.encode("utf-8"))
+    try:
+        sig_hex = compute_receipt_hmac(key_bytes, stage, scope_id, expected_fp, builder_family, auditor_family)
+    except ValueError as exc:
+        err = _make_finding("AUDIT_SIGNING_FAILED", "BLOCKING", f"{stage}:{scope_id}", f"failed to compute audit receipt HMAC: {exc}", "verify signing key length (>= 32 bytes) and non-empty stage/scope/family fields")
+        return (None, err)
+    receipt_path, index_path = _write_verified_receipt(base_dir, stage, scope_id, raw_report, report, builder_family, auditor_family, expected_fp, sig_hex)
+    return ((receipt_path, index_path, expected_fp, sig_hex), None)
+
+
+def _prepare_audit_inputs(
+    stage: str,
+    legacy_root: str,
+    opts: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str, AuditReport, str, str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]] | None, Finding | None, str]:
+    norm_stage, stage_err = _normalize_audit_stage(stage, opts)
+    if stage_err is not None:
+        return (None, stage_err, "invalid audit stage")
+    raw_report, report, rep_err = _load_and_parse_report(norm_stage, opts)
+    if rep_err is not None or report is None:
+        return (None, rep_err, "invalid audit report")
+    base_dir, scope_id, sources, expected_fps, tgt_err = _resolve_audit_targets(norm_stage, legacy_root, opts, report)
+    if tgt_err is not None:
+        return (None, tgt_err, "audit target missing or invalid")
+    return ((norm_stage, raw_report, report, base_dir, scope_id, sources, expected_fps), None, "")
+
+
+def _format_signed_audit_ok(
+    norm_stage: str,
+    scope_id: str,
+    stored: tuple[str, str, str, str],
+    builder_fam: str,
+    auditor_fam: str,
+    findings: tuple[Finding, ...],
+    as_json: bool,
+) -> tuple[FactEnvelope, str]:
+    receipt_path, index_path, expected_fp, sig_hex = stored
+    details = (
+        ("stage", norm_stage),
+        ("scope_id", scope_id),
+        ("receipt_path", receipt_path),
+        ("index_path", index_path),
+        ("expected_fp", expected_fp),
+        ("builder_family", builder_fam),
+        ("auditor_family", auditor_fam),
+        ("custody_scheme", _CUSTODY_SCHEME),
+        ("hmac_sha256", sig_hex),
+    )
+    env = seal_envelope("host_ops.record-audit", _TRUST_TIER, (f"record-audit:{norm_stage}:{scope_id}",), (), findings)
+    return (env, format_cli_receipt("record-audit", True, "audit receipt recorded", details, findings, as_json))
+
+
+def _finalize_signed_audit(
+    norm_stage: str,
+    scope_id: str,
+    raw_report: str,
+    report: AuditReport,
+    legacy_root: str,
+    base_dir: str,
+    builder_fam: str,
+    auditor_fam: str,
+    findings: tuple[Finding, ...],
+    opts: tuple[tuple[str, str], ...],
+    as_json: bool,
+) -> tuple[FactEnvelope, str]:
+    key_bytes, key_err = _load_signing_key(opts, legacy_root, base_dir)
+    if key_err is not None or key_bytes is None:
+        return _fail_record_audit(as_json, (key_err,), "audit signing key unavailable or insecure")
+    stored, sign_err = _sign_and_store_audit(base_dir, norm_stage, scope_id, raw_report, report, builder_fam, auditor_fam, key_bytes)
+    if sign_err is not None or stored is None:
+        return _fail_record_audit(as_json, (sign_err,), "audit receipt signing failed")
+    return _format_signed_audit_ok(norm_stage, scope_id, stored, builder_fam, auditor_fam, findings, as_json)
 
 
 def run_record_audit(
@@ -899,20 +1039,16 @@ def run_record_audit(
     opts: tuple[tuple[str, str], ...],
 ) -> tuple[FactEnvelope, str]:
     as_json = _opt_bool(opts, "json")
-    norm_stage, stage_err = _normalize_audit_stage(stage, opts)
-    if stage_err is not None:
-        return _fail_record_audit(as_json, (stage_err,), "invalid audit stage")
-    raw_report, report, rep_err = _load_and_parse_report(norm_stage, opts)
-    if rep_err is not None:
-        return _fail_record_audit(as_json, (rep_err,), "invalid audit report")
-    base_dir, scope_id, sources, expected_fps, tgt_err = _resolve_audit_targets(norm_stage, legacy_root, opts, report)
-    if tgt_err is not None:
-        return _fail_record_audit(as_json, (tgt_err,), "audit target missing or invalid")
-    builder_fam, auditor_fam = _resolve_families(opts, report)
+    prepared, prep_err, prep_msg = _prepare_audit_inputs(stage, legacy_root, opts)
+    if prep_err is not None or prepared is None:
+        return _fail_record_audit(as_json, (prep_err,), prep_msg)
+    norm_stage, raw_report, report, base_dir, scope_id, sources, expected_fps = prepared
+    builder_fam, auditor_fam, fam_err = _resolve_families(opts)
+    if fam_err is not None:
+        return _fail_record_audit(as_json, (fam_err,), "missing auditor family")
     findings = _verify_audit_stage(norm_stage, report, sources, expected_fps, builder_fam, auditor_fam)
     if _is_blocking(findings):
         return _fail_record_audit(as_json, findings, "audit verification failed")
-    receipt_path, index_path, expected_fp = _write_verified_receipt(base_dir, norm_stage, scope_id, raw_report, report, builder_fam, auditor_fam)
-    details = (("stage", norm_stage), ("scope_id", scope_id), ("receipt_path", receipt_path), ("index_path", index_path), ("expected_fp", expected_fp), ("builder_family", builder_fam), ("auditor_family", auditor_fam))
-    env = seal_envelope("host_ops.record-audit", _TRUST_TIER, (f"record-audit:{norm_stage}:{scope_id}",), (), findings)
-    return (env, format_cli_receipt("record-audit", True, "audit receipt recorded", details, findings, as_json))
+    return _finalize_signed_audit(
+        norm_stage, scope_id, raw_report, report, legacy_root, base_dir, builder_fam, auditor_fam, findings, opts, as_json
+    )

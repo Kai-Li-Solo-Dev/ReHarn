@@ -8,10 +8,12 @@
   - Pure stdlib, zero I/O, `allowed_env = []`, `allowed_meta_imports = []`.
   - `0` load events (only immutable module-level constants and function definitions).
   - Every function satisfies `CC <= 6`, `nesting <= 3`, `lines <= 25`, and `0 ast.IfExp` (no inline conditional expressions).
-- **Backward Compatibility & 0.5.0 Adaptations (`B1`)**:
-  - Retain all 9 public function signatures unchanged and preserve 100% behavior for all 13 existing registered commands, `--help` / `-h` / `help`, `--allow-unsandboxed`, `--test-runner`, `REQUIRED_STAGE_GATES`, `resolve_workspace_layout`, `evaluate_kp_transition`, `route_cold_audit_outcome`, `route_unit_loop_outcome`, `verify_kp3_audit_seal`, `plan_seam_roundtrip`, and `format_cli_receipt`.
-  - **`B1` (`record-audit` 14th CLI verb)**: Register plumbing verb `record-audit` (`requires_llm=False`) in `REGISTERED_COMMANDS` and `parse_cli_args()` supporting required flags `--stage` (`kp1c` | `kp2b` | `kp4`), `--report`, `--legacy-repo`, conditional required flag `--unit` (required when `--stage kp2b`), optional value flags `--unit`, `--run-dir`, `--map`, `--builder-family`, `--auditor-family`, and optional boolean flag `--json`. Fail closed on missing required flags, missing flag values, invalid `--stage` values, and disallowed flags.
-  - **`B1` (`--allow-unverified-receipts`)**: Support boolean flag `--allow-unverified-receipts` strictly scoped to `gate` (stored as `("--allow-unverified-receipts", "true")`), mirroring `--allow-unsandboxed` but NOT allowed on `scan` or any other command (rejected with `CLI_INVALID_FLAG` everywhere outside `gate`).
+- **Backward Compatibility & 0.6.0 Adaptations (`P6`, `P7`, `P9`)**:
+  - Retain all 9 public function signatures unchanged and preserve 100% behavior for all 14 registered commands, `--help` / `-h` / `help`, `--allow-unsandboxed`, `--allow-unverified-receipts`, `--test-runner`, `REQUIRED_STAGE_GATES`, `resolve_workspace_layout`, `evaluate_kp_transition`, `route_cold_audit_outcome`, `route_unit_loop_outcome`, `verify_kp3_audit_seal`, `plan_seam_roundtrip`, and `format_cli_receipt`.
+  - **`P6` (`--run-tests`)**: Support boolean flag `--run-tests` strictly scoped to `scan` (stored as `("--run-tests", "true")`). Rejected with `CLI_INVALID_FLAG` on `gate` and all other commands.
+  - **`P7` (`--timeout`)**: Support value flag `--timeout` strictly scoped to `scan` and `gate`. Must validate as an ASCII decimal integer `>= 5` seconds (`_MIN_TIMEOUT_SEC = 5`). Any value `< 5` (e.g., `0`, `1`, `4`), negative, non-integer, or empty string MUST be rejected with blocking `CLI_INVALID_FLAG_VALUE` (`pointer="--timeout"`). Missing value is rejected with `CLI_MISSING_FLAG_VALUE` (`pointer="--timeout"`). Rejected with `CLI_INVALID_FLAG` on all commands other than `scan` and `gate`.
+  - **`P9` (`--audit-key`)**: Support value flag `--audit-key` strictly scoped to `record-audit` and `gate`. Missing value is rejected with `CLI_MISSING_FLAG_VALUE` (`pointer="--audit-key"`). Rejected with `CLI_INVALID_FLAG` on `scan` and all other commands.
+  - **`P9` (`--require-kp4-receipt`)**: Support boolean flag `--require-kp4-receipt` strictly scoped to `gate` (stored as `("--require-kp4-receipt", "true")`). Rejected with `CLI_INVALID_FLAG` on `scan` and all other commands.
 
 ## Unit Preamble
 
@@ -69,27 +71,32 @@ Each entry is `(command_name, description, requires_llm_porcelain)`:
 ### 3.2 CLI Help & Flag Registry
 
 - `_HELP_TOKENS: tuple[str, ...] = ("--help", "-h", "help")`
+- `_MIN_TIMEOUT_SEC: int = 5`
 - `BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)`
   - Consumes no following argument; stored as `("--json", "true")`. Allowed on all 14 commands.
 - `_SCAN_GATE_COMMANDS: tuple[str, ...] = ("scan", "gate")`
 - `_SCAN_GATE_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unsandboxed",)`
   - Consumes no following argument; stored as `("--allow-unsandboxed", "true")`. Strictly allowed ONLY on `scan` and `gate`.
-- `_GATE_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unverified-receipts",)`
-  - Consumes no following argument; stored as `("--allow-unverified-receipts", "true")`. Strictly allowed ONLY on `gate`.
-- `_SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner",)`
+- `_SCAN_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = ("--run-tests",)`
+  - Consumes no following argument; stored as `("--run-tests", "true")`. Strictly allowed ONLY on `scan`.
+- `_GATE_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unverified-receipts", "--require-kp4-receipt")`
+  - Consumes no following argument; stored as `("<flag>", "true")`. Strictly allowed ONLY on `gate`.
+- `_SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner", "--timeout")`
   - Strictly allowed ONLY on `scan` and `gate`.
+- `_GATE_ONLY_VALUE_FLAGS: tuple[str, ...] = ("--audit-key",)`
+  - Strictly allowed ONLY on `gate` (and separately on `record-audit` via `_RECORD_AUDIT_VALUE_FLAGS`).
 - `_PORCELAIN_COMMANDS: tuple[str, ...] = ("scan-reconstruct", "approve-audit-map", "prepare-unit", "build-unit", "verify", "status")`
 - `_PORCELAIN_VALUE_FLAGS: tuple[str, ...] = ("--legacy-repo", "--target-repo", "--unit", "--lang")`
 - `_PLUMBING_VALUE_FLAGS: tuple[str, ...] = ("--stage", "--role", "--run-dir", "--map", "--overlay", "--venv", "--test-cmd", "--test-paths", "--exclude-tests", "--output", "--mode")`
 - `VALID_FLAGS: tuple[str, ...] = _PORCELAIN_VALUE_FLAGS + _PLUMBING_VALUE_FLAGS`
-- `_RECORD_AUDIT_VALUE_FLAGS: tuple[str, ...] = ("--stage", "--report", "--legacy-repo", "--unit", "--run-dir", "--map", "--builder-family", "--auditor-family")`
-  - Strictly defines the value flags accepted by `record-audit`. Flags unique to `record-audit` (`--report`, `--builder-family`, `--auditor-family`) are NOT in `_PORCELAIN_VALUE_FLAGS` or `VALID_FLAGS`, so they are rejected with `CLI_INVALID_FLAG` on all other commands.
+- `_RECORD_AUDIT_VALUE_FLAGS: tuple[str, ...] = ("--stage", "--report", "--legacy-repo", "--unit", "--run-dir", "--map", "--builder-family", "--auditor-family", "--audit-key")`
+  - Strictly defines the value flags accepted by `record-audit`. Flags unique to `record-audit` (`--report`, `--builder-family`, `--auditor-family`) are NOT in `_PORCELAIN_VALUE_FLAGS` or `VALID_FLAGS`, so they are rejected with `CLI_INVALID_FLAG` on all other commands. `--audit-key` is accepted on `record-audit` and `gate` only.
 - **Command-Scoped Flag Rules**:
   - The 6 Porcelain verbs ONLY accept `_PORCELAIN_VALUE_FLAGS` plus `BOOLEAN_FLAGS` (`--json`).
-  - `record-audit` ONLY accepts `_RECORD_AUDIT_VALUE_FLAGS` plus `BOOLEAN_FLAGS` (`--json`). Passing unrelated flags (e.g., `--allow-unsandboxed`, `--allow-unverified-receipts`, `--test-runner`, `--mode`, `--overlay`) or bare positional tokens MUST be rejected with `CLI_INVALID_FLAG`.
+  - `record-audit` ONLY accepts `_RECORD_AUDIT_VALUE_FLAGS` plus `BOOLEAN_FLAGS` (`--json`). Passing unrelated flags (e.g., `--allow-unsandboxed`, `--allow-unverified-receipts`, `--require-kp4-receipt`, `--run-tests`, `--test-runner`, `--timeout`, `--mode`, `--overlay`) or bare positional tokens MUST be rejected with `CLI_INVALID_FLAG`.
   - Plumbing verbs other than `scan`, `gate`, and `record-audit` (`packet`, `export-patch`, `report`, `doctor`, `init`) ONLY accept `VALID_FLAGS` plus `BOOLEAN_FLAGS` (`--json`).
-  - `scan` accepts `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS` as value flags and `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS` as boolean flags (rejects `--allow-unverified-receipts` with `CLI_INVALID_FLAG`).
-  - `gate` accepts `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS` as value flags and `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _GATE_ONLY_BOOLEAN_FLAGS` as boolean flags.
+  - `scan` accepts `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS` as value flags and `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _SCAN_ONLY_BOOLEAN_FLAGS` as boolean flags (rejects `--allow-unverified-receipts`, `--require-kp4-receipt`, and `--audit-key` with `CLI_INVALID_FLAG`).
+  - `gate` accepts `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS + _GATE_ONLY_VALUE_FLAGS` as value flags and `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _GATE_ONLY_BOOLEAN_FLAGS` as boolean flags (rejects `--run-tests` with `CLI_INVALID_FLAG`).
 - `_REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]]`:
   - `"scan-reconstruct"`: `("--legacy-repo",)`
   - `"approve-audit-map"`: `("--legacy-repo",)`
@@ -116,7 +123,7 @@ Each entry is `(command_name, description, requires_llm_porcelain)`:
 
 ### 3.3 `REQUIRED_STAGE_GATES` & `_FORBIDDEN_SEGMENT_TOKENS`
 
-Preserved unchanged from 0.4.4:
+Preserved unchanged from 0.5.0:
 - `KP0`: `("zone_legacy",)`
 - `KP1a`: `("kp1a_map",)`
 - `KP1b`: `("human_attestation",)`
@@ -143,10 +150,10 @@ returns `True` if any finding has `finding.severity.upper() in BLOCKING_SEVERITI
   2. Compute `valid_cmds = {entry[0] for entry in REGISTERED_COMMANDS}` (14 commands including `"record-audit"`).
   3. `_is_help_request(argv, valid_cmds)`:
      - Returns `True` if `argv[0] in _HELP_TOKENS`.
-     - Returns `"--help" in argv[1:] or "-h" in argv[1:]` if `argv[0] in valid_cmds` (automatically covers `record-audit --help` / `record-audit -h`).
+     - Returns `"--help" in argv[1:] or "-h" in argv[1:]` if `argv[0] in valid_cmds`.
      - Returns `False` otherwise (unregistered commands fail closed with `CLI_UNKNOWN_COMMAND`).
   4. `_parse_help_args(argv, valid_cmds)`:
-     - Sets `flags["--topic"] = argv[0]` if `argv[0] in valid_cmds`, else `argv[1]` if `len(argv) > 1 and argv[1] in valid_cmds` (automatically covers `help record-audit`).
+     - Sets `flags["--topic"] = argv[0]` if `argv[0] in valid_cmds`, else `argv[1]` if `len(argv) > 1 and argv[1] in valid_cmds`.
      - Sets `flags["--json"] = "true"` if `"--json" in argv[1:]`.
      - Returns `("help", tuple(sorted(flags.items())), ())` with `0` findings.
   5. `argv[0]` not in `valid_cmds` -> `(cmd, (), (_make_finding("CLI_UNKNOWN_COMMAND", cmd, f"Unknown command: {cmd}"),))`.
@@ -156,11 +163,12 @@ returns `True` if any finding has `finding.severity.upper() in BLOCKING_SEVERITI
      - If `"--stage" in initial_flags and "--stage" in tokens`, returns `(_make_finding("CLI_CONFLICTING_FLAG", "--stage", "Conflicting positional stage and --stage flag"),)`; else `()`.
   8. `_allowed_boolean_flags(cmd)`:
      - If `cmd == "gate"`: `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _GATE_ONLY_BOOLEAN_FLAGS`.
-     - If `cmd in _SCAN_GATE_COMMANDS`: `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS`.
+     - If `cmd == "scan"`: `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _SCAN_ONLY_BOOLEAN_FLAGS`.
      - Otherwise: `BOOLEAN_FLAGS`.
   9. `_allowed_value_flags(cmd)`:
      - If `cmd in _PORCELAIN_COMMANDS`: `_PORCELAIN_VALUE_FLAGS`.
      - If `cmd == "record-audit"`: `_RECORD_AUDIT_VALUE_FLAGS`.
+     - If `cmd == "gate"`: `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS + _GATE_ONLY_VALUE_FLAGS`.
      - If `cmd in _SCAN_GATE_COMMANDS`: `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS`.
      - Otherwise: `VALID_FLAGS`.
   10. `_consume_flag_token` / `_parse_flag_pairs`:
@@ -174,17 +182,26 @@ returns `True` if any finding has `finding.severity.upper() in BLOCKING_SEVERITI
   12. `_check_required_flags(cmd, flags)`:
       - Checks `_REQUIRED_FLAGS_BY_CMD.get(cmd, ())` and emits `CLI_MISSING_REQUIRED_FLAG` (`pointer=flag`) for any missing required flag.
       - If `_needs_conditional_unit(cmd, flags) and "--unit" not in flags`, emits `CLI_MISSING_REQUIRED_FLAG` (`pointer="--unit"`).
-  13. `_check_flag_values(cmd, flags)`:
-      - Validates all `(cmd, flag)` entries in `_ALLOWED_FLAG_VALUES` (including `("record-audit", "--stage")` against `("kp1c", "kp2b", "kp4")`), emitting `CLI_INVALID_FLAG_VALUE` (`pointer=flag`) on mismatch.
-  14. **Exact `pointer` mapping for `parse_cli_args` error codes**:
+  13. `_is_valid_timeout_value(raw_value: str) -> bool`:
+      - Returns `False` if `not raw_value.isascii() or not raw_value.isdigit()`.
+      - Returns `int(raw_value) >= _MIN_TIMEOUT_SEC` (`>= 5`).
+      - Rejects empty strings, whitespace-padded strings, negative numbers, floats, non-ASCII digits, non-numeric strings, and integers `< 5` (e.g., `0`, `1`, `4`).
+  14. `_check_timeout_flag(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]`:
+      - If `cmd not in _SCAN_GATE_COMMANDS or "--timeout" not in flags`: returns `()`.
+      - If `_is_valid_timeout_value(flags["--timeout"])`: returns `()`.
+      - Otherwise returns `(_make_finding("CLI_INVALID_FLAG_VALUE", "--timeout", f"Invalid value for --timeout: {flags['--timeout']} (must be integer >= {_MIN_TIMEOUT_SEC})"),)`.
+  15. `_check_flag_values(cmd, flags)`:
+      - Validates all `(cmd, flag)` entries in `_ALLOWED_FLAG_VALUES`, emitting `CLI_INVALID_FLAG_VALUE` (`pointer=flag`) on mismatch.
+      - Extends findings with `_check_timeout_flag(cmd, flags)`.
+  16. **Exact `pointer` mapping for `parse_cli_args` error codes**:
       - `CLI_MISSING_COMMAND` -> `"argv"`
       - `CLI_UNKNOWN_COMMAND` -> `cmd`
       - `CLI_CONFLICTING_FLAG` -> `"--stage"`
       - `CLI_INVALID_FLAG` -> offending flag or unexpected positional token
       - `CLI_MISSING_FLAG_VALUE` -> flag name (not added to `flags`)
       - `CLI_MISSING_REQUIRED_FLAG` -> flag name (or `"--unit"` for conditional unit)
-      - `CLI_INVALID_FLAG_VALUE` -> flag name
-  15. Returns `(cmd, tuple(sorted(flags.items())), conflict_findings + flag_findings + req_findings + val_findings)`.
+      - `CLI_INVALID_FLAG_VALUE` -> flag name (including `"--timeout"` when `< 5` or non-integer)
+  17. Returns `(cmd, tuple(sorted(flags.items())), conflict_findings + flag_findings + req_findings + val_findings)`.
 
 ### 4.2 `resolve_workspace_layout(trust_root, repo_id, unit_id)`
 
@@ -287,9 +304,10 @@ Exact decision order and exact action strings (`"halt_environment_error"`, `"sea
 | Function | Est. CC | Est. Nesting | Est. Lines | `ast.IfExp` |
 |---|---|---|---|---|
 | `_allowed_boolean_flags` | 3 | 1 | 6 | 0 |
-| `_allowed_value_flags` | 4 | 1 | 8 | 0 |
-| `_needs_conditional_unit` | 5 | 1 | 6 | 0 |
-| `_check_required_flags` | 5 | 2 | 8 | 0 |
+| `_allowed_value_flags` | 5 | 1 | 10 | 0 |
+| `_is_valid_timeout_value` | 3 | 1 | 4 | 0 |
+| `_check_timeout_flag` | 4 | 1 | 8 | 0 |
+| `_check_flag_values` | 5 | 2 | 11 | 0 |
 | `parse_cli_args` | 5 | 1 | 20 | 0 |
 
-All other functions are preserved unchanged from `0.4.4` and satisfy `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0 ast.IfExp`, and pure stdlib.
+All other functions are preserved unchanged from `0.5.0` and satisfy `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0 ast.IfExp`, and pure stdlib.
