@@ -7,6 +7,7 @@ name = "reharn"
 version = "0.4.3"
 description = "Fail-closed surgical Clean-Room reconstruction harness powered by Map-to-Env and Zone"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = []
 

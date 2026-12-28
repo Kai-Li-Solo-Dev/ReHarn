@@ -1,5 +1,7 @@
 # ReHarn AI Agent Playbook (v0.4.1)
 
+> **English** | [繁體中文](agent-playbook.zh-TW.md)
+
 **Read this page first before operating ReHarn as an AI Agent.**  
 For step-by-step Host-Agent execution commands and real-world gotchas, also read [`docs/maintainer.md`](maintainer.md).
 

@@ -1,5 +1,7 @@
 # ReHarn Maintainer Runbook (Host-Agent Zero-API Mode, v0.4.2)
 
+> **English** | [繁體中文](maintainer.zh-TW.md)
+
 This runbook is the step-by-step operational SOP for the **Maintainer** operating ReHarn inside a host AI coding agent (Antigravity, Claude Code, Cursor) without raw HTTP API endpoints.  
 Read [`docs/agent-playbook.md`](agent-playbook.md) first for the non-negotiable rules.
 

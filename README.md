@@ -1,5 +1,9 @@
 # ReHarn 0.4.3
 
+> **English** | [繁體中文](README.zh-TW.md)
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 **Fail-closed surgical Clean-Room reconstruction harness** powered by **Map-to-Env** and **Zone + pytest/unittest**.
 
 **You own the map and the ability boundary; isolated AI roles rebuild and verify the code.**  
@@ -9,6 +13,10 @@ ReHarn scans real open-source Python repositories (`legacy_root` stays 100% read
 
 ## What It Has Produced
 
+- **`lexiforest/curl_cffi` (`0.18.0b1` @ `2002eb0`, Scale 2)** — Surgical 3-unit security reconstruction (`cookies.py`, `cache.py`, `utils.py`; reducing monolithic `set_curl_options()` from `CC=115`, 480 lines to `CC <= 6`, `lines <= 25`) with **25/28 `preserve` files (89.3%) byte-for-byte identical**, `0` PublicSurface breaks, **`129` blind tests PASS**, **`462` upstream pytest PASS** (`296` core + `166` async/impersonate/upload, zero community regressions), and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
+  - Signed-off patch: [`benchmarks/patches/curl_cffi_2002eb0_kp4.diff`](benchmarks/patches/curl_cffi_2002eb0_kp4.diff)
+- **`jaraco/jaraco.context` (`v6.0.1` @ `088151e`, CVE-2026-23949)** — Single-unit security reconstruction (`jaraco/context/__init__.py`) closing Zip Slip path traversal (`foo/../../pwned.txt`, `foo//etc/passwd`, `served/link -> ..` flipped `ALLOWED` -> `BLOCKED`), `CC <= 5`, `nesting <= 3`, `lines <= 16`, `0` load events, **`63` blind tests PASS**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
+  - Signed-off patch: [`benchmarks/patches/jaraco.context_v6.0.1_088151e_kp4.diff`](benchmarks/patches/jaraco.context_v6.0.1_088151e_kp4.diff)
 - **ReHarn `0.4.3` Scale-2 Hardening & Zero-Waiver Key Custody Self-Upgrade** — Dogfooded ReHarn on itself (`3fd6c42` → `0.4.3`, 23 units: 14 `preserve` units / 21 files SHA-256 identical, 9 `adapt` units: `map_core`, `map_to_env_core`, `py_static`, `py_zone_probe`, `room_driver`, `repo_io`, `model_gateway`, `local_gates`, `host_ops`), eliminating `room_driver` dynamic env reads (zero `"*"` waivers) + adding host `0o700`/`0o600` key custody in `model_gateway`, fixing >64KB FD-3 pipe deadlock, `src/`-layout `PYTHONPATH`, PEP 263 `.py` decoding, dotted `import os.path` / `os.environ.*` AST bypasses, and conditional `--import-mode=importlib` + `threading.settrace`. **`368` blind tests + `86` subtests PASS**, **`3/3` real `bwrap` E2E tests OK**, live `reharn scan` on `pypa/wheel` `ok: true`, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
   - Signed-off self-upgrade patch: [`benchmarks/patches/reharn_self_3fd6c42_kp4.diff`](benchmarks/patches/reharn_self_3fd6c42_kp4.diff)
 - **`pypa/wheel` (latest `main` @ `f5ccd6d`)** — Surgical 4-unit security reconstruction (`wheelfile.py`, `unpack.py`, `pack.py`, `tags.py`) with **11/11 `preserve` files byte-for-byte identical**, `0` export/CLI breaks, all 4 reconstructed units at `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0` load events, **`147` blind tests PASS**, **`75` upstream pytest PASS**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
@@ -65,3 +73,10 @@ cp reharn.toml.example /tmp/reharn.toml
 | [**Architecture & 23-Unit Contract**](structure_map.md) | **Contributors / Auditors** | ReHarn's own Core / Adapters / Porcelain + Plumbing Units structure and invariants. |
 | [**Acceptance Criteria**](acceptance.md) | **Auditors** | KP0–KP4 pass/fail acceptance definitions. |
 | [**Benchmarks & CLI To-Do**](benchmarks/open_repo_targets.md) | **Human & Maintainer** | Real-world scan ledger, signed-off receipts, and CLI C1–C6 backlog. |
+
+---
+
+## License
+
+- **ReHarn** is licensed under the **[Apache License 2.0](LICENSE)** — open-source for all developers to audit, surgically fix, and harden existing codebases.
+- **Companion ecosystem**: For greenfield creation & ongoing project governance, see **[Zhiyi](https://github.com/Kai-Li-Solo-Dev/Zhiyi)**.
