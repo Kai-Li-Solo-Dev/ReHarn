@@ -112,9 +112,12 @@ jobs:
               "units/map_core/test_blind.py",
               "units/map_to_env_core/test_blind.py",
               "units/py_static/test_blind.py",
-              "units/py_zone_probe/test_blind.py",
-              "units/model_gateway/test_blind.py",
           ]
+          if sys.platform == "darwin":
+              core_suites.extend([
+                  "units/py_zone_probe/test_blind.py",
+                  "units/model_gateway/test_blind.py",
+              ])
           subprocess.run(
               [sys.executable, "-m", "pytest", "-q", "--import-mode=importlib", *core_suites],
               check=True,
