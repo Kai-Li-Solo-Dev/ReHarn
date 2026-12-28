@@ -120,7 +120,7 @@ Read [`docs/agent-playbook.md`](agent-playbook.md) first for the non-negotiable 
 
 ## 5. Copy-Pasteable Deterministic Gate Recipes (Host-Agent Mode)
 
-Run all recipes from `/home/kai/repos/ReHarn` with `PYTHONPATH=/home/kai/repos/ReHarn /usr/bin/python3 -B -c '...'`.
+Run all recipes from `<repo_root>` with `PYTHONPATH=. /usr/bin/python3 -B -c '...'`.
 
 ### Recipe A — KP0 Static Scan & Public Surface
 ```python

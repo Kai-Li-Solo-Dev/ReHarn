@@ -32,11 +32,13 @@ _VALID_FAULT_ORIGINS: frozenset[str] = frozenset(
 )
 
 _ZONE_RUNNER_SCRIPT = """
+import importlib.util
 import io
 import json
 import os
 import sys
 import threading
+import traceback
 import types
 import unittest
 import unittest.mock
@@ -256,6 +258,17 @@ def _run_with_pytest(pytest_mod, resolved_paths, current_ep, use_importlib):
     return rc, passed, failed, cats, origin
 
 
+def _safe_module_stem(path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    chars = []
+    for ch in stem:
+        if ch.isalnum() or ch == "_":
+            chars.append(ch)
+        else:
+            chars.append("_")
+    return "".join(chars) or "mod"
+
+
 def _run_with_unittest(resolved_paths, abs_root, current_ep):
     class _ReharnResult(unittest.TestResult):
         def startTest(self, test):
@@ -266,20 +279,47 @@ def _run_with_unittest(resolved_paths, abs_root, current_ep):
     suite = unittest.TestSuite()
     load_errors = 0
     cats = []
-    for path in resolved_paths:
+    for idx, path in enumerate(resolved_paths):
         if not os.path.exists(path):
             load_errors += 1
+            sys.stderr.write(f"ERROR: test path not found: {path}\\n")
             if "collection_error" not in cats:
                 cats.append("collection_error")
             continue
-        try:
-            if os.path.isdir(path):
+        if os.path.isdir(path):
+            try:
                 suite.addTests(loader.discover(start_dir=path))
-            else:
-                start_dir = os.path.dirname(path) or abs_root
-                suite.addTests(loader.discover(start_dir=start_dir, pattern=os.path.basename(path)))
-        except Exception:
+            except unittest.SkipTest as exc:
+                sys.stderr.write(f"SKIPPED: {path}: {exc}\\n")
+            except Exception:
+                load_errors += 1
+                sys.stderr.write(f"ERROR: failed to discover {path}\\n{traceback.format_exc()}\\n")
+                if "collection_error" not in cats:
+                    cats.append("collection_error")
+            continue
+        parent_dir = os.path.abspath(os.path.dirname(path) or abs_root)
+        if parent_dir not in sys.path:
+            sys.path.append(parent_dir)
+        mod_name = f"_reharn_ut_{idx}_{_safe_module_stem(path)}"
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
             load_errors += 1
+            sys.stderr.write(f"ERROR: cannot load test module spec: {path}\\n")
+            if "collection_error" not in cats:
+                cats.append("collection_error")
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            suite.addTests(loader.loadTestsFromModule(mod))
+        except unittest.SkipTest as exc:
+            sys.modules.pop(mod_name, None)
+            sys.stderr.write(f"SKIPPED: {path}: {exc}\\n")
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            load_errors += 1
+            sys.stderr.write(f"ERROR: failed to load {path}\\n{traceback.format_exc()}\\n")
             if "collection_error" not in cats:
                 cats.append("collection_error")
     runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=_ReharnResult)
@@ -288,25 +328,40 @@ def _run_with_unittest(resolved_paths, abs_root, current_ep):
     for test, _tb in result.errors:
         if "_FailedTest" in test.__class__.__name__:
             has_failed_test = True
-    if result.failures or result.errors:
-        for test, tb in result.failures:
-            sys.stderr.write(f"FAIL: {test.id()}\\n{tb}\\n")
-        for test, tb in result.errors:
-            sys.stderr.write(f"ERROR: {test.id()}\\n{tb}\\n")
+    for test, tb in result.failures:
+        sys.stderr.write(f"FAIL: {test.id()}\\n{tb}\\n")
+    for test, tb in result.errors:
+        sys.stderr.write(f"ERROR: {test.id()}\\n{tb}\\n")
+    for test in result.unexpectedSuccesses:
+        sys.stderr.write(f"UNEXPECTED SUCCESS: {test.id()}\\n")
     if result.failures and "failure" not in cats:
         cats.append("failure")
     if result.errors and "error" not in cats:
         cats.append("error")
+    if result.unexpectedSuccesses and "unexpected_success" not in cats:
+        cats.append("unexpected_success")
     if has_failed_test and "collection_error" not in cats:
         cats.append("collection_error")
-    failed = len(result.failures) + len(result.errors) + load_errors
-    passed = max(0, result.testsRun - len(result.failures) - len(result.errors) - len(result.skipped))
+    failed = (
+        len(result.failures)
+        + len(result.errors)
+        + len(result.unexpectedSuccesses)
+        + load_errors
+    )
+    passed = max(
+        0,
+        result.testsRun
+        - len(result.failures)
+        - len(result.errors)
+        - len(result.skipped)
+        - len(result.unexpectedSuccesses),
+    )
     if failed == 0 and result.testsRun == 0:
         origin = "environment_error"
         rc = 1
         if "no_tests_collected" not in cats:
             cats.append("no_tests_collected")
-    elif failed == 0:
+    elif failed == 0 and result.wasSuccessful():
         origin = "none"
         rc = 0
     elif load_errors > 0 or has_failed_test:
@@ -344,51 +399,74 @@ def _main():
         cfg = json.loads(sys.stdin.read())
         nonce = cfg.get("probe_nonce", "")
         payload["nonce"] = nonce
-        abs_root = os.path.abspath(cfg["repo_root"])
-        _setup_sys_path(abs_root)
-        cut_modules = tuple(cfg.get("cut_modules", ()))
-        spot_index = _build_spot_index(cfg.get("spots", ()), abs_root)
-        orig_patch, orig_obj = _install_mock_guard(cut_modules, mock_flag)
-        resolved_paths = []
-        for tp in cfg.get("test_paths", ()):
-            if os.path.isabs(tp):
-                resolved_paths.append(tp)
-            else:
-                resolved_paths.append(os.path.join(abs_root, tp))
-        if not resolved_paths:
-            rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
-        else:
-            use_importlib = _has_duplicate_basenames(resolved_paths)
-            if use_importlib:
-                _append_test_dirs(resolved_paths, abs_root)
-            try:
-                import pytest as _pytest_mod
-            except ImportError:
-                _pytest_mod = None
-            tracer = _make_tracer(
-                spot_index,
-                abs_root,
-                current_ep,
-                hit_spots,
-                hit_seen,
-                chain_map,
-                chain_order,
-                trace_lock,
+        test_runner = cfg.get("test_runner", "auto")
+        if not isinstance(test_runner, str) or test_runner not in ("auto", "pytest", "unittest"):
+            sys.stderr.write(f"invalid test_runner: {test_runner!r}\\n")
+            rc, passed, failed, cats, origin = (
+                2,
+                0,
+                0,
+                ["invalid_test_runner"],
+                "environment_error",
             )
-            sys.settrace(tracer)
-            threading.settrace(tracer)
-            try:
-                if _pytest_mod is not None:
-                    rc, passed, failed, cats, origin = _run_with_pytest(
-                        _pytest_mod, resolved_paths, current_ep, use_importlib
+        else:
+            abs_root = os.path.abspath(cfg["repo_root"])
+            _setup_sys_path(abs_root)
+            cut_modules = tuple(cfg.get("cut_modules", ()))
+            spot_index = _build_spot_index(cfg.get("spots", ()), abs_root)
+            orig_patch, orig_obj = _install_mock_guard(cut_modules, mock_flag)
+            resolved_paths = []
+            for tp in cfg.get("test_paths", ()):
+                if os.path.isabs(tp):
+                    resolved_paths.append(tp)
+                else:
+                    resolved_paths.append(os.path.join(abs_root, tp))
+            if not resolved_paths:
+                rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
+            else:
+                use_importlib = _has_duplicate_basenames(resolved_paths)
+                if use_importlib:
+                    _append_test_dirs(resolved_paths, abs_root)
+                _pytest_mod = None
+                if test_runner in ("auto", "pytest"):
+                    try:
+                        import pytest as _pytest_mod
+                    except ImportError:
+                        _pytest_mod = None
+                if test_runner == "pytest" and _pytest_mod is None:
+                    sys.stderr.write("pytest is not installed in target environment\\n")
+                    rc, passed, failed, cats, origin = (
+                        2,
+                        0,
+                        0,
+                        ["pytest_unavailable"],
+                        "environment_error",
                     )
                 else:
-                    rc, passed, failed, cats, origin = _run_with_unittest(
-                        resolved_paths, abs_root, current_ep
+                    tracer = _make_tracer(
+                        spot_index,
+                        abs_root,
+                        current_ep,
+                        hit_spots,
+                        hit_seen,
+                        chain_map,
+                        chain_order,
+                        trace_lock,
                     )
-            finally:
-                threading.settrace(None)
-                sys.settrace(None)
+                    sys.settrace(tracer)
+                    threading.settrace(tracer)
+                    try:
+                        if test_runner == "unittest" or _pytest_mod is None:
+                            rc, passed, failed, cats, origin = _run_with_unittest(
+                                resolved_paths, abs_root, current_ep
+                            )
+                        else:
+                            rc, passed, failed, cats, origin = _run_with_pytest(
+                                _pytest_mod, resolved_paths, current_ep, use_importlib
+                            )
+                    finally:
+                        threading.settrace(None)
+                        sys.settrace(None)
         exit_code = rc
         payload["exit_code"] = rc
         payload["cases_passed"] = passed
@@ -445,9 +523,21 @@ except ImportError:
     _pytest_mod = None
 if _pytest_mod is not None:
     sys.exit(int(_pytest_mod.main(["-q", "-p", "no:cacheprovider", tests_dir])))
-suite = unittest.defaultTestLoader.discover(start_dir=tests_dir)
+if not os.path.isdir(tests_dir):
+    sys.stderr.write(f"surface tests directory not found: {tests_dir}\\n")
+    sys.exit(1)
+try:
+    suite = unittest.defaultTestLoader.discover(start_dir=tests_dir)
+except Exception as exc:
+    sys.stderr.write(f"surface test discovery failed: {exc}\\n")
+    sys.exit(1)
 result = unittest.TextTestRunner(verbosity=1).run(suite)
-sys.exit(0 if result.wasSuccessful() else 1)
+if result.testsRun == 0:
+    sys.stderr.write(f"no surface tests discovered in: {tests_dir}\\n")
+    sys.exit(1)
+if result.wasSuccessful() and result.testsRun > 0 and not result.errors and not result.failures:
+    sys.exit(0)
+sys.exit(1)
 """
 
 _WHEEL_SMOKE_STEP_SCRIPT = """

@@ -75,9 +75,16 @@ def bundle_raw_system_scan(spot_table: SpotTable, complexity_metrics: tuple[Comp
     - Else if `signal.key not in unit.allowed_env`: emit blocking `ENV_UNDECLARED_KEY` (exact membership only; `"*"` in `allowed_env` never waives undeclared keys).
 
 ### 5. `verify_preserve_hashes(cut_plan: RepoCutPlan, target_hashes: tuple[tuple[str, str], ...]) -> tuple[Finding, ...]`
-- Convert `target_hashes` to dict `path -> sha256`.
-- For each `(path, expected_hash)` in `cut_plan.preserve_hashes`:
-  - If `path not in target_map`: emit blocking `PRESERVE_FILE_MISSING`.
+- Fail-closed preserve-hash completeness check (H5):
+  - Build `hash_map = dict(cut_plan.preserve_hashes)` and `target_map = dict(target_hashes)`.
+  - Run `_check_preserve_completeness(cut_plan, hash_map)`:
+    - For every `entry` in `cut_plan.entries` with `entry.cut_scope == "preserve"`:
+      - Look up `expected = hash_map.get(entry.path, "")`.
+      - If `not expected.strip()` (missing key, empty string, or whitespace-only): record `entry.path` in `missing` set and emit blocking `PRESERVE_HASH_MISSING` (`unit_id="repo"`, `pointer=entry.path`, `message="Preserved file missing hash"`).
+    - Non-`preserve` entries (`"adapt"`, `"reconstruct"`) do not require entries in `preserve_hashes`.
+- Continue verifying every `(path, expected_hash)` in `cut_plan.preserve_hashes` against `target_map`:
+  - If `path in missing`: skip (already reported as `PRESERVE_HASH_MISSING`).
+  - Else if `path not in target_map`: emit blocking `PRESERVE_FILE_MISSING`.
   - Else if `target_map[path] != expected_hash`: emit blocking `PRESERVE_HASH_MISMATCH`.
 
 ### 6. `verify_build_manifest(units: tuple[UnitContract, ...], file_hashes: tuple[tuple[str, str], ...], manifest: tuple[tuple[str, str], ...]) -> tuple[Finding, ...]`
@@ -136,6 +143,7 @@ All findings are constructed via `_make_finding` with `severity="BLOCKING"` and 
 | `MISSING_PUBLIC_SIGNATURE` | `unit.unit_id` | `sym` | `f"Missing {sym}"` |
 | `ENV_DYNAMIC_KEY` | `unit.unit_id` | `sig.file` | `"Dynamic env key read"` |
 | `ENV_UNDECLARED_KEY` | `unit.unit_id` | `sig.key` | `f"Undeclared env key: {sig.key}"` |
+| `PRESERVE_HASH_MISSING` | `"repo"` | `entry.path` | `"Preserved file missing hash"` |
 | `PRESERVE_FILE_MISSING` | `"repo"` | `path` | `"Preserved file missing"` |
 | `PRESERVE_HASH_MISMATCH` | `"repo"` | `path` | `"Preserved file hash mismatch"` |
 | `MANIFEST_MISSING_ENTRY` | `unit.unit_id` | `unit.file` | `"Missing manifest entry"` |
@@ -160,6 +168,7 @@ All findings are constructed via `_make_finding` with `severity="BLOCKING"` and 
 - `_index_symbols_by_file(link_graph: LinkGraph) -> dict[str, set[str]]`
 - `_check_unit_signatures(unit: UnitContract, present: set[str]) -> tuple[Finding, ...]`
 - `_check_single_env_signal(unit: UnitContract, sig: EnvSignal) -> Finding | None`
+- `_check_preserve_completeness(cut_plan: RepoCutPlan, hash_map: dict[str, str]) -> tuple[list[Finding], set[str]]`
 - `_check_unit_manifest(unit: UnitContract, file_map: dict[str, str], manifest_map: dict[str, str]) -> Finding | None`
 - `_check_surface_items(items: tuple[str, ...], tokens: set[str], code: str, prefix: str) -> tuple[Finding, ...]`
 - `_scan_fingerprint(...) -> str`

@@ -46,12 +46,7 @@ jobs:
       - name: Run unit blind suites and negative E2E guards
         if: steps.changes.outputs.docs_only != 'true'
         run: |
-          # CPython 3.12 unittest returns exit code 5 (no tests run) before checking errors on setUpClass failure (fixed in 3.13+).
-          if [ "${{ matrix.python-version }}" = "3.12" ]; then
-            pytest -q --import-mode=importlib units/*/test_blind.py -k "not test_scan_unittest_fallback_setupclass_error_not_masked_as_zero_tests"
-          else
-            pytest -q --import-mode=importlib units/*/test_blind.py
-          fi
+          pytest -q --import-mode=importlib units/*/test_blind.py
           pytest -v tests/test_e2e_open_repo.py -k "not real_bwrap"
       - name: Verify non-editable wheel install
         if: steps.changes.outputs.docs_only != 'true'

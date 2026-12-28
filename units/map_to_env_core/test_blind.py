@@ -100,6 +100,108 @@ class TestMapToEnvCore(unittest.TestCase):
             len(mte.verify_build_manifest((u,), (("pkg/u1.py", "h1"),), (("pkg/u1.py", "h2"),))) > 0
         )
 
+    def test_verify_preserve_hashes_fails_closed_when_preserve_hashes_empty(self) -> None:
+        plan = ir_core.RepoCutPlan(
+            entries=(
+                ir_core.RepoCutEntry("keep_a.py", "preserve", "core", "KEEP_COMPAT", "keep a"),
+                ir_core.RepoCutEntry("keep_b.py", "preserve", "core", "KEEP_COMPAT", "keep b"),
+                ir_core.RepoCutEntry("adapt_c.py", "adapt", "core", "KEEP_COMPAT", "adapt c"),
+            ),
+            preserve_hashes=(),
+        )
+        findings = mte.verify_preserve_hashes(
+            plan,
+            (("keep_a.py", "aaa"), ("keep_b.py", "bbb"), ("adapt_c.py", "ccc")),
+        )
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(f.code == "PRESERVE_HASH_MISSING" for f in findings))
+        self.assertTrue(all(f.severity == "BLOCKING" for f in findings))
+        self.assertEqual({f.pointer for f in findings}, {"keep_a.py", "keep_b.py"})
+
+    def test_verify_preserve_hashes_detects_single_missing_preserve_entry(self) -> None:
+        plan = ir_core.RepoCutPlan(
+            entries=(
+                ir_core.RepoCutEntry("keep_1.py", "preserve", "core", "KEEP_COMPAT", "keep 1"),
+                ir_core.RepoCutEntry("keep_2.py", "preserve", "core", "KEEP_COMPAT", "keep 2"),
+            ),
+            preserve_hashes=(("keep_1.py", "hash1"),),
+        )
+        findings = mte.verify_preserve_hashes(
+            plan,
+            (("keep_1.py", "hash1"), ("keep_2.py", "hash2")),
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].code, "PRESERVE_HASH_MISSING")
+        self.assertEqual(findings[0].severity, "BLOCKING")
+        self.assertEqual(findings[0].pointer, "keep_2.py")
+
+    def test_verify_preserve_hashes_rejects_empty_and_whitespace_hashes(self) -> None:
+        plan = ir_core.RepoCutPlan(
+            entries=(
+                ir_core.RepoCutEntry("empty_hash.py", "preserve", "core", "KEEP_COMPAT", "empty"),
+                ir_core.RepoCutEntry("ws_hash.py", "preserve", "core", "KEEP_COMPAT", "ws"),
+                ir_core.RepoCutEntry("good.py", "preserve", "core", "KEEP_COMPAT", "good"),
+            ),
+            preserve_hashes=(
+                ("empty_hash.py", ""),
+                ("ws_hash.py", "   \t\n "),
+                ("good.py", "validhash"),
+            ),
+        )
+        findings = mte.verify_preserve_hashes(
+            plan,
+            (("empty_hash.py", "h1"), ("ws_hash.py", "h2"), ("good.py", "validhash")),
+        )
+        self.assertEqual(
+            {(f.code, f.severity, f.pointer) for f in findings},
+            {
+                ("PRESERVE_HASH_MISSING", "BLOCKING", "empty_hash.py"),
+                ("PRESERVE_HASH_MISSING", "BLOCKING", "ws_hash.py"),
+            },
+        )
+
+    def test_verify_preserve_hashes_passes_when_all_preserve_entries_match(self) -> None:
+        plan = ir_core.RepoCutPlan(
+            entries=(
+                ir_core.RepoCutEntry("keep_1.py", "preserve", "core", "KEEP_COMPAT", "keep 1"),
+                ir_core.RepoCutEntry("keep_2.py", "preserve", "core", "KEEP_COMPAT", "keep 2"),
+                ir_core.RepoCutEntry("mod_3.py", "adapt", "core", "KEEP_COMPAT", "adapt 3"),
+                ir_core.RepoCutEntry("new_4.py", "reconstruct", "core", "KEEP_COMPAT", "new 4"),
+            ),
+            preserve_hashes=(
+                ("keep_1.py", "sha_1"),
+                ("keep_2.py", "sha_2"),
+            ),
+        )
+        findings = mte.verify_preserve_hashes(
+            plan,
+            (("keep_1.py", "sha_1"), ("keep_2.py", "sha_2"), ("mod_3.py", "sha_3")),
+        )
+        self.assertEqual(findings, ())
+
+    def test_verify_preserve_hashes_still_reports_missing_and_mismatched_target_files(self) -> None:
+        plan = ir_core.RepoCutPlan(
+            entries=(
+                ir_core.RepoCutEntry("missing_in_target.py", "preserve", "core", "KEEP_COMPAT", "m"),
+                ir_core.RepoCutEntry("mismatch.py", "preserve", "core", "KEEP_COMPAT", "mm"),
+            ),
+            preserve_hashes=(
+                ("missing_in_target.py", "sha_a"),
+                ("mismatch.py", "sha_b"),
+            ),
+        )
+        findings = mte.verify_preserve_hashes(
+            plan,
+            (("mismatch.py", "sha_wrong"),),
+        )
+        self.assertEqual(
+            {(f.code, f.severity, f.pointer) for f in findings},
+            {
+                ("PRESERVE_FILE_MISSING", "BLOCKING", "missing_in_target.py"),
+                ("PRESERVE_HASH_MISMATCH", "BLOCKING", "mismatch.py"),
+            },
+        )
+
     def test_public_surface_diff_and_verify(self) -> None:
         legacy = ir_core.PublicSurfaceInventory(
             exports=("foo", "bar"),

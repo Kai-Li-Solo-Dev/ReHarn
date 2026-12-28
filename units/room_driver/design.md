@@ -23,6 +23,8 @@ from reharn.core.ir_core import (
 
 MINIMAL_PATH = "/usr/bin:/bin"
 
+_BWRAP_SMOKE_TIMEOUT_SEC = 5
+
 _BWRAP_SYS_DIRS: tuple[str, ...] = (
     "/usr",
     "/lib",
@@ -34,6 +36,7 @@ _BWRAP_SYS_DIRS: tuple[str, ...] = (
 _BWRAP_ONLINE_PATHS: tuple[str, ...] = (
     "/etc/resolv.conf",
     "/etc/ssl",
+    "/etc/ca-certificates",
 )
 ```
 
@@ -47,6 +50,13 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
 ## Policy & Coding Constraints
 - Pure stdlib only; `allowed_meta_imports = ["os", "shutil", "signal", "subprocess"]`.
 - `allowed_env = ["PATH", "LANG", "LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "TERM"]`.
+- **H6 (Real `bwrap` smoke probe in `probe_room_driver("bwrap")`)**:
+  - Do NOT treat `shutil.which("bwrap") is not None` alone as sufficient for a passing `bwrap` probe.
+  - After confirming `bwrap_bin = shutil.which("bwrap")` is not `None`, execute a real minimal `bwrap` smoke test using `bwrap_bin` and the exact core namespace/mount flags used by `_wrap_bwrap`:
+    `[bwrap_bin, "--unshare-all", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home", *_bwrap_sys_binds(), "--", "/bin/true"]`
+    with `capture_output=True`, `timeout=_BWRAP_SMOKE_TIMEOUT_SEC` (`5` seconds), and scrubbed minimal env `{"PATH": MINIMAL_PATH}`.
+  - Fail closed with blocking finding `DRIVER_SMOKE_FAILED` (`unit_id="room_driver"`, `pointer="bwrap"`) on non-zero exit code, `subprocess.TimeoutExpired`, or `OSError`.
+  - Return `seal_envelope("room_driver", "os_sandbox", ("bwrap",), (), ())` ONLY when `returncode == 0`.
 - **B1 (Zero-waiver static non-secret host-env custody)**:
   - Eliminate ALL dynamic `os.environ[key]` / `key in os.environ` reads.
   - Every host env read MUST be a static literal `os.environ.get("<LITERAL>")` for one of the 9 declared non-secret runtime vars.
@@ -55,7 +65,7 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
 - **H9 (Concurrent FD-3 draining & network fail-closed hardening)**:
   - Drain FD-3 concurrently in a daemon `threading.Thread` started BEFORE `proc.communicate(...)`, joined with a bounded timeout, so >64KB traces never deadlock.
   - Fail closed with `ValueError` on `network_mode == "allowlist"` (and any unsupported mode) for BOTH `bwrap` and `seatbelt` (as well as `clean_dir`).
-  - For `bwrap` with `network_mode == "online"`, bind `/etc/resolv.conf` and `/etc/ssl` read-only ONLY if `os.path.exists(...)`.
+  - For `bwrap` with `network_mode == "online"`, bind `/etc/resolv.conf`, `/etc/ssl`, and `/etc/ca-certificates` read-only ONLY if `os.path.exists(...)`.
 - Strict load purity (no I/O or `os.environ` reads at module import time).
 - Zero `ast.IfExp` anywhere in the module.
 - Every function must satisfy `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
@@ -93,7 +103,7 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
   - For each `sys_dir` in `_BWRAP_SYS_DIRS`: if `os.path.exists(sys_dir)`, append `("--ro-bind", sys_dir, sys_dir)`.
 - `_bwrap_online_binds() -> list[str]`:
   - Start with `args: list[str] = ["--share-net"]`.
-  - For each `net_path` in `_BWRAP_ONLINE_PATHS` (`"/etc/resolv.conf"`, `"/etc/ssl"`):
+  - For each `net_path` in `_BWRAP_ONLINE_PATHS` (`"/etc/resolv.conf"`, `"/etc/ssl"`, `"/etc/ca-certificates"`):
     - If `os.path.exists(net_path)`: append `("--ro-bind", net_path, net_path)`.
   - Return `args`.
 - `_wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...]`:
@@ -144,10 +154,29 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
     - If `reader is not None`: `reader.join(timeout=5.0)`.
     - Return `(proc.returncode, out_bytes, err_bytes, b"".join(fd3_chunks))`.
 
+### Sandbox Driver Probing (H6)
+- `_missing_driver_envelope(driver_name: str, binary: str) -> FactEnvelope`:
+  - Returns `seal_envelope("room_driver", "os_sandbox", (driver_name,), (), (finding,))` with `Finding(code="DRIVER_UNAVAILABLE", severity="BLOCKING", unit_id="room_driver", pointer=driver_name, ...)`.
+- `_smoke_failed_envelope(driver_name: str, detail: str) -> FactEnvelope`:
+  - Builds `Finding(code="DRIVER_SMOKE_FAILED", severity="BLOCKING", unit_id="room_driver", pointer=driver_name, message=f"Sandbox smoke probe failed for {driver_name}: {detail}", suggestion=f"Check OS user namespace or AppArmor permissions for {driver_name}, or choose an available room_driver.")`.
+  - Returns `seal_envelope("room_driver", "os_sandbox", (driver_name,), (), (finding,))`.
+- `_bwrap_smoke_argv(bwrap_bin: str) -> list[str]`:
+  - Returns `[bwrap_bin, "--unshare-all", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home", *_bwrap_sys_binds(), "--", "/bin/true"]`.
+- `_format_smoke_error(proc: subprocess.CompletedProcess[bytes]) -> str`:
+  - Extracts `proc.stderr` (decoding UTF-8 with `errors="replace"` if `bytes`, else `str(raw)`), strips whitespace, and returns it if non-empty; otherwise returns `f"exit code {proc.returncode}"`.
+- `_probe_bwrap_driver() -> FactEnvelope`:
+  - Calls `bwrap_bin = shutil.which("bwrap")`. If `bwrap_bin is None`, returns `_missing_driver_envelope("bwrap", "bwrap")`.
+  - Builds `argv = _bwrap_smoke_argv(bwrap_bin)`.
+  - Runs `subprocess.run(argv, capture_output=True, timeout=_BWRAP_SMOKE_TIMEOUT_SEC, env={"PATH": MINIMAL_PATH})`.
+  - On `subprocess.TimeoutExpired`: returns `_smoke_failed_envelope("bwrap", f"timed out after {_BWRAP_SMOKE_TIMEOUT_SEC}s")`.
+  - On `OSError as exc`: returns `_smoke_failed_envelope("bwrap", str(exc))`.
+  - If `proc.returncode != 0`: returns `_smoke_failed_envelope("bwrap", _format_smoke_error(proc))`.
+  - Otherwise (`returncode == 0`): returns `seal_envelope("room_driver", "os_sandbox", ("bwrap",), (), ())`.
+
 ## Public Function Specifications
 
 ### `probe_room_driver(driver_name: str) -> FactEnvelope`
-- `"bwrap"`: check `shutil.which("bwrap")`. If found, return `seal_envelope("room_driver", "os_sandbox", ("bwrap",), (), ())`. Else return blocking finding `DRIVER_UNAVAILABLE`.
+- `"bwrap"`: delegate to `_probe_bwrap_driver()` (checks `shutil.which("bwrap")` -> `DRIVER_UNAVAILABLE` if missing; then runs minimal `bwrap` smoke test -> `DRIVER_SMOKE_FAILED` on non-zero exit, timeout, or `OSError`; returns `0`-finding `os_sandbox` envelope only when `returncode == 0`).
 - `"seatbelt"`: check `shutil.which("sandbox-exec")`. If found, return `seal_envelope("room_driver", "os_sandbox", ("seatbelt",), (), ())`. Else return blocking finding `DRIVER_UNAVAILABLE`.
 - `"clean_dir"`: return `seal_envelope("room_driver", "host_fallback", ("clean_dir",), (UncheckedItem(item="os_sandbox_isolation", reason="clean_dir provides directory scoping only, no OS network/filesystem isolation"),), ())`.
 - Any other name: return blocking finding `UNKNOWN_DRIVER`.

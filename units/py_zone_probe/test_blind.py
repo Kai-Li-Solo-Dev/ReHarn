@@ -33,6 +33,12 @@ def _write_text(base_dir: str, rel_path: str, content: str) -> str:
     return full_path
 
 
+def _with_test_runner(stdin_bytes: bytes, test_runner: object) -> bytes:
+    payload = json.loads(stdin_bytes.decode("utf-8"))
+    payload["test_runner"] = test_runner
+    return json.dumps(payload, sort_keys=True).encode("utf-8")
+
+
 def _run_zone_invocation(
     argv: tuple[str, ...],
     stdin_bytes: bytes,
@@ -648,6 +654,213 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
             self.assertEqual(trace.nonce, "nonce_opaque", msg=stderr)
             self.assertNotIn(sentinel.encode("utf-8"), fd3_bytes)
 
+    def test_explicit_unittest_runner_bypasses_pytest_and_handles_duplicate_basenames(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "pytest.py",
+                "raise RuntimeError('pytest must NEVER be imported when test_runner=unittest')\n",
+            )
+            _write_text(tmp, "src/ut_pkg/__init__.py", "")
+            _write_text(
+                tmp,
+                "src/ut_pkg/ops.py",
+                "def fn_a(x: int) -> int:\n    return x + 10\n\ndef fn_b(x: int) -> int:\n    return x + 20\n",
+            )
+            _write_text(
+                tmp,
+                "units/unit_a/test_blind.py",
+                (
+                    "import unittest\n"
+                    "from ut_pkg.ops import fn_a\n\n"
+                    "class TestUnitA(unittest.TestCase):\n"
+                    "    def test_a(self) -> None:\n"
+                    "        self.assertEqual(fn_a(1), 11)\n"
+                ),
+            )
+            _write_text(
+                tmp,
+                "units/unit_b/test_blind.py",
+                (
+                    "import unittest\n"
+                    "from ut_pkg.ops import fn_b\n\n"
+                    "class TestUnitB(unittest.TestCase):\n"
+                    "    def test_b(self) -> None:\n"
+                    "        self.assertEqual(fn_b(2), 22)\n"
+                ),
+            )
+            spots = SpotTable(
+                spots=(
+                    ("src/ut_pkg/ops.py:fn_a", "src/ut_pkg/ops.py", 1, "fn_a"),
+                    ("src/ut_pkg/ops.py:fn_b", "src/ut_pkg/ops.py", 4, "fn_b"),
+                )
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("units/unit_a/test_blind.py", "units/unit_b/test_blind.py"),
+                spot_table=spots,
+                cut_modules=("ut_pkg.ops",),
+                probe_nonce="nonce_ut_dup_01",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(
+                argv, _with_test_runner(stdin_bytes, "unittest")
+            )
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_ut_dup_01", rc)
+            self.assertEqual(rc, 0, msg=stderr)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            self.assertEqual(trace.cases_passed, 2, msg=stderr)
+            self.assertEqual(trace.cases_failed, 0, msg=stderr)
+            self.assertIn("src/ut_pkg/ops.py:fn_a", trace.hit_spots)
+            self.assertIn("src/ut_pkg/ops.py:fn_b", trace.hit_spots)
+
+    def test_explicit_pytest_runner_fails_closed_when_pytest_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(tmp, "pytest.py", "raise ImportError('pytest missing')\n")
+            _write_text(
+                tmp,
+                "tests/test_only_ut.py",
+                (
+                    "import unittest\n\n"
+                    "class TestOk(unittest.TestCase):\n"
+                    "    def test_ok(self) -> None:\n"
+                    "        self.assertEqual(1, 1)\n"
+                ),
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/test_only_ut.py",),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce="nonce_pytest_req_fail",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(
+                argv, _with_test_runner(stdin_bytes, "pytest")
+            )
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_pytest_req_fail", rc)
+            self.assertNotEqual(rc, 0, msg=stderr)
+            self.assertNotEqual(trace.exit_code, 0, msg=stderr)
+            self.assertEqual(trace.fault_origin, "environment_error", msg=stderr)
+            self.assertEqual(trace.cases_passed, 0, msg=stderr)
+
+    def test_invalid_test_runner_value_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "tests/test_valid.py",
+                (
+                    "import unittest\n\n"
+                    "class TestOk(unittest.TestCase):\n"
+                    "    def test_ok(self) -> None:\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            )
+            for bad_value, nonce in (
+                ("nose", "nonce_bad_runner_str"),
+                ("", "nonce_bad_runner_empty"),
+                (123, "nonce_bad_runner_int"),
+            ):
+                argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                    repo_root=tmp,
+                    test_paths=("tests/test_valid.py",),
+                    spot_table=SpotTable(spots=()),
+                    cut_modules=(),
+                    probe_nonce=nonce,
+                    target_venv=None,
+                )
+                rc, fd3_bytes, _, stderr = _run_zone_invocation(
+                    argv, _with_test_runner(stdin_bytes, bad_value)
+                )
+                trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, nonce, rc)
+                self.assertNotEqual(rc, 0, msg=f"bad_value={bad_value!r} stderr={stderr}")
+                self.assertNotEqual(trace.exit_code, 0, msg=stderr)
+                self.assertEqual(trace.fault_origin, "environment_error", msg=stderr)
+                self.assertEqual(trace.cases_passed, 0, msg=stderr)
+                self.assertTrue(len(stderr.strip()) > 0, msg="expected error message on stderr")
+
+    def test_unittest_setupclass_error_with_passing_file_is_never_masked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "tests/a/test_blind.py",
+                (
+                    "import unittest\n\n"
+                    "class TestBrokenSetup(unittest.TestCase):\n"
+                    "    @classmethod\n"
+                    "    def setUpClass(cls) -> None:\n"
+                    "        raise RuntimeError('boom in setUpClass')\n\n"
+                    "    def test_never_runs(self) -> None:\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            )
+            _write_text(
+                tmp,
+                "tests/b/test_blind.py",
+                (
+                    "import unittest\n\n"
+                    "class TestPassing(unittest.TestCase):\n"
+                    "    def test_ok(self) -> None:\n"
+                    "        self.assertEqual(2 + 2, 4)\n"
+                ),
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/a/test_blind.py", "tests/b/test_blind.py"),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce="nonce_setupclass_mixed",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(
+                argv, _with_test_runner(stdin_bytes, "unittest")
+            )
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_setupclass_mixed", rc)
+            self.assertNotEqual(rc, 0, msg=stderr)
+            self.assertNotEqual(trace.exit_code, 0, msg=stderr)
+            self.assertGreaterEqual(trace.cases_failed, 1, msg=stderr)
+            self.assertNotEqual(trace.fault_origin, "none", msg=stderr)
+
+            # Sole file with setUpClass failure (testsRun == 0) must also fail closed.
+            argv_sole, stdin_sole = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/a/test_blind.py",),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce="nonce_setupclass_sole",
+                target_venv=None,
+            )
+            rc_sole, fd3_sole, _, stderr_sole = _run_zone_invocation(
+                argv_sole, _with_test_runner(stdin_sole, "unittest")
+            )
+            trace_sole = py_zone_probe.parse_verified_fd_trace(
+                fd3_sole, "nonce_setupclass_sole", rc_sole
+            )
+            self.assertNotEqual(rc_sole, 0, msg=stderr_sole)
+            self.assertNotEqual(trace_sole.exit_code, 0, msg=stderr_sole)
+            self.assertGreaterEqual(trace_sole.cases_failed, 1, msg=stderr_sole)
+            self.assertNotEqual(trace_sole.fault_origin, "none", msg=stderr_sole)
+
+    def test_unittest_zero_tests_discovered_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(tmp, "tests/test_empty.py", "# no unittest.TestCase here\nX = 1\n")
+            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                repo_root=tmp,
+                test_paths=("tests/test_empty.py",),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce="nonce_ut_zero",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(
+                argv, _with_test_runner(stdin_bytes, "unittest")
+            )
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_ut_zero", rc)
+            self.assertNotEqual(rc, 0, msg=stderr)
+            self.assertNotEqual(trace.exit_code, 0, msg=stderr)
+            self.assertEqual(trace.fault_origin, "environment_error", msg=stderr)
+            self.assertIn("no_tests_collected", trace.failure_categories)
+
 
 class TestParseVerifiedFdTrace(unittest.TestCase):
     def test_positive_trace_parsing(self) -> None:
@@ -805,6 +1018,54 @@ class TestBuildPublishGateSteps(unittest.TestCase):
             )
             fb_fail = _run_step(steps[0])
             self.assertNotEqual(fb_fail.returncode, 0)
+
+    def test_step1_unittest_fallback_fails_closed_on_zero_tests_and_setupclass_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            surface_dir = os.path.join(tmp, "surface_tests")
+            os.makedirs(surface_dir, exist_ok=True)
+            _write_text(tmp, "pytest.py", "raise ImportError('no pytest')\n")
+            steps = py_zone_probe.build_publish_gate_steps(
+                target_root=tmp,
+                surface_tests_dir=surface_dir,
+                wheelhouse_dir=None,
+                target_venv=None,
+                target_policy=_default_policy(),
+            )
+
+            # Case 1: 0 tests discovered in empty surface_tests dir -> must exit non-zero.
+            empty_res = _run_step(steps[0])
+            self.assertNotEqual(empty_res.returncode, 0, msg=empty_res.stderr + empty_res.stdout)
+
+            # Case 2: setUpClass error (sole test file, testsRun == 0) -> must exit non-zero.
+            _write_text(
+                tmp,
+                "surface_tests/test_setup_boom.py",
+                (
+                    "import unittest\n\n"
+                    "class TestBoom(unittest.TestCase):\n"
+                    "    @classmethod\n"
+                    "    def setUpClass(cls) -> None:\n"
+                    "        raise RuntimeError('surface setUpClass boom')\n\n"
+                    "    def test_unreachable(self) -> None:\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            )
+            boom_res = _run_step(steps[0])
+            self.assertNotEqual(boom_res.returncode, 0, msg=boom_res.stderr + boom_res.stdout)
+
+            # Case 3: setUpClass error alongside a passing test file -> must still exit non-zero.
+            _write_text(
+                tmp,
+                "surface_tests/test_pass_other.py",
+                (
+                    "import unittest\n\n"
+                    "class TestOther(unittest.TestCase):\n"
+                    "    def test_ok(self) -> None:\n"
+                    "        self.assertEqual(1, 1)\n"
+                ),
+            )
+            mixed_res = _run_step(steps[0])
+            self.assertNotEqual(mixed_res.returncode, 0, msg=mixed_res.stderr + mixed_res.stdout)
 
     def test_step3_isolated_wheel_smoke_positive_and_negative(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

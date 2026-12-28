@@ -280,14 +280,47 @@ def _read_file_hash_and_text(full_path: str, rel: str) -> tuple[str, str]:
     return (digest, text)
 
 
-def _verify_preserve_entries(target_real: str, cut_plan: RepoCutPlan) -> bool:
+def _build_preserve_hash_map(cut_plan: RepoCutPlan) -> dict[str, str]:
+    mapping: dict[str, str] = {}
     for rel_path, expected_hash in cut_plan.preserve_hashes:
-        full = os.path.join(target_real, _normalize_rel(rel_path))
-        if not os.path.isfile(full):
+        mapping[_normalize_rel(rel_path)] = expected_hash
+    return mapping
+
+
+def _all_preserve_entries_hashed(
+    cut_plan: RepoCutPlan,
+    hash_map: dict[str, str],
+) -> bool:
+    for entry in cut_plan.entries:
+        if entry.cut_scope != "preserve":
+            continue
+        expected = hash_map.get(_normalize_rel(entry.path), "")
+        if not expected.strip():
             return False
-        with open(full, "rb") as handle:
-            actual = compute_fingerprint(handle.read())
-        if actual != expected_hash:
+    return True
+
+
+def _verify_single_preserve_hash(
+    target_real: str,
+    rel_path: str,
+    expected_hash: str,
+) -> bool:
+    if not expected_hash.strip():
+        return False
+    full = os.path.join(target_real, _normalize_rel(rel_path))
+    if not os.path.isfile(full):
+        return False
+    with open(full, "rb") as handle:
+        actual = compute_fingerprint(handle.read())
+    return actual == expected_hash
+
+
+def _verify_preserve_entries(target_real: str, cut_plan: RepoCutPlan) -> bool:
+    hash_map = _build_preserve_hash_map(cut_plan)
+    if not _all_preserve_entries_hashed(cut_plan, hash_map):
+        return False
+    for rel_path, expected_hash in cut_plan.preserve_hashes:
+        if not _verify_single_preserve_hash(target_real, rel_path, expected_hash):
             return False
     return True
 

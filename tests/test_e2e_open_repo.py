@@ -22,6 +22,12 @@ from reharn.core import ir_core, pipeline_core, room_core
 from reharn.units import cli, trust_store_io
 
 
+_INIT_SRC = (
+    "from minilib.core import add_one\nfrom minilib.keep import keep_val\nfrom minilib.service import compute_total\n"
+    '__all__ = ["add_one", "keep_val", "compute_total"]\n'
+)
+
+
 def _build_legacy_repo(
     legacy_dir: pathlib.Path, port: int, driver: str, target_venv: str | None = None
 ) -> str:
@@ -50,11 +56,7 @@ def _build_legacy_repo(
         '[project]\nname = "minilib"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n'
     )
     (legacy_dir / "pyproject.toml").write_text(pyproject, encoding="utf-8")
-    (legacy_dir / "src" / "minilib" / "__init__.py").write_text(
-        "from minilib.core import add_one\nfrom minilib.keep import keep_val\nfrom minilib.service import compute_total\n"
-        '__all__ = ["add_one", "keep_val", "compute_total"]\n',
-        encoding="utf-8",
-    )
+    (legacy_dir / "src" / "minilib" / "__init__.py").write_text(_INIT_SRC, encoding="utf-8")
     keep_src = "def keep_val(x: int) -> int:\n    return x * 2\n"
     (legacy_dir / "src" / "minilib" / "keep.py").write_text(keep_src, encoding="utf-8")
     (legacy_dir / "src" / "minilib" / "core.py").write_text(
@@ -108,7 +110,8 @@ def _build_legacy_repo(
     return ir_core.compute_fingerprint(keep_src.encode("utf-8"))
 
 
-def _make_map_md(keep_hash: str) -> str:
+def _make_map_md(keep_hash: str, init_hash: str | None = None) -> str:
+    resolved_init_hash = init_hash or ir_core.compute_fingerprint(_INIT_SRC.encode("utf-8"))
     return f"""# MiniLib Reconstruction Map
 
 ```toml
@@ -163,6 +166,7 @@ compat_verdict = "KEEP_COMPAT"
 rationale = "Reconstruct dependent service"
 
 [repo_cut.preserve_hashes]
+"src/minilib/__init__.py" = "{resolved_init_hash}"
 "src/minilib/keep.py" = "{keep_hash}"
 
 [surface.keep_val]
@@ -477,8 +481,8 @@ class TestE2EOpenRepo(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                venv_path = "/home/kai/repos/Zunft/.venv"
-                target_venv = venv_path if os.path.isdir(venv_path) else None
+                venv_path = os.environ.get("REHARN_TEST_VENV", "")
+                target_venv = venv_path if venv_path and os.path.isdir(venv_path) else None
                 keep_hash = _build_legacy_repo(legacy_dir, port, driver, target_venv=target_venv)
                 state.map_md = _make_map_md(keep_hash)
                 before_core = (legacy_dir / "src" / "minilib" / "core.py").read_bytes()

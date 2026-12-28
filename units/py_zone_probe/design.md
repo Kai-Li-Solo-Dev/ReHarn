@@ -40,7 +40,7 @@ To keep every function under `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25
 - `_EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "__init__.py"})`
 - `_VALID_FAULT_ORIGINS: frozenset[str] = frozenset({"none", "unit_under_test", "blind_test_bug", "environment_error"})`
 - `_ZONE_RUNNER_SCRIPT: str` — inline Python runner script executed in-process by `build_zone_pytest_invocation`.
-- `_SURFACE_TEST_STEP_SCRIPT: str` — inline Python script for KP4 publish gate Step 1 (`pytest` if importable else `unittest discover`).
+- `_SURFACE_TEST_STEP_SCRIPT: str` — inline Python script for KP4 publish gate Step 1 (`pytest` if importable else fail-closed `unittest discover`).
 - `_WHEEL_SMOKE_STEP_SCRIPT: str` — inline Python script for KP4 publish gate Step 3 (isolated `.whl` unpack + top-level module import check).
 
 Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines <= 15`, zero `ast.IfExp`):
@@ -92,15 +92,20 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
     - `"spots"`: `[[sid, fpath, line, sym] for sid, fpath, line, sym in spot_table.spots]`
     - `"cut_modules"`: `list(cut_modules)`
     - `"probe_nonce"`: resolved nonce string.
+  - Note: Callers such as `local_gates` may enrich this JSON object with the optional `"test_runner"` key (`"auto" | "pytest" | "unittest"`). When omitted (e.g. `room_runner`), `_ZONE_RUNNER_SCRIPT` defaults to `"auto"`.
 - **Inline `_ZONE_RUNNER_SCRIPT` behavior**:
-  1. **Parse stdin JSON** into config (`repo_root`, `test_paths`, `spots`, `cut_modules`, `probe_nonce`).
+  1. **Parse stdin JSON & validate `"test_runner"` (H3)**:
+     - Parse stdin JSON into `cfg` (`repo_root`, `test_paths`, `spots`, `cut_modules`, `probe_nonce`, and optional `test_runner`).
+     - Read `test_runner = cfg.get("test_runner", "auto")`.
+     - Valid values are strictly `"auto"`, `"pytest"`, and `"unittest"` (must be a `str` in `{"auto", "pytest", "unittest"}`).
+     - **Fail-closed on invalid `test_runner`**: For any other value (including non-`str`, `None`, `""`, or unknown runner name), write an error message to `sys.stderr`, set `exit_code = 2`, `fault_origin = "environment_error"`, `failure_categories = ["invalid_test_runner"]`, emit the FD-3 JSON payload in `finally`, and exit `2` without running any tests.
   2. **`src/` layout `sys.path` setup**:
      - Resolve `abs_root = os.path.abspath(repo_root)`.
      - Insert `abs_root` at `sys.path[0]` if not present.
      - Compute `src_dir = os.path.join(abs_root, "src")`; if `os.path.isdir(src_dir)`, move/insert `src_dir` at `sys.path[0]` (so `<repo_root>/src` has highest priority, followed by `<repo_root>`).
   3. **Duplicate test basename detection & conditional `--import-mode=importlib` + sibling helper `sys.path` preservation (B4 / H8 / KP1c)**:
      - Resolve `test_paths` relative to `abs_root` (keep absolute paths as-is) into `resolved_paths`.
-     - Check whether duplicate test basenames exist among `resolved_paths` (e.g., `_has_duplicate_basenames(resolved_paths)` compares `os.path.basename(p.replace("\\", "/").rstrip("/"))` across entries and returns `True` iff any basename occurs more than once).
+     - Check whether duplicate test basenames exist among `resolved_paths` (`_has_duplicate_basenames(resolved_paths)` compares `os.path.basename(p.replace("\\", "/").rstrip("/"))` across entries and returns `True` iff any basename occurs more than once).
      - **ONLY when duplicate test basenames exist (`use_importlib = True`)**:
        - Collect the unique parent directories of `resolved_paths` (for each path `p`: `os.path.abspath(p)` if `os.path.isdir(p)` else `os.path.abspath(os.path.dirname(p) or abs_root)`), preserving order.
        - Append each unique parent directory to `sys.path` if not already present (appending preserves `src_dir` and `abs_root` priority while ensuring sibling helper imports such as `import helpers` never regress under `--import-mode=importlib`).
@@ -117,18 +122,42 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
      - Wrap `unittest.mock.patch` and `unittest.mock.patch.object` (preserving `.dict`, `.multiple`, `.stopall`, `.TEST_PREFIX` attributes on `unittest.mock.patch`).
      - Set `internal_mock = True` **strictly** when the patched target string or object module equals a module in `cut_modules` or starts with `<cut_mod>.`.
      - Patching stdlib or external modules NOT in `cut_modules` MUST NOT set `internal_mock = True`.
-  6. **Real in-process `pytest` execution + clean `unittest` fallback**:
+  6. **Explicit non-guessing test runner dispatch (`"auto"` | `"pytest"` | `"unittest"`, H3)**:
      - If `resolved_paths` is empty, skip execution and report `cases_passed=0, cases_failed=0, exit_code=0, fault_origin="none"`.
-     - Attempt `import pytest`:
-       - **When `pytest` is importable**:
-         - Register a lightweight in-process pytest plugin implementing `pytest_runtest_logstart`, `pytest_runtest_logreport`, and `pytest_collectreport`.
-         - Base args: `["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]`.
-         - If `use_importlib` is `True`, append `"--import-mode=importlib"` before `resolved_paths`.
-         - Invoke `pytest.main(args + resolved_paths, plugins=[plugin])`.
-         - Aggregate `cases_passed = plugin.passed`, `cases_failed = plugin.failed + plugin.errors + plugin.collect_errors`.
-         - Classify `fault_origin`: `"none"` when `rc == 0 and failed == 0`, `"environment_error"` on `rc in (3, 4)` or `rc == 5`, `"blind_test_bug"` on `collect_errors > 0`, `"unit_under_test"` on `plugin.failed > 0 or plugin.errors > 0`, else `"environment_error"`.
-       - **When `pytest` raises `ImportError` (not installed)**:
-         - Fall back cleanly to stdlib `unittest` (`unittest.TestLoader().discover(...)` + custom `unittest.TestResult` subclass updating `current_ep[0]` on `startTest(test)`).
+     - Otherwise dispatch strictly according to `test_runner`:
+       - **`test_runner == "unittest"`**:
+         - NEVER attempt `import pytest` (even if `pytest` is installed or shadowed in `repo_root`).
+         - Run pure stdlib `_run_with_unittest(resolved_paths, abs_root, current_ep)` directly.
+       - **`test_runner == "pytest"`**:
+         - Attempt `import pytest`.
+         - If `ImportError` is raised: **fail closed** (do NOT fall back to `unittest`). Write an error to `sys.stderr`, return `rc = 2`, `passed = 0`, `failed = 0`, `cats = ["pytest_unavailable"]`, `origin = "environment_error"`.
+         - If importable: run `_run_with_pytest(...)`.
+       - **`test_runner == "auto"`**:
+         - Attempt `import pytest`.
+         - If importable: run `_run_with_pytest(...)`.
+         - If `ImportError`: run `_run_with_unittest(resolved_paths, abs_root, current_ep)`.
+     - **`_run_with_pytest` behavior**:
+       - Register a lightweight in-process pytest plugin implementing `pytest_runtest_logstart`, `pytest_runtest_logreport`, and `pytest_collectreport`.
+       - Base args: `["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]`.
+       - If `use_importlib` is `True`, append `"--import-mode=importlib"` before `resolved_paths`.
+       - Invoke `pytest.main(args + resolved_paths, plugins=[plugin])`.
+       - Aggregate `cases_passed = plugin.passed`, `cases_failed = plugin.failed + plugin.errors + plugin.collect_errors`.
+       - Classify `fault_origin`: `"none"` when `rc == 0 and failed == 0`, `"environment_error"` on `rc in (3, 4)` or `rc == 5`, `"blind_test_bug"` on `collect_errors > 0`, `"unit_under_test"` on `plugin.failed > 0 or plugin.errors > 0`, else `"environment_error"`.
+     - **`_run_with_unittest` behavior (H3 — duplicate basenames + fail-closed `setUpClass` / 0-tests)**:
+       - Use a custom `unittest.TestResult` subclass updating `current_ep[0] = test.id()` on `startTest(test)`.
+       - For each `idx, path` in `enumerate(resolved_paths)`:
+         - If `not os.path.exists(path)`: increment `load_errors`, write error to `sys.stderr`, add `"collection_error"` to `cats`.
+         - If `os.path.isdir(path)`: load via `loader.discover(start_dir=path)`.
+         - If `path` is a file: load it isolated via `importlib.util.spec_from_file_location(unique_mod_name, path)` (where `unique_mod_name` includes `idx` so duplicate basenames such as `tests/a/test_blind.py` and `tests/b/test_blind.py` NEVER collide in `sys.modules`), ensuring the file's parent directory is on `sys.path` (appended after `src_dir` and `abs_root` if absent) before executing the module, registering `sys.modules[unique_mod_name] = mod`, calling `spec.loader.exec_module(mod)`, and adding `loader.loadTestsFromModule(mod)` to `suite`.
+         - If any exception occurs during loading/import: increment `load_errors`, write the exception/traceback to `sys.stderr`, and add `"collection_error"` to `cats`.
+       - Run `suite` with `unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=_ReharnResult)`.
+       - Write any `result.failures` and `result.errors` (including `setUpClass` `_ErrorHolder` entries) to `sys.stderr`.
+       - Compute `failed = len(result.failures) + len(result.errors) + len(result.unexpectedSuccesses) + load_errors` and `passed = max(0, result.testsRun - len(result.failures) - len(result.errors) - len(result.skipped) - len(result.unexpectedSuccesses))`.
+       - **Fail-closed exit & classification (NEVER masking Python 3.12 `setUpClass` exit-code-5)**:
+         - If `failed == 0 and result.testsRun == 0`: `rc = 1`, `origin = "environment_error"`, add `"no_tests_collected"` to `cats`.
+         - Else if `failed == 0 and result.wasSuccessful()`: `rc = 0`, `origin = "none"`.
+         - Else if `load_errors > 0 or has_failed_test`: `rc = 1`, `origin = "blind_test_bug"`.
+         - Else (any failure, `setUpClass` error, runtime error, or `not result.wasSuccessful()`): `rc = 1`, `origin = "unit_under_test"`.
   7. **Guaranteed FD-3 nonce-verified JSON emission**:
      - Always emit a single UTF-8 JSON object to file descriptor `3` (`os.write(3, ...)` in a loop until all bytes are written) inside a `finally:` block, even on unexpected exceptions (`fault_origin="environment_error"`, `exit_code=1`).
      - JSON keys (strictly opaque — NEVER raw test source or assertion text):
@@ -157,9 +186,14 @@ Recommended internal helpers (each `max_cc <= 5`, `max_nesting <= 2`, `max_lines
 - Select `python_bin = _select_python_bin(target_venv)`.
 - Resolve `wheel_out = wheelhouse_dir.strip()` if `wheelhouse_dir` is non-empty, else `".reharn_wheels"`.
 - Return an ordered 3-step `tuple[tuple[str, ...], ...]`:
-  1. **Step 1 — Surface tests replay (`pytest` if available, else `unittest discover`)**:
+  1. **Step 1 — Surface tests replay (`pytest` if available, else fail-closed `unittest discover`, H3)**:
      - Command: `(python_bin, "-c", _SURFACE_TEST_STEP_SCRIPT, target_root, surface_tests_dir)`.
-     - Prepends `target_root` and (if present) `<target_root>/src` onto `sys.path`; runs `pytest.main(["-q", "-p", "no:cacheprovider", tests_dir])` if importable, else `unittest.defaultTestLoader.discover(start_dir=tests_dir)`.
+     - Prepends `target_root` and (if present) `<target_root>/src` onto `sys.path`; runs `pytest.main(["-q", "-p", "no:cacheprovider", tests_dir])` if importable.
+     - In the `unittest` fallback:
+       - Fail closed (`sys.exit(1)`) if `tests_dir` does not exist or discovery raises an exception.
+       - Run `suite = unittest.defaultTestLoader.discover(start_dir=tests_dir)` via `unittest.TextTestRunner(verbosity=1).run(suite)`.
+       - Exit `0` **ONLY** when `result.wasSuccessful()` AND `result.testsRun > 0` AND `not result.errors` AND `not result.failures`.
+       - Otherwise (including `0` tests discovered or `setUpClass` errors, whether standalone or alongside passing tests), print a diagnostic to `sys.stderr` if `testsRun == 0` and exit `1` (NEVER exit `0`).
   2. **Step 2 — Clean wheel build via `pip wheel --no-deps --no-build-isolation`**:
      - If `wheelhouse_dir` is provided (non-empty):
        `(python_bin, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "--no-index", "--find-links", wheel_out, "--wheel-dir", wheel_out, target_root)`

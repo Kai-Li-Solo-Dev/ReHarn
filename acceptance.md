@@ -1,6 +1,6 @@
-# ReHarn 0.4.1 Acceptance Criteria
+# ReHarn 0.4.4 Acceptance Criteria
 
-1. All 21 units in `structure_map.md` pass Zhiyi deterministic gates (`dag`, `sig`, `handoff`, `map`/0 `IfExp`, `comp` `max_cc<=6`/`max_nesting<=3`/`max_lines<=25`, `reg`, `env`, `load`).
+1. All 23 units in `structure_map.md` pass Zhiyi deterministic gates (`dag`, `sig`, `handoff`, `map`/0 `IfExp`, `comp` `max_cc<=6`/`max_nesting<=3`/`max_lines<=25`, `reg`, `env`, `load`).
 2. `legacy_root` is never modified by any stage; KP4 applies sealed overlay as a clean patch onto a fresh copy of `legacy_root` -> `target_root` (with `.build_manifest.json` stored outside `overlay/`) and hash-verifies every `preserve` file.
 3. KP0 verifies real legacy tests (`pytest` with `src/` layout or `unittest` fallback) pass 100% on `legacy_root` under Zone discovery tracing in `bwrap` (with `target_venv` + base Python prefix mounted) before sealing; KP4 replays those tests on `target_root` under Zone with `0 DARK` and `0 MOCK_CUT` and passes all 7 required KP4 gates (`preserve`, `manifest_policy`, `zone`, `public_surface`, `handoff`, `publish`, `cold_audit`) through `pipeline_core.evaluate_kp_transition`.
 4. `code_builder` stays 100% blind to `test_blind.py` (`filter_role_artifacts`), edits whole units via `submit_unit_source` (staged to scratch before `run_unit_probe` with real `SpotTable`), and failures/test-bugs automatically bounce a `UnitDiagnosisPackage` back to `architect` -> `cold_auditor` -> fresh blind `code_builder`.

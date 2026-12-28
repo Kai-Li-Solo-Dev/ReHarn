@@ -1,4 +1,4 @@
-# ReHarn 0.4.0 Specification
+# ReHarn 0.4.4 Specification
 
 - **SPEC-REHARN-01**: Dual-tree surgical reconstruction — `legacy_root` is strictly read-only throughout the lifecycle; `structure_map.md` classifies repo files into `preserve` (hash-locked), `adapt` (minimal upfront wiring), and `reconstruct` (cut cores/backbones across any number of subsystems).
 - **SPEC-REHARN-02**: KP0 Surface Baseline — extract `PublicSurfaceInventory` and user-experience `surface_tests/` (`pytest`/`unittest`), verify 100% pass on `legacy_root` under Zone discovery tracing, and seal `SurfaceBaseline` in the out-of-repo Trust Store.
@@ -8,4 +8,4 @@
 - **SPEC-REHARN-06**: Automated 3-role `.py` unit loop (`architect` -> `Map-to-Env` + `cold_auditor` -> 100% blind whole-unit `code_builder` via `submit_unit_source`) — on builder failure or `blind_test_bug`, System packages `UnitDiagnosisPackage` (`Map-to-Env` + `Zone` + full test summary) back to `architect` -> re-audit by `cold_auditor` -> fresh blind `code_builder` up to `max_unit_roundtrips`, else `HumanCard`.
 - **SPEC-REHARN-07**: KP4 Patch-Apply & Dual Gate — apply sealed replacement overlay as a clean patch onto a fresh copy of `legacy_root` -> `target_root`, run System Gate (`surface_tests/` + `Zone` + `Map-to-Env` + clean-install smoke check), and run Cold Overall Auditor (`KP4_patch_security`) diff + security audit.
 - **SPEC-REHARN-08**: Provider-compliant tool-calling wire format (`model_gateway` + `room_runner`) — emit standard function-tool schemas, preserve `assistant.tool_calls` and `tool_call_id`, enforce HTTPS/localhost no-redirect, static 3-key API env lookup, and `builder_family != auditor_family` cross-model diversity.
-- **SPEC-REHARN-09**: ReHarn TCB purity — 21 pure-stdlib Python `>=3.11` modules across 3 layers / 5 tiers (`core` -> `adapter_lang`/`adapter_sandbox` -> `adapter_registry` -> `unit`), zero third-party dependencies, zero `ast.IfExp`, `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
+- **SPEC-REHARN-09**: ReHarn TCB purity — 23 pure-stdlib Python `>=3.11` modules across 3 layers / 5 tiers (`core` -> `adapter_lang`/`adapter_sandbox` -> `adapter_registry` -> `unit`), zero third-party dependencies, zero `ast.IfExp`, `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.

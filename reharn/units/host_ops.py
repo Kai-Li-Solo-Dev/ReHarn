@@ -383,6 +383,15 @@ def run_role_packet(
     return _build_packet_ok(role_alias, role_spec, _filter_physical_files(role_spec.role, allowed), as_json)
 
 
+def _classify_bwrap_status(findings: list[Finding]) -> str:
+    if not findings:
+        return "ok"
+    for item in findings:
+        if item.code == "DRIVER_SMOKE_FAILED":
+            return "failed"
+    return "missing"
+
+
 def _check_bwrap_driver() -> tuple[str, list[Finding]]:
     try:
         driver = get_sandbox_driver("bwrap")
@@ -397,10 +406,7 @@ def _check_bwrap_driver() -> tuple[str, list[Finding]]:
         )
         return ("missing", [finding])
     findings = [f for f in probe_env.findings if f.severity.upper() in BLOCKING_SEVERITIES]
-    status = "ok"
-    if findings:
-        status = "missing"
-    return (status, findings)
+    return (_classify_bwrap_status(findings), findings)
 
 
 def _check_dev_pts() -> tuple[str, list[Finding]]:

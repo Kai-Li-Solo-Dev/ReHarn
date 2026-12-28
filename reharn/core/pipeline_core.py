@@ -28,7 +28,11 @@ REGISTERED_COMMANDS: tuple[tuple[str, str, bool], ...] = (
     ("init", "Generate host-only reharn.toml template", False),
 )
 
+_HELP_TOKENS: tuple[str, ...] = ("--help", "-h", "help")
 BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)
+_SCAN_GATE_COMMANDS: tuple[str, ...] = ("scan", "gate")
+_SCAN_GATE_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unsandboxed",)
+_SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner",)
 _PORCELAIN_COMMANDS: tuple[str, ...] = (
     "scan-reconstruct",
     "approve-audit-map",
@@ -75,6 +79,8 @@ _REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]] = {
 _PACKET_UNIT_ROLES: tuple[str, ...] = ("kp2a", "kp2b", "kp3")
 _ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
     ("gate", "--stage"): ("kp1", "kp3", "kp4"),
+    ("gate", "--test-runner"): ("auto", "pytest", "unittest"),
+    ("scan", "--test-runner"): ("auto", "pytest", "unittest"),
     ("packet", "--role"): ("kp1a", "kp1c", "kp2a", "kp2b", "kp3", "kp4"),
     ("init", "--mode"): ("api", "host_agent"),
 }
@@ -117,6 +123,28 @@ def _has_blocking_finding(findings: tuple[Finding, ...]) -> bool:
     return False
 
 
+def _is_help_request(argv: tuple[str, ...], valid_cmds: set[str]) -> bool:
+    if argv[0] in _HELP_TOKENS:
+        return True
+    if argv[0] in valid_cmds:
+        return "--help" in argv[1:] or "-h" in argv[1:]
+    return False
+
+
+def _parse_help_args(
+    argv: tuple[str, ...],
+    valid_cmds: set[str],
+) -> tuple[str, tuple[tuple[str, str], ...], tuple[Finding, ...]]:
+    flags: dict[str, str] = {}
+    if argv[0] in valid_cmds:
+        flags["--topic"] = argv[0]
+    elif len(argv) > 1 and argv[1] in valid_cmds:
+        flags["--topic"] = argv[1]
+    if "--json" in argv[1:]:
+        flags["--json"] = "true"
+    return ("help", tuple(sorted(flags.items())), ())
+
+
 def _extract_gate_positional(
     cmd: str,
     rest: tuple[str, ...],
@@ -140,35 +168,61 @@ def _check_gate_stage_conflict(
     return ()
 
 
+def _allowed_boolean_flags(cmd: str) -> tuple[str, ...]:
+    if cmd in _SCAN_GATE_COMMANDS:
+        return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS
+    return BOOLEAN_FLAGS
+
+
 def _allowed_value_flags(cmd: str) -> tuple[str, ...]:
     if cmd in _PORCELAIN_COMMANDS:
         return _PORCELAIN_VALUE_FLAGS
+    if cmd in _SCAN_GATE_COMMANDS:
+        return VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS
     return VALID_FLAGS
+
+
+def _consume_flag_token(
+    tokens: tuple[str, ...],
+    idx: int,
+    flags: dict[str, str],
+    allowed_flags: tuple[str, ...],
+    allowed_bool_flags: tuple[str, ...],
+) -> tuple[int, Finding | None]:
+    flag = tokens[idx]
+    if flag in allowed_bool_flags:
+        flags[flag] = "true"
+        return (idx + 1, None)
+    if flag not in allowed_flags:
+        return (idx + 1, _make_finding("CLI_INVALID_FLAG", flag, f"Unknown flag: {flag}"))
+    if idx + 1 >= len(tokens):
+        return (
+            len(tokens),
+            _make_finding("CLI_MISSING_FLAG_VALUE", flag, f"Missing value for {flag}"),
+        )
+    flags[flag] = tokens[idx + 1]
+    return (idx + 2, None)
 
 
 def _parse_flag_pairs(
     tokens: tuple[str, ...],
     initial_flags: dict[str, str],
     allowed_flags: tuple[str, ...],
+    allowed_bool_flags: tuple[str, ...],
 ) -> tuple[dict[str, str], tuple[Finding, ...]]:
     flags = dict(initial_flags)
     findings: list[Finding] = []
     idx = 0
     while idx < len(tokens):
-        flag = tokens[idx]
-        if flag in BOOLEAN_FLAGS:
-            flags[flag] = "true"
-            idx += 1
-            continue
-        if flag not in allowed_flags:
-            findings.append(_make_finding("CLI_INVALID_FLAG", flag, f"Unknown flag: {flag}"))
-            idx += 1
-            continue
-        if idx + 1 >= len(tokens):
-            findings.append(_make_finding("CLI_MISSING_FLAG_VALUE", flag, f"Missing value for {flag}"))
-            break
-        flags[flag] = tokens[idx + 1]
-        idx += 2
+        idx, finding = _consume_flag_token(
+            tokens,
+            idx,
+            flags,
+            allowed_flags,
+            allowed_bool_flags,
+        )
+        if finding is not None:
+            findings.append(finding)
     return (flags, tuple(findings))
 
 
@@ -209,13 +263,20 @@ def parse_cli_args(
 ) -> tuple[str, tuple[tuple[str, str], ...], tuple[Finding, ...]]:
     if not argv:
         return ("", (), (_make_finding("CLI_MISSING_COMMAND", "argv", "No command provided"),))
-    cmd = argv[0]
     valid_cmds = {entry[0] for entry in REGISTERED_COMMANDS}
+    if _is_help_request(argv, valid_cmds):
+        return _parse_help_args(argv, valid_cmds)
+    cmd = argv[0]
     if cmd not in valid_cmds:
         return (cmd, (), (_make_finding("CLI_UNKNOWN_COMMAND", cmd, f"Unknown command: {cmd}"),))
     initial_flags, tokens = _extract_gate_positional(cmd, argv[1:])
     conflict_findings = _check_gate_stage_conflict(initial_flags, tokens)
-    flags, flag_findings = _parse_flag_pairs(tokens, initial_flags, _allowed_value_flags(cmd))
+    flags, flag_findings = _parse_flag_pairs(
+        tokens,
+        initial_flags,
+        _allowed_value_flags(cmd),
+        _allowed_boolean_flags(cmd),
+    )
     req_findings = _check_required_flags(cmd, flags)
     val_findings = _check_flag_values(cmd, flags)
     all_findings = conflict_findings + flag_findings + req_findings + val_findings

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import json
 import os
@@ -11,8 +12,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from reharn.core.ir_core import FactEnvelope, resolve_exit_code
+from reharn.adapters import registry as adapter_registry
+from reharn.core.ir_core import FactEnvelope, Finding, resolve_exit_code, seal_envelope
 from reharn.core.pipeline_core import resolve_workspace_layout
+from reharn.core.ports_core import SandboxDriver
 from reharn.units import local_gates, trust_store_io
 
 
@@ -57,9 +60,15 @@ def _make_sample_map(
     preserve_hash: str,
     pkg_prefix: str = "sample_pkg",
     extra_cut_toml: str = "",
+    omit_preserve_hashes: bool = False,
 ) -> str:
     init_rel = f"{pkg_prefix}/__init__.py"
     math_rel = f"{pkg_prefix}/math_ops.py"
+    preserve_block = (
+        ""
+        if omit_preserve_hashes
+        else f'[repo_cut.preserve_hashes]\n"{init_rel}" = "{preserve_hash}"\n'
+    )
     return f"""# Sample Structure Map
 
 ```toml
@@ -100,9 +109,7 @@ subsystem = "core"
 compat_verdict = "KEEP_COMPAT"
 rationale = "Target adapted module."
 {extra_cut_toml}
-[repo_cut.preserve_hashes]
-"{init_rel}" = "{preserve_hash}"
-
+{preserve_block}
 [surface.sample_pkg]
 surface_id = "sample_pkg"
 kind = "library"
@@ -153,6 +160,75 @@ def _make_no_pytest_venv(base_dir: str) -> str:
     )
     os.chmod(shim_py, stat.S_IRWXU)
     return fake_venv
+
+
+def _make_deterministic_sandbox_factory(
+    recorded_stdins: list[bytes] | None = None,
+    recorded_manifests: list[object] | None = None,
+) -> object:
+    """Wrap clean_dir so OS-sandbox tests stay 100% deterministic even without nested bwrap."""
+    real_get_driver = adapter_registry.get_sandbox_driver
+    clean_driver = real_get_driver("clean_dir")
+
+    def _run_via_clean(manifest, argv, stdin_bytes, timeout_sec):
+        if recorded_manifests is not None:
+            recorded_manifests.append(manifest)
+        if recorded_stdins is not None:
+            recorded_stdins.append(stdin_bytes)
+        adapted = dataclasses.replace(
+            manifest,
+            driver_name="clean_dir",
+            network_mode="online",
+        )
+        return clean_driver.run_in_room(adapted, argv, stdin_bytes, timeout_sec)
+
+    def _get_driver(driver_name: str) -> SandboxDriver:
+        if driver_name in ("bwrap", "seatbelt"):
+            return SandboxDriver(
+                stage_slice=clean_driver.stage_slice,
+                resolve_runtime_mounts=clean_driver.resolve_runtime_mounts,
+                probe_driver=lambda name: seal_envelope(
+                    "room_driver", "os_sandbox", (name,), (), ()
+                ),
+                run_in_room=_run_via_clean,
+                run_publish_steps=clean_driver.run_publish_steps,
+            )
+        return real_get_driver(driver_name)
+
+    return _get_driver
+
+
+def _make_failing_os_sandbox_factory() -> object:
+    """Simulate unavailable/failed OS sandbox (bwrap/seatbelt) while keeping clean_dir real."""
+    real_get_driver = adapter_registry.get_sandbox_driver
+    clean_driver = real_get_driver("clean_dir")
+
+    def _fail_probe(name: str) -> FactEnvelope:
+        finding = Finding(
+            code="DRIVER_SMOKE_FAILED",
+            severity="BLOCKING",
+            unit_id="room_driver",
+            pointer=name,
+            message=f"{name} smoke test failed",
+            suggestion="Configure unprivileged user namespaces",
+        )
+        return seal_envelope("room_driver", "os_sandbox", (name,), (), (finding,))
+
+    def _forbid_run(*_args, **_kwargs):
+        raise AssertionError("OS sandbox run_in_room must NOT be called when probe failed")
+
+    def _get_driver(driver_name: str) -> SandboxDriver:
+        if driver_name in ("bwrap", "seatbelt"):
+            return SandboxDriver(
+                stage_slice=clean_driver.stage_slice,
+                resolve_runtime_mounts=clean_driver.resolve_runtime_mounts,
+                probe_driver=_fail_probe,
+                run_in_room=_forbid_run,
+                run_publish_steps=clean_driver.run_publish_steps,
+            )
+        return real_get_driver(driver_name)
+
+    return _get_driver
 
 
 class TestLocalGates(unittest.TestCase):
@@ -253,36 +329,45 @@ class TestLocalGates(unittest.TestCase):
                 ("--exclude-tests", "tests/test_pty_skip.py"),
                 ("--json", "true"),
             )
-            env, receipt = local_gates.run_local_scan(legacy_root, "python", opts)
-            after = _snapshot_tree(legacy_root)
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, receipt = local_gates.run_local_scan(legacy_root, "python", opts)
+                after = _snapshot_tree(legacy_root)
 
-            self.assertIsInstance(env, FactEnvelope)
-            self.assertEqual(before, after)
-            self.assertFalse(os.path.exists(os.path.join(legacy_root, ".pytest_cache")))
-            self.assertEqual(resolve_exit_code((env,)), 0)
-            self.assertEqual(env.unchecked_scope, ())
+                self.assertIsInstance(env, FactEnvelope)
+                self.assertEqual(before, after)
+                self.assertFalse(os.path.exists(os.path.join(legacy_root, ".pytest_cache")))
+                self.assertEqual(resolve_exit_code((env,)), 0)
+                self.assertEqual(env.unchecked_scope, ())
 
-            parsed = json.loads(receipt)
-            self.assertTrue(parsed.get("ok"))
-            details = _extract_details_map(parsed)
-            self.assertIn("pty_skipped", details)
+                parsed = json.loads(receipt)
+                self.assertTrue(parsed.get("ok"))
+                details = _extract_details_map(parsed)
+                self.assertIn("pty_skipped", details)
+                self.assertIn("zone_hit_count", details)
+                self.assertIn("zone_dark_count", details)
 
-            baseline_path = os.path.join(run_dir, "metadata", "surface_baseline.json")
-            self.assertTrue(os.path.isfile(baseline_path))
-            baseline_data = json.loads(pathlib.Path(baseline_path).read_text(encoding="utf-8"))
-            self.assertIsInstance(baseline_data, dict)
+                baseline_path = os.path.join(run_dir, "metadata", "surface_baseline.json")
+                self.assertTrue(os.path.isfile(baseline_path))
+                baseline_data = json.loads(pathlib.Path(baseline_path).read_text(encoding="utf-8"))
+                self.assertIsInstance(baseline_data, dict)
 
-            cmd_env, _ = local_gates.run_local_scan(
-                legacy_root,
-                "python",
-                (
-                    ("--run-dir", run_dir),
-                    ("--test-cmd", "python -m unittest tests/test_ok.py"),
-                    ("--json", "true"),
-                ),
-            )
-            self.assertEqual(resolve_exit_code((cmd_env,)), 0)
-            self.assertEqual(before, _snapshot_tree(legacy_root))
+                cmd_env, cmd_receipt = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-cmd", "python -m unittest tests/test_ok.py"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertEqual(resolve_exit_code((cmd_env,)), 0)
+                cmd_details = _extract_details_map(json.loads(cmd_receipt))
+                self.assertEqual(cmd_details.get("zone_skipped"), "true")
+                self.assertEqual(before, _snapshot_tree(legacy_root))
         finally:
             tmp.cleanup()
 
@@ -367,11 +452,16 @@ class TestLocalGates(unittest.TestCase):
                 ),
             )
             before = _snapshot_tree(legacy_root)
-            env, receipt = local_gates.run_local_gate(
-                "kp3",
-                legacy_root,
-                (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, receipt = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
             after = _snapshot_tree(legacy_root)
 
             self.assertEqual(before, after)
@@ -385,11 +475,16 @@ class TestLocalGates(unittest.TestCase):
     def test_run_local_gate_kp3_fails_closed_when_blind_suite_missing(self) -> None:
         tmp, legacy_root, run_dir, _ = self._create_workspace()
         try:
-            env, _ = local_gates.run_local_gate(
-                "kp3",
-                legacy_root,
-                (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
             self.assertNotEqual(resolve_exit_code((env,)), 0)
             codes = {f.code for f in env.findings}
             self.assertIn("MISSING_BLIND_SUITE", codes)
@@ -410,11 +505,16 @@ class TestLocalGates(unittest.TestCase):
                     f"        self.fail('{sentinel}')\n"
                 ),
             )
-            env, receipt = local_gates.run_local_gate(
-                "kp3",
-                legacy_root,
-                (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, receipt = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
             self.assertNotEqual(resolve_exit_code((env,)), 0)
             codes = {f.code for f in env.findings}
             self.assertIn("BLIND_TEST_FAILED", codes)
@@ -467,11 +567,16 @@ class TestLocalGates(unittest.TestCase):
                 ),
             )
             before = _snapshot_tree(legacy_root)
-            env, receipt = local_gates.run_local_gate(
-                "kp4",
-                legacy_root,
-                (("--run-dir", run_dir), ("--json", "true")),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, receipt = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
             after = _snapshot_tree(legacy_root)
 
             self.assertEqual(before, after)
@@ -488,23 +593,28 @@ class TestLocalGates(unittest.TestCase):
     def test_run_local_gate_kp4_missing_blind_and_preserve_mismatch(self) -> None:
         tmp, legacy_root, run_dir, _ = self._create_workspace()
         try:
-            missing_env, _ = local_gates.run_local_gate(
-                "kp4",
-                legacy_root,
-                (("--run-dir", run_dir), ("--json", "true")),
-            )
-            self.assertNotEqual(resolve_exit_code((missing_env,)), 0)
-            self.assertIn("MISSING_BLIND_SUITE", {f.code for f in missing_env.findings})
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                missing_env, _ = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
+                self.assertNotEqual(resolve_exit_code((missing_env,)), 0)
+                self.assertIn("MISSING_BLIND_SUITE", {f.code for f in missing_env.findings})
 
-            _write_text(
-                os.path.join(run_dir, "structure_map.md"),
-                _make_sample_map("0" * 64),
-            )
-            env, receipt = local_gates.run_local_gate(
-                "kp4",
-                legacy_root,
-                (("--run-dir", run_dir), ("--json", "true")),
-            )
+                _write_text(
+                    os.path.join(run_dir, "structure_map.md"),
+                    _make_sample_map("0" * 64),
+                )
+                env, receipt = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
             self.assertNotEqual(resolve_exit_code((env,)), 0)
             self.assertIn("PRESERVE_HASH_MISMATCH", {f.code for f in env.findings})
             parsed = json.loads(receipt)
@@ -619,29 +729,34 @@ class TestLocalGates(unittest.TestCase):
                     "        self.assertEqual(add_one(5), 6)\n"
                 ),
             )
-            scan_env, _ = local_gates.run_local_scan(
-                legacy_root,
-                "python",
-                (
-                    ("--run-dir", run_dir),
-                    ("--test-paths", "tests/test_ok.py"),
-                    ("--json", "true"),
-                ),
-            )
-            self.assertEqual(resolve_exit_code((scan_env,)), 0)
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                scan_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-paths", "tests/test_ok.py"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertEqual(resolve_exit_code((scan_env,)), 0)
 
-            kp3_env, _ = local_gates.run_local_gate(
-                "kp3",
-                legacy_root,
-                (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
-            )
-            self.assertEqual(resolve_exit_code((kp3_env,)), 0)
+                kp3_env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
+                self.assertEqual(resolve_exit_code((kp3_env,)), 0)
 
-            kp4_env, kp4_receipt = local_gates.run_local_gate(
-                "kp4",
-                legacy_root,
-                (("--run-dir", run_dir), ("--json", "true")),
-            )
+                kp4_env, kp4_receipt = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
             self.assertEqual(resolve_exit_code((kp4_env,)), 0)
             details = _extract_details_map(json.loads(kp4_receipt))
             self.assertEqual(details.get("preserve_verified"), "true")
@@ -655,15 +770,20 @@ class TestLocalGates(unittest.TestCase):
             os.makedirs(docs_dir, exist_ok=True)
             os.symlink("/nonexistent/reharn_dangling_target_043", os.path.join(docs_dir, "broken.md"))
 
-            env, _ = local_gates.run_local_scan(
-                legacy_root,
-                "python",
-                (
-                    ("--run-dir", run_dir),
-                    ("--test-paths", "tests/test_ok.py"),
-                    ("--json", "true"),
-                ),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-paths", "tests/test_ok.py"),
+                        ("--json", "true"),
+                    ),
+                )
             self.assertEqual(resolve_exit_code((env,)), 0)
 
             baseline_path = os.path.join(run_dir, "metadata", "surface_baseline.json")
@@ -725,11 +845,16 @@ class TestLocalGates(unittest.TestCase):
                     "        self.assertEqual(add_one(3), 4)\n"
                 ),
             )
-            env, _ = local_gates.run_local_gate(
-                "kp4",
-                legacy_root,
-                (("--run-dir", run_dir), ("--json", "true")),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
             self.assertEqual(resolve_exit_code((env,)), 0)
         finally:
             tmp.cleanup()
@@ -760,11 +885,16 @@ class TestLocalGates(unittest.TestCase):
                     "        self.assertEqual(add_one(3), 4)\n"
                 ),
             )
-            env, _ = local_gates.run_local_gate(
-                "kp4",
-                legacy_root,
-                (("--run-dir", run_dir), ("--json", "true")),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
             self.assertNotEqual(resolve_exit_code((env,)), 0)
             codes = {f.code for f in env.findings}
             self.assertTrue(
@@ -858,17 +988,23 @@ class TestLocalGates(unittest.TestCase):
                     "        self.assertIsNotNone(shutil.which('reharn_dummy_venv_tool'))\n"
                 ),
             )
-            env, _ = local_gates.run_local_scan(
-                legacy_root,
-                "python",
-                (
-                    ("--run-dir", run_dir),
-                    ("--venv", fake_venv),
-                    ("--test-paths", "tests/test_ok.py,tests/test_pty_skip.py"),
-                    ("--exclude-tests", "tests/test_pty_skip.py"),
-                    ("--json", "true"),
-                ),
-            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--venv", fake_venv),
+                        ("--test-paths", "tests/test_ok.py,tests/test_pty_skip.py"),
+                        ("--exclude-tests", "tests/test_pty_skip.py"),
+                        ("--test-runner", "unittest"),
+                        ("--json", "true"),
+                    ),
+                )
             self.assertEqual(resolve_exit_code((env,)), 0)
         finally:
             tmp.cleanup()
@@ -889,18 +1025,37 @@ class TestLocalGates(unittest.TestCase):
                     "        self.assertTrue(True)\n"
                 ),
             )
-            env, _ = local_gates.run_local_scan(
-                legacy_root,
-                "python",
-                (
-                    ("--run-dir", run_dir),
-                    ("--venv", fake_venv),
-                    ("--test-paths", "tests/test_setup_err.py,tests/test_ok.py"),
-                    ("--json", "true"),
-                ),
-            )
-            self.assertNotEqual(resolve_exit_code((env,)), 0)
-            self.assertIn("SCAN_TESTS_FAILED", {f.code for f in env.findings})
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--venv", fake_venv),
+                        ("--test-paths", "tests/test_setup_err.py,tests/test_ok.py"),
+                        ("--test-runner", "unittest"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertNotEqual(resolve_exit_code((env,)), 0)
+                self.assertIn("SCAN_TESTS_FAILED", {f.code for f in env.findings})
+
+                cmd_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--venv", fake_venv),
+                        ("--test-cmd", "python -m unittest tests/test_setup_err.py"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertNotEqual(resolve_exit_code((cmd_env,)), 0)
+                self.assertIn("SCAN_TESTS_FAILED", {f.code for f in cmd_env.findings})
         finally:
             tmp.cleanup()
 
@@ -963,13 +1118,582 @@ class TestLocalGates(unittest.TestCase):
                     "        self.assertEqual(add_one(10), 11)\n"
                 ),
             )
-            env, _ = local_gates.run_local_gate(
-                "kp4",
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
+            self.assertEqual(resolve_exit_code((env,)), 0)
+            self.assertEqual(env.findings, ())
+        finally:
+            tmp.cleanup()
+
+    # --- 0.4.4 H1 / H2 / H3 / H4 / H5 New Blind Tests ---
+
+    def test_h1_sandbox_unavailable_fails_closed_by_default(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlind(unittest.TestCase):\n"
+                    "    def test_add(self) -> None:\n"
+                    "        self.assertEqual(add_one(1), 2)\n"
+                ),
+            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_failing_os_sandbox_factory(),
+            ):
+                scan_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-paths", "tests/test_ok.py"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertNotEqual(resolve_exit_code((scan_env,)), 0)
+                self.assertIn("SANDBOX_UNAVAILABLE", {f.code for f in scan_env.findings})
+
+                kp3_env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
+                self.assertNotEqual(resolve_exit_code((kp3_env,)), 0)
+                self.assertIn("SANDBOX_UNAVAILABLE", {f.code for f in kp3_env.findings})
+
+                kp4_env, _ = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
+                self.assertNotEqual(resolve_exit_code((kp4_env,)), 0)
+                self.assertIn("SANDBOX_UNAVAILABLE", {f.code for f in kp4_env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_h1_allow_unsandboxed_emits_unchecked_and_catches_legacy_mutation(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_failing_os_sandbox_factory(),
+            ):
+                env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-paths", "tests/test_ok.py"),
+                        ("--allow-unsandboxed", "true"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertEqual(env.findings, ())
+                self.assertTrue(
+                    any(item.item == "os_sandbox_isolation" for item in env.unchecked_scope),
+                    f"Expected UncheckedItem('os_sandbox_isolation'), got: {env.unchecked_scope}",
+                )
+                self.assertEqual(resolve_exit_code((env,)), 1)
+
+                target_file = os.path.join(legacy_root, "sample_pkg", "math_ops.py")
+                _write_text(
+                    os.path.join(legacy_root, "tests", "test_mutator.py"),
+                    (
+                        "import unittest\n\n"
+                        "class TestMutator(unittest.TestCase):\n"
+                        "    def test_mutate_legacy(self) -> None:\n"
+                        f"        with open({target_file!r}, 'a', encoding='utf-8') as fh:\n"
+                        "            fh.write('\\n# mutated\\n')\n"
+                    ),
+                )
+                mut_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-paths", "tests/test_mutator.py"),
+                        ("--allow-unsandboxed", "true"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertNotEqual(resolve_exit_code((mut_env,)), 0)
+                self.assertIn("LEGACY_ROOT_MUTATED", {f.code for f in mut_env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_h2_scan_hotspots_preserve_baseline_fp_and_unit_scan_isolated(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            _write_text(
+                os.path.join(legacy_root, "sample_pkg", "hotspot.py"),
+                (
+                    "import os\n\n"
+                    "def complex_env_fn(a: int, b: int, c: int, d: int, e: int, f: int, k: str) -> int:\n"
+                    "    _ = os.environ.get(k)\n"
+                    "    total = 0\n"
+                    "    if a > 0:\n"
+                    "        total += 1\n"
+                    "    if b > 0:\n"
+                    "        total += 1\n"
+                    "    if c > 0:\n"
+                    "        total += 1\n"
+                    "    if d > 0:\n"
+                    "        total += 1\n"
+                    "    if e > 0:\n"
+                    "        total += 1\n"
+                    "    if f > 0:\n"
+                    "        total += 1\n"
+                    "    return total\n"
+                ),
+            )
+            env, receipt = local_gates.run_local_scan(
                 legacy_root,
+                "python",
                 (("--run-dir", run_dir), ("--json", "true")),
             )
             self.assertEqual(resolve_exit_code((env,)), 0)
-            self.assertEqual(env.findings, ())
+            details = _extract_details_map(json.loads(receipt))
+            self.assertGreater(int(details.get("hotspot_count", "0")), 0)
+            self.assertGreater(int(details.get("max_cc", "0")), 6)
+            self.assertGreater(int(details.get("dynamic_env_count", "0")), 0)
+
+            baseline_path = os.path.join(run_dir, "metadata", "surface_baseline.json")
+            baseline_before = pathlib.Path(baseline_path).read_text(encoding="utf-8")
+            baseline_data = json.loads(baseline_before)
+            core_obj = {
+                "lang": baseline_data["lang"],
+                "py_file_count": baseline_data["py_file_count"],
+                "symbols": baseline_data["symbols"],
+                "env_signal_count": baseline_data["env_signal_count"],
+                "file_hashes": baseline_data["file_hashes"],
+            }
+            expected_fp = _sha256_bytes(
+                json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
+            self.assertEqual(baseline_data["baseline_fp"], expected_fp)
+            self.assertIn("hotspots", baseline_data)
+            self.assertGreater(baseline_data["hotspot_count"], 0)
+            self.assertIn("static_env_count", baseline_data)
+            self.assertIn("dynamic_env_count", baseline_data)
+            self.assertIn("spot_count", baseline_data)
+            self.assertIn("hit_count", baseline_data)
+            self.assertIn("dark_count", baseline_data)
+            self.assertIn("live_files", baseline_data)
+
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlindUnitScan(unittest.TestCase):\n"
+                    "    def test_add_one(self) -> None:\n"
+                    "        self.assertEqual(add_one(7), 8)\n"
+                ),
+            )
+            recorded_stdins: list[bytes] = []
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(recorded_stdins),
+            ):
+                unit_env, unit_receipt = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
+            self.assertEqual(resolve_exit_code((unit_env,)), 0)
+            unit_details = _extract_details_map(json.loads(unit_receipt))
+            self.assertEqual(unit_details.get("unit_id"), "math_ops")
+            self.assertGreaterEqual(int(unit_details.get("zone_hit_count", "0")), 1)
+            self.assertEqual(len(recorded_stdins), 1)
+            payload = json.loads(recorded_stdins[0].decode("utf-8"))
+            self.assertEqual(payload.get("test_runner"), "unittest")
+            self.assertEqual(
+                pathlib.Path(baseline_path).read_text(encoding="utf-8"),
+                baseline_before,
+            )
+        finally:
+            tmp.cleanup()
+
+    def test_h3_invalid_test_runner_fails_closed(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            env, _ = local_gates.run_local_scan(
+                legacy_root,
+                "python",
+                (
+                    ("--run-dir", run_dir),
+                    ("--test-runner", "nose2"),
+                    ("--json", "true"),
+                ),
+            )
+            self.assertNotEqual(resolve_exit_code((env,)), 0)
+            self.assertIn("INVALID_TEST_RUNNER", {f.code for f in env.findings})
+
+            kp3_env, _ = local_gates.run_local_gate(
+                "kp3",
+                legacy_root,
+                (
+                    ("--run-dir", run_dir),
+                    ("--unit", "math_ops"),
+                    ("--test-runner", "bogus"),
+                    ("--json", "true"),
+                ),
+            )
+            self.assertNotEqual(resolve_exit_code((kp3_env,)), 0)
+            self.assertIn("INVALID_TEST_RUNNER", {f.code for f in kp3_env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_h4_unknown_lang_and_corrupt_manifest_return_structured_receipts(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            scan_env, scan_out = local_gates.run_local_scan(
+                legacy_root,
+                "rust",
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((scan_env,)), 0)
+            self.assertIn("UNKNOWN_LANG_ADAPTER", {f.code for f in scan_env.findings})
+            self.assertFalse(json.loads(scan_out).get("ok"))
+
+            _write_text(
+                os.path.join(run_dir, "metadata", ".build_manifest.json"),
+                "{not valid json!!!",
+            )
+            rep_env, rep_out = local_gates.run_local_report(
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((rep_env,)), 0)
+            self.assertIn("MANIFEST_CORRUPT", {f.code for f in rep_env.findings})
+            self.assertFalse(json.loads(rep_out).get("ok"))
+
+            _write_text(
+                os.path.join(run_dir, "metadata", ".build_manifest.json"),
+                '["not", "a", "dict"]',
+            )
+            rep_env2, _ = local_gates.run_local_report(
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((rep_env2,)), 0)
+            self.assertIn("MANIFEST_CORRUPT", {f.code for f in rep_env2.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_h5_gate_kp1_blocks_when_preserve_hashes_missing(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            _write_text(
+                os.path.join(run_dir, "structure_map.md"),
+                _make_sample_map("", omit_preserve_hashes=True),
+            )
+            env, receipt = local_gates.run_local_gate(
+                "kp1",
+                legacy_root,
+                (("--run-dir", run_dir), ("--json", "true")),
+            )
+            self.assertNotEqual(resolve_exit_code((env,)), 0)
+            self.assertIn("PRESERVE_HASH_MISSING", {f.code for f in env.findings})
+            self.assertFalse(json.loads(receipt).get("ok"))
+        finally:
+            tmp.cleanup()
+
+    def test_m2_kp3_and_unit_scan_block_on_mock_cut(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            _write_text(
+                os.path.join(run_dir, "units", "math_ops", "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from unittest import mock\n"
+                    "import sample_pkg.math_ops as math_ops\n\n"
+                    "class TestMockCut(unittest.TestCase):\n"
+                    "    def test_patches_cut_unit(self) -> None:\n"
+                    "        with mock.patch('sample_pkg.math_ops.add_one', return_value=99):\n"
+                    "            self.assertEqual(math_ops.add_one(1), 99)\n"
+                ),
+            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                kp3_env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
+                self.assertNotEqual(resolve_exit_code((kp3_env,)), 0)
+                self.assertIn("MOCK_CUT", {f.code for f in kp3_env.findings})
+
+                unit_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
+                self.assertNotEqual(resolve_exit_code((unit_env,)), 0)
+                self.assertIn("MOCK_CUT", {f.code for f in unit_env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_b2_zone_fails_closed_on_os_exit_zero(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            exit_test_code = (
+                "import os, unittest\n\n"
+                "class TestOsExit(unittest.TestCase):\n"
+                "    def test_silent_exit(self) -> None:\n"
+                "        os._exit(0)\n"
+            )
+            _write_text(os.path.join(legacy_root, "tests", "test_os_exit.py"), exit_test_code)
+            _write_text(os.path.join(run_dir, "units", "math_ops", "test_blind.py"), exit_test_code)
+
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                scan_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-paths", "tests/test_os_exit.py"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertNotEqual(resolve_exit_code((scan_env,)), 0)
+                self.assertIn("SCAN_TESTS_FAILED", {f.code for f in scan_env.findings})
+
+                kp3_env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
+                self.assertNotEqual(resolve_exit_code((kp3_env,)), 0)
+                self.assertIn("BLIND_TEST_FAILED", {f.code for f in kp3_env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_b3_test_cmd_sandbox_unavailable_fails_closed(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_failing_os_sandbox_factory(),
+            ):
+                cmd_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-cmd", "pytest -q tests"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertNotEqual(resolve_exit_code((cmd_env,)), 0)
+                self.assertIn("SANDBOX_UNAVAILABLE", {f.code for f in cmd_env.findings})
+        finally:
+            tmp.cleanup()
+
+    def test_b1_allow_unsandboxed_propagates_unchecked_and_mutation_in_unit_kp3_kp4(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            blind_path = os.path.join(run_dir, "units", "math_ops", "test_blind.py")
+            _write_text(
+                blind_path,
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlindOk(unittest.TestCase):\n"
+                    "    def test_add_one(self) -> None:\n"
+                    "        self.assertEqual(add_one(3), 4)\n"
+                ),
+            )
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_failing_os_sandbox_factory(),
+            ):
+                unit_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--unit", "math_ops"),
+                        ("--allow-unsandboxed", "true"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertTrue(
+                    any(i.item == "os_sandbox_isolation" for i in unit_env.unchecked_scope)
+                )
+                self.assertEqual(resolve_exit_code((unit_env,)), 1)
+
+                kp3_env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (
+                        ("--run-dir", run_dir),
+                        ("--unit", "math_ops"),
+                        ("--allow-unsandboxed", "true"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertTrue(
+                    any(i.item == "os_sandbox_isolation" for i in kp3_env.unchecked_scope)
+                )
+                self.assertEqual(resolve_exit_code((kp3_env,)), 1)
+
+                kp4_env, _ = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (
+                        ("--run-dir", run_dir),
+                        ("--allow-unsandboxed", "true"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertTrue(
+                    any(i.item == "os_sandbox_isolation" for i in kp4_env.unchecked_scope)
+                )
+                self.assertEqual(resolve_exit_code((kp4_env,)), 1)
+
+                target_file = os.path.join(legacy_root, "sample_pkg", "math_ops.py")
+                _write_text(
+                    blind_path,
+                    (
+                        "import unittest\n\n"
+                        "class TestMutateKp3(unittest.TestCase):\n"
+                        "    def test_mutate(self) -> None:\n"
+                        f"        with open({target_file!r}, 'a', encoding='utf-8') as fh:\n"
+                        "            fh.write('\\n# mutated_kp3\\n')\n"
+                    ),
+                )
+                mut_env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (
+                        ("--run-dir", run_dir),
+                        ("--unit", "math_ops"),
+                        ("--allow-unsandboxed", "true"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertIn("LEGACY_ROOT_MUTATED", {f.code for f in mut_env.findings})
+                self.assertTrue(
+                    any(i.item == "os_sandbox_isolation" for i in mut_env.unchecked_scope)
+                )
+        finally:
+            tmp.cleanup()
+
+    def test_b2_sandbox_room_manifest_invariants(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            blind_dir = os.path.join(run_dir, "units", "math_ops")
+            _write_text(
+                os.path.join(blind_dir, "test_blind.py"),
+                (
+                    "import unittest\n"
+                    "from sample_pkg.math_ops import add_one\n\n"
+                    "class TestBlindManifest(unittest.TestCase):\n"
+                    "    def test_add_one(self) -> None:\n"
+                    "        self.assertEqual(add_one(1), 2)\n"
+                ),
+            )
+            recorded_manifests: list[object] = []
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(
+                    recorded_manifests=recorded_manifests
+                ),
+            ):
+                scan_env, _ = local_gates.run_local_scan(
+                    legacy_root,
+                    "python",
+                    (
+                        ("--run-dir", run_dir),
+                        ("--test-paths", "tests/test_ok.py"),
+                        ("--json", "true"),
+                    ),
+                )
+                self.assertEqual(resolve_exit_code((scan_env,)), 0)
+
+                kp3_env, _ = local_gates.run_local_gate(
+                    "kp3",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--unit", "math_ops"), ("--json", "true")),
+                )
+                self.assertEqual(resolve_exit_code((kp3_env,)), 0)
+
+                kp4_env, _ = local_gates.run_local_gate(
+                    "kp4",
+                    legacy_root,
+                    (("--run-dir", run_dir), ("--json", "true")),
+                )
+                self.assertEqual(resolve_exit_code((kp4_env,)), 0)
+
+            self.assertEqual(len(recorded_manifests), 3)
+            forbidden_sources = {
+                "/",
+                "/home",
+                "/Users",
+                "/root",
+                "/tmp",
+                os.path.realpath(os.path.expanduser("~")),
+            }
+            for manifest in recorded_manifests:
+                self.assertIn(manifest.driver_name, ("bwrap", "seatbelt"))
+                self.assertEqual(manifest.network_mode, "offline")
+                self.assertEqual(manifest.allowed_env, ())
+                self.assertEqual(manifest.child_trace_fd, 3)
+                for mount in manifest.mounts:
+                    self.assertTrue(mount.read_only)
+                    self.assertNotIn(os.path.realpath(mount.source_path), forbidden_sources)
+
+            for gate_manifest in (recorded_manifests[1], recorded_manifests[2]):
+                mounted_sources = {os.path.realpath(m.source_path) for m in gate_manifest.mounts}
+                self.assertIn(os.path.realpath(blind_dir), mounted_sources)
+        finally:
+            tmp.cleanup()
+
+    def test_b1_invalid_test_cmd_empty_or_env_assignment_fails_closed(self) -> None:
+        tmp, legacy_root, run_dir, _ = self._create_workspace()
+        try:
+            with mock.patch.object(
+                adapter_registry,
+                "get_sandbox_driver",
+                side_effect=_make_deterministic_sandbox_factory(),
+            ):
+                for bad_cmd in ("", "   ", "X=1"):
+                    env, _ = local_gates.run_local_scan(
+                        legacy_root,
+                        "python",
+                        (
+                            ("--run-dir", run_dir),
+                            ("--test-cmd", bad_cmd),
+                            ("--json", "true"),
+                        ),
+                    )
+                    self.assertNotEqual(resolve_exit_code((env,)), 0)
+                    self.assertIn("INVALID_TEST_CMD", {f.code for f in env.findings})
         finally:
             tmp.cleanup()
 

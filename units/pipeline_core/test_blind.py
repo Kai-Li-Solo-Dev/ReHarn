@@ -323,6 +323,123 @@ class TestParseCliArgsPlumbing(unittest.TestCase):
         self.assertEqual(f_bad_mode[0].pointer, "--mode")
 
 
+class TestParseCliArgsHelpAndHardeningFlags(unittest.TestCase):
+    def test_top_level_help_variants(self) -> None:
+        for token in ("--help", "-h", "help"):
+            cmd, flags, findings = parse_cli_args((token,))
+            self.assertEqual(cmd, "help")
+            self.assertEqual(flags, ())
+            self.assertEqual(findings, ())
+
+            cmd_j, flags_j, findings_j = parse_cli_args((token, "--json"))
+            self.assertEqual(cmd_j, "help")
+            self.assertEqual(flags_j, (("--json", "true"),))
+            self.assertEqual(findings_j, ())
+
+    def test_subcommand_help_and_topic_variants(self) -> None:
+        for subcmd in ("scan", "gate", "verify", "doctor", "prepare-unit"):
+            for hflag in ("--help", "-h"):
+                cmd, flags, findings = parse_cli_args((subcmd, hflag))
+                self.assertEqual(cmd, "help")
+                self.assertEqual(dict(flags), {"--topic": subcmd})
+                self.assertEqual(findings, ())
+
+                cmd_j, flags_j, findings_j = parse_cli_args((subcmd, hflag, "--json"))
+                self.assertEqual(cmd_j, "help")
+                self.assertEqual(dict(flags_j), {"--json": "true", "--topic": subcmd})
+                self.assertEqual(findings_j, ())
+
+        cmd_t, flags_t, findings_t = parse_cli_args(("help", "scan"))
+        self.assertEqual(cmd_t, "help")
+        self.assertEqual(dict(flags_t), {"--topic": "scan"})
+        self.assertEqual(findings_t, ())
+
+    def test_unknown_command_with_help_still_rejected(self) -> None:
+        cmd, flags, findings = parse_cli_args(("bogus-cmd", "--help"))
+        self.assertEqual(cmd, "bogus-cmd")
+        self.assertEqual(flags, ())
+        self.assertEqual([f.code for f in findings], ["CLI_UNKNOWN_COMMAND"])
+
+    def test_allow_unsandboxed_scoped_to_scan_and_gate(self) -> None:
+        cmd_s, flags_s, f_s = parse_cli_args(
+            ("scan", "--legacy-repo", "/repo", "--allow-unsandboxed")
+        )
+        self.assertEqual(cmd_s, "scan")
+        self.assertEqual(
+            dict(flags_s),
+            {"--allow-unsandboxed": "true", "--legacy-repo": "/repo"},
+        )
+        self.assertEqual(f_s, ())
+
+        cmd_g, flags_g, f_g = parse_cli_args(
+            ("gate", "kp3", "--legacy-repo", "/repo", "--allow-unsandboxed")
+        )
+        self.assertEqual(cmd_g, "gate")
+        self.assertEqual(
+            dict(flags_g),
+            {
+                "--allow-unsandboxed": "true",
+                "--legacy-repo": "/repo",
+                "--stage": "kp3",
+            },
+        )
+        self.assertEqual(f_g, ())
+
+        rejected_cases = (
+            ("verify", "--legacy-repo", "/l", "--target-repo", "/t", "--allow-unsandboxed"),
+            ("doctor", "--allow-unsandboxed"),
+            ("init", "--allow-unsandboxed"),
+            ("report", "--legacy-repo", "/r", "--allow-unsandboxed"),
+            ("export-patch", "--legacy-repo", "/r", "--allow-unsandboxed"),
+        )
+        for argv in rejected_cases:
+            _, _, findings = parse_cli_args(argv)
+            self.assertIn("CLI_INVALID_FLAG", [f.code for f in findings])
+            self.assertIn("--allow-unsandboxed", [f.pointer for f in findings])
+
+    def test_test_runner_scoped_and_validated(self) -> None:
+        for runner in ("auto", "pytest", "unittest"):
+            _, flags_s, f_s = parse_cli_args(
+                ("scan", "--legacy-repo", "/repo", "--test-runner", runner)
+            )
+            self.assertEqual(f_s, ())
+            self.assertEqual(dict(flags_s)["--test-runner"], runner)
+
+            _, flags_g, f_g = parse_cli_args(
+                ("gate", "kp3", "--legacy-repo", "/repo", "--test-runner", runner)
+            )
+            self.assertEqual(f_g, ())
+            self.assertEqual(dict(flags_g)["--test-runner"], runner)
+
+        _, _, f_bad_scan = parse_cli_args(
+            ("scan", "--legacy-repo", "/repo", "--test-runner", "nose")
+        )
+        self.assertEqual([f.code for f in f_bad_scan], ["CLI_INVALID_FLAG_VALUE"])
+        self.assertEqual(f_bad_scan[0].pointer, "--test-runner")
+
+        _, _, f_bad_gate = parse_cli_args(
+            ("gate", "kp4", "--legacy-repo", "/repo", "--test-runner", "tox")
+        )
+        self.assertEqual([f.code for f in f_bad_gate], ["CLI_INVALID_FLAG_VALUE"])
+        self.assertEqual(f_bad_gate[0].pointer, "--test-runner")
+
+        _, _, f_missing_val = parse_cli_args(
+            ("scan", "--legacy-repo", "/repo", "--test-runner")
+        )
+        self.assertEqual([f.code for f in f_missing_val], ["CLI_MISSING_FLAG_VALUE"])
+        self.assertEqual(f_missing_val[0].pointer, "--test-runner")
+
+        rejected_runner_cases = (
+            ("verify", "--legacy-repo", "/l", "--target-repo", "/t", "--test-runner", "pytest"),
+            ("doctor", "--test-runner", "auto"),
+            ("report", "--legacy-repo", "/r", "--test-runner", "unittest"),
+        )
+        for argv in rejected_runner_cases:
+            _, _, findings = parse_cli_args(argv)
+            self.assertIn("CLI_INVALID_FLAG", [f.code for f in findings])
+            self.assertIn("--test-runner", [f.pointer for f in findings])
+
+
 class TestWorkspaceLayoutAndTransitions(unittest.TestCase):
     def test_resolve_workspace_layout(self) -> None:
         base = dict(resolve_workspace_layout("/trust///", "repo1", None))

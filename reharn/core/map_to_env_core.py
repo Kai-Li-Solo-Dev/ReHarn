@@ -247,17 +247,39 @@ def verify_static_env(
     return tuple(findings)
 
 
+def _check_preserve_completeness(
+    cut_plan: RepoCutPlan,
+    hash_map: dict[str, str],
+) -> tuple[list[Finding], set[str]]:
+    findings: list[Finding] = []
+    missing: set[str] = set()
+    for entry in cut_plan.entries:
+        if entry.cut_scope != "preserve":
+            continue
+        expected = hash_map.get(entry.path, "")
+        if not expected.strip():
+            missing.add(entry.path)
+            findings.append(
+                _make_finding("PRESERVE_HASH_MISSING", "repo", entry.path, "Preserved file missing hash")
+            )
+    return (findings, missing)
+
+
 def verify_preserve_hashes(
     cut_plan: RepoCutPlan,
     target_hashes: tuple[tuple[str, str], ...],
 ) -> tuple[Finding, ...]:
+    hash_map = dict(cut_plan.preserve_hashes)
     target_map = dict(target_hashes)
-    findings: list[Finding] = []
+    findings, missing = _check_preserve_completeness(cut_plan, hash_map)
     for path, expected in cut_plan.preserve_hashes:
+        if path in missing:
+            continue
         actual = target_map.get(path)
         if actual is None:
             findings.append(_make_finding("PRESERVE_FILE_MISSING", "repo", path, "Preserved file missing"))
-        elif actual != expected:
+            continue
+        if actual != expected:
             findings.append(_make_finding("PRESERVE_HASH_MISMATCH", "repo", path, "Preserved file hash mismatch"))
     return tuple(findings)
 

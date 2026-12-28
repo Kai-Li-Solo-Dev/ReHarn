@@ -2,14 +2,14 @@
 
 ## 1. Unit Contract & Metadata
 
-- **Unit ID**: `cli` (order 23, zone `unit`, `cut_scope = "adapt"`)
+- **Unit ID**: `cli` (order 23, zone `unit`, `cut_scope = "adapt"`, `0.4.4`)
 - **Target File**: `reharn/units/cli.py`
-- **Responsibility**: Thin 13-verb CLI dispatcher routing 6 Porcelain All-API verbs to `stage_baseline_map` / `stage_unit_verify` and 7 Plumbing Host-Agent verbs to `local_gates` / `host_ops`, redacting all output via `role_contract_core.sanitize_display_output` (preserving JSON structural integrity), and mapping `FactEnvelope` findings and non-empty `unchecked_scope` strictly to non-zero exit codes via `ir_core.resolve_exit_code`.
+- **Responsibility**: Thin 13-verb CLI dispatcher routing 6 Porcelain All-API verbs to `stage_baseline_map` / `stage_unit_verify`, 7 Plumbing Host-Agent verbs to `local_gates` / `host_ops`, and the `help` verb (`--help`, `-h`, `help`, `<cmd> --help` / `<cmd> -h`) to clean registered-command usage rendering (or JSON receipt when `--json` is set) with exit code `0`. Redacts all output via `role_contract_core.sanitize_display_output` (preserving JSON structural integrity) and maps `FactEnvelope` findings and non-empty `unchecked_scope` strictly to non-zero exit codes via `ir_core.resolve_exit_code`.
 - **Dependencies (`depends_on`)**:
   - Stdlib: `json`, `sys`
   - `reharn.core.ir_core`: `FactEnvelope`, `Finding`, `resolve_exit_code`, `seal_envelope`
   - `reharn.core.role_contract_core`: `sanitize_display_output`
-  - `reharn.core.pipeline_core`: `format_cli_receipt`, `parse_cli_args`
+  - `reharn.core.pipeline_core`: `format_cli_receipt`, `list_registered_commands`, `parse_cli_args`
   - `reharn.units.stage_baseline_map` (imported as module)
   - `reharn.units.stage_unit_verify` (imported as module)
   - `reharn.units.local_gates` (imported as module)
@@ -29,7 +29,7 @@ def run_cli(argv: tuple[str, ...]) -> tuple[int, str]:
 def main() -> int:
 ```
 
-Both signatures and the CLI entrypoint `reharn.units.cli:main` are 100% backward-compatible with `0.4.1`.
+Both signatures and the CLI entrypoint `reharn.units.cli:main` are 100% backward-compatible (`KEEP_COMPAT`).
 
 ## 3. Module Import & Boundary Dispatch Convention
 
@@ -46,9 +46,27 @@ from reharn.units import (
 
 Call all 13 downstream handlers via module attributes (e.g., `stage_baseline_map.run_scan_and_reconstruct(...)`, `local_gates.run_local_gate(...)`, `host_ops.run_role_packet(...)`). This keeps `cli.py` decoupled from downstream internals and enables deterministic unit-boundary patching during testing.
 
-## 4. 13-Verb Routing Specification
+## 4. Command Routing Specification
 
-### 4.1 Porcelain Verbs (6 — 100% Backward Compatible)
+### 4.1 Help Verb (`M1` — Exit Code `0`)
+
+When `pipeline_core.parse_cli_args(argv)` returns verb `"help"` (for `--help`, `-h`, `help`, `help <cmd>`, or `<cmd> --help` / `<cmd> -h`):
+
+- Read registered commands dynamically from `pipeline_core.list_registered_commands()` (`tuple[tuple[str, str, bool], ...]`, where each entry is `(command_name, description, requires_llm_porcelain)`).
+- Read optional topic via `_opt_either(opts, "--topic", "topic")`.
+- **Text mode (`as_json == False`)**:
+  - If `topic` matches a registered command `(name, description, requires_llm)`, render specific usage:
+    - `Usage: reharn <name> [options]`
+    - `  <name> - <description>`
+  - Otherwise render the full usage summary:
+    - `Usage: reharn <command> [options]`
+    - `Commands:` followed by one formatted line `  <name> - <description>` per registered command from `list_registered_commands()`
+    - `Run 'reharn <command> --help' for command details.`
+- **JSON mode (`as_json == True`)**:
+  - Emit a valid JSON receipt via `format_cli_receipt("help", True, text, details, (), True)` where `details` contains `("commands", ",".join(names))` (all 13 registered command names) and, when `topic` is non-empty, `("topic", topic)`.
+- Seal a clean deterministic `FactEnvelope`: `seal_envelope("cli", "deterministic", ("help",), (), ())` so `resolve_exit_code((envelope,))` returns `0` (`0` blocking findings, `0` unchecked items).
+
+### 4.2 Porcelain Verbs (6 — 100% Backward Compatible)
 
 | Verb | Downstream Call |
 |---|---|
@@ -59,7 +77,7 @@ Call all 13 downstream handlers via module attributes (e.g., `stage_baseline_map
 | `verify` | `stage_unit_verify.run_verify_system(legacy, _opt(opts, "--target-repo", ""))` |
 | `status` | `stage_unit_verify.run_status(legacy)` |
 
-### 4.2 Plumbing Verbs (7 — Zero-LLM Host-Agent)
+### 4.3 Plumbing Verbs (7 — Zero-LLM Host-Agent)
 
 | Verb | Downstream Call |
 |---|---|
@@ -71,9 +89,9 @@ Call all 13 downstream handlers via module attributes (e.g., `stage_baseline_map
 | `doctor` | `host_ops.run_host_doctor(raw_opts)` |
 | `init` | `host_ops.run_host_init(raw_opts)` |
 
-### 4.3 Unrecognized Verb Fallback (Fail-Closed)
+### 4.4 Unrecognized Verb Fallback (Fail-Closed)
 
-If `_dispatch_verb` receives a verb that matches neither Porcelain nor Plumbing (defensive guard if `parse_cli_args` were ever bypassed), return a fail-closed `FactEnvelope` using the exact 6-field `Finding` constructor:
+If `_dispatch_verb` receives a verb that matches neither `help`, Porcelain, nor Plumbing (defensive guard if `parse_cli_args` were ever bypassed), return a fail-closed `FactEnvelope` using the exact 6-field `Finding` constructor:
 
 ```python
 finding = Finding(
@@ -93,7 +111,7 @@ return (envelope, "")
 Applying regex-based redaction directly to a serialized JSON string can corrupt closing JSON quotes (e.g., on `token=abcdefghijkl1234`) or miss JSON-escaped quotes (e.g., `token=\"abcdefghijkl1234\"`). Therefore:
 
 1. **Parse errors with `--json`**: Redact `verb` and all string fields of each `Finding` (`pointer`, `message`, `suggestion`) via `sanitize_display_output` **before** calling `format_cli_receipt(cmd, False, "cli_parse_error", (), safe_findings, True)`.
-2. **JSON receipts from downstream units (`as_json` or `summary.lstrip().startswith("{")`)**:
+2. **JSON receipts from downstream units or `help` (`as_json` or `summary.lstrip().startswith("{")`)**:
    - If `summary.lstrip().startswith("{")`: parse with `json.loads(summary)`, recursively apply `sanitize_display_output` to every `str` value (and dict key) in the decoded structure, and re-serialize with `json.dumps(cleaned, sort_keys=True)`. Only fall back to raw `_redact(summary)` if `json.loads` raises `ValueError`.
    - Otherwise (when `as_json` is `True` and `summary` is plain text or empty): redact `verb`, `summary`, and `envelope.findings` **before** calling `format_cli_receipt(..., as_json=True)`.
 3. **Plain-text mode (`as_json` is `False` and `summary` does not start with `{`)**:
@@ -108,55 +126,61 @@ To keep every function strictly within `CC <= 6`, `nesting <= 3`, `lines <= 25`,
 2. `_opt_either(opts: dict[str, str], primary: str, fallback: str) -> str` (`CC=2`, `nesting=1`, `5 lines`)
 3. `_is_json_mode(argv: tuple[str, ...], raw_opts: tuple[tuple[str, str], ...]) -> bool` (`CC=2`, `nesting=1`, `4 lines`)
    - Returns `True` if `"--json" in argv` or `dict(raw_opts).get("--json", "") == "true"`.
-4. `_dispatch_porcelain_map(verb: str, legacy: str, opts: dict[str, str]) -> tuple[FactEnvelope, str] | None` (`CC=3`, `nesting=1`, `7 lines`)
+4. `_format_command_entry(name: str, description: str, requires_llm: bool) -> str` (`CC=1`, `nesting=0`, `3 lines`)
+   - Formats a single registered command entry `(name, description, requires_llm)` as `f"  {name} - {description}"` (without adding any bogus flag-requirement suffix).
+5. `_find_command_entry(commands: tuple[tuple[str, str, bool], ...], topic: str) -> tuple[str, str, bool] | None` (`CC=3`, `nesting=2`, `7 lines`)
+   - Finds the registered command tuple matching `topic`, or returns `None`.
+6. `_render_help_text(commands: tuple[tuple[str, str, bool], ...], topic: str) -> str` (`CC=4`, `nesting=2`, `14 lines`)
+   - Renders topic-specific usage (`Usage: reharn <name> [options]\n  <name> - <description>`) when `topic` matches a registered command, otherwise full registered-command usage summary.
+7. `_build_help_details(commands: tuple[tuple[str, str, bool], ...], topic: str) -> tuple[tuple[str, str], ...]` (`CC=3`, `nesting=1`, `10 lines`)
+   - Builds deterministic `details` tuples (`commands` CSV plus optional `topic`) for JSON help receipts.
+8. `_dispatch_help(opts: dict[str, str], as_json: bool) -> tuple[FactEnvelope, str]` (`CC=2`, `nesting=1`, `10 lines`)
+   - Loads `list_registered_commands()`, renders usage, seals clean `"help"` `FactEnvelope`, and emits `format_cli_receipt("help", True, ...)` when `as_json` is `True`.
+9. `_dispatch_porcelain_map(verb: str, legacy: str, opts: dict[str, str]) -> tuple[FactEnvelope, str] | None` (`CC=3`, `nesting=1`, `7 lines`)
    - Routes `scan-reconstruct` and `approve-audit-map`.
-5. `_dispatch_porcelain_unit(verb: str, legacy: str, opts: dict[str, str]) -> tuple[FactEnvelope, str] | None` (`CC=5`, `nesting=1`, `11 lines`)
-   - Routes `prepare-unit`, `build-unit`, `verify`, and `status`.
-6. `_dispatch_porcelain(verb: str, legacy: str, opts: dict[str, str]) -> tuple[FactEnvelope, str] | None` (`CC=2`, `nesting=1`, `6 lines`)
-7. `_dispatch_local_gates(verb: str, legacy: str, opts: dict[str, str], raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str] | None` (`CC=5`, `nesting=1`, `13 lines`)
-   - Routes `scan`, `gate`, `export-patch`, and `report`.
-8. `_dispatch_host_ops(verb: str, legacy: str, opts: dict[str, str], raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str] | None` (`CC=4`, `nesting=1`, `10 lines`)
-   - Routes `packet`, `doctor`, and `init`.
-9. `_dispatch_plumbing(verb: str, legacy: str, opts: dict[str, str], raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str] | None` (`CC=2`, `nesting=1`, `6 lines`)
-10. `_dispatch_verb(verb: str, raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]` (`CC=3`, `nesting=1`, `20 lines`)
+10. `_dispatch_porcelain_unit(verb: str, legacy: str, opts: dict[str, str]) -> tuple[FactEnvelope, str] | None` (`CC=5`, `nesting=1`, `11 lines`)
+    - Routes `prepare-unit`, `build-unit`, `verify`, and `status`.
+11. `_dispatch_porcelain(verb: str, legacy: str, opts: dict[str, str]) -> tuple[FactEnvelope, str] | None` (`CC=2`, `nesting=1`, `6 lines`)
+12. `_dispatch_local_gates(verb: str, legacy: str, opts: dict[str, str], raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str] | None` (`CC=5`, `nesting=1`, `13 lines`)
+    - Routes `scan`, `gate`, `export-patch`, and `report`.
+13. `_dispatch_host_ops(verb: str, legacy: str, opts: dict[str, str], raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str] | None` (`CC=4`, `nesting=1`, `10 lines`)
+    - Routes `packet`, `doctor`, and `init`.
+14. `_dispatch_plumbing(verb: str, legacy: str, opts: dict[str, str], raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str] | None` (`CC=2`, `nesting=1`, `6 lines`)
+15. `_dispatch_verb(verb: str, raw_opts: tuple[tuple[str, str], ...], as_json: bool) -> tuple[FactEnvelope, str]` (`CC=4`, `nesting=1`, `22 lines`)
     - Extracts `opts = dict(raw_opts)` and `legacy = _opt(opts, "--legacy-repo", "")`.
-    - Tries `_dispatch_porcelain`, then `_dispatch_plumbing`, else returns the fail-closed `CLI_UNKNOWN_VERB` `Finding` + `seal_envelope`.
-11. `_redact(text: str) -> str` (`CC=1`, `nesting=0`, `3 lines`)
-12. `_redact_finding(item: Finding) -> Finding` (`CC=1`, `nesting=0`, `9 lines`)
-    - Returns a new 6-field `Finding` with `pointer`, `message`, and `suggestion` passed through `_redact`.
-13. `_redact_findings(findings: tuple[Finding, ...]) -> tuple[Finding, ...]` (`CC=2`, `nesting=0`, `2 lines`)
-14. `_redact_json_list(items: list[object]) -> list[object]` (`CC=2`, `nesting=1`, `5 lines`)
-15. `_redact_json_dict(mapping: dict[object, object]) -> dict[str, object]` (`CC=2`, `nesting=1`, `6 lines`)
-16. `_redact_json_value(value: object) -> object` (`CC=4`, `nesting=1`, `8 lines`)
-17. `_redact_json_text(text: str) -> str` (`CC=2`, `nesting=1`, `7 lines`)
-    - Parses JSON with `json.loads`, recursively redacts via `_redact_json_value`, re-serializes with `json.dumps(..., sort_keys=True)`; falls back to `_redact(text)` on `ValueError`.
-18. `_format_findings(findings: tuple[Finding, ...]) -> str` (`CC=2`, `nesting=1`, `5 lines`)
-    - Formats each finding as `f"{item.code}: {item.pointer} - {item.message}"` joined by `"\n"`.
-19. `_missing_findings(summary: str, findings: tuple[Finding, ...]) -> tuple[Finding, ...]` (`CC=3`, `nesting=2`, `6 lines`)
-    - Returns findings whose `item.code` does not already appear in `summary`.
-20. `_format_parse_error(verb: str, findings: tuple[Finding, ...], as_json: bool) -> str` (`CC=3`, `nesting=2`, `12 lines`)
-    - Redacts `findings` via `_redact_findings` first; if `as_json`, redacts `verb` (fallback `"cli"`) and calls `format_cli_receipt(cmd, False, "cli_parse_error", (), safe_findings, True)`; else returns `_redact(_format_findings(safe_findings))`.
-21. `_format_json_output(verb: str, exit_code: int, envelope: FactEnvelope, summary: str) -> str` (`CC=2`, `nesting=1`, `13 lines`)
-    - If `summary.lstrip().startswith("{")`, returns `_redact_json_text(summary)`.
-    - Otherwise redacts `verb`, `summary`, and `envelope.findings` and calls `format_cli_receipt(..., as_json=True)`.
-22. `_format_text_output(envelope: FactEnvelope, summary: str) -> str` (`CC=3`, `nesting=1`, `8 lines`)
-23. `_format_dispatch_output(verb: str, exit_code: int, envelope: FactEnvelope, summary: str, as_json: bool) -> str` (`CC=3`, `nesting=1`, `10 lines`)
-    - Routes to `_format_json_output` if `as_json` or `summary.lstrip().startswith("{")`, else `_format_text_output`.
-24. `run_cli(argv: tuple[str, ...]) -> tuple[int, str]` (`CC=2`, `nesting=1`, `9 lines`)
-25. `main() -> int` (`CC=2`, `nesting=1`, `5 lines`)
+    - Handles `verb == "help"` via `_dispatch_help`, then `_dispatch_porcelain`, then `_dispatch_plumbing`, else returns the fail-closed `CLI_UNKNOWN_VERB` `Finding` + `seal_envelope`.
+16. `_redact(text: str) -> str` (`CC=1`, `nesting=0`, `3 lines`)
+17. `_redact_finding(item: Finding) -> Finding` (`CC=1`, `nesting=0`, `9 lines`)
+18. `_redact_findings(findings: tuple[Finding, ...]) -> tuple[Finding, ...]` (`CC=2`, `nesting=0`, `2 lines`)
+19. `_redact_json_list(items: list[object]) -> list[object]` (`CC=2`, `nesting=1`, `5 lines`)
+20. `_redact_json_dict(mapping: dict[object, object]) -> dict[str, object]` (`CC=2`, `nesting=1`, `6 lines`)
+21. `_redact_json_value(value: object) -> object` (`CC=4`, `nesting=1`, `8 lines`)
+22. `_redact_json_text(text: str) -> str` (`CC=2`, `nesting=1`, `7 lines`)
+23. `_format_findings(findings: tuple[Finding, ...]) -> str` (`CC=2`, `nesting=1`, `5 lines`)
+24. `_missing_findings(summary: str, findings: tuple[Finding, ...]) -> tuple[Finding, ...]` (`CC=3`, `nesting=2`, `6 lines`)
+25. `_format_parse_error(verb: str, findings: tuple[Finding, ...], as_json: bool) -> str` (`CC=3`, `nesting=2`, `12 lines`)
+26. `_format_json_output(verb: str, exit_code: int, envelope: FactEnvelope, summary: str) -> str` (`CC=2`, `nesting=1`, `13 lines`)
+27. `_format_text_output(envelope: FactEnvelope, summary: str) -> str` (`CC=3`, `nesting=1`, `8 lines`)
+28. `_format_dispatch_output(verb: str, exit_code: int, envelope: FactEnvelope, summary: str, as_json: bool) -> str` (`CC=3`, `nesting=1`, `10 lines`)
+29. `run_cli(argv: tuple[str, ...]) -> tuple[int, str]` (`CC=2`, `nesting=1`, `9 lines`)
+30. `main() -> int` (`CC=2`, `nesting=1`, `5 lines`)
 
 ## 7. Invariants Verified by Blind Tests
 
 1. **Exact Public Surface**: `run_cli` and `main` signatures unchanged; `main` reads `sys.argv[1:]`, writes redacted output + `"\n"` to `sys.stdout` only when non-empty, and returns `int` exit code.
-2. **All 13 Verbs Routed Accurately**:
+2. **Help Handling (`M1`)**:
+   - `run_cli(("--help",))`, `run_cli(("-h",))`, `run_cli(("help",))` return exit code `0` and list all 13 registered commands as `  <name> - <description>`.
+   - `run_cli(("scan", "--help"))`, `run_cli(("gate", "-h"))`, `run_cli(("help", "scan"))`, and `run_cli(("status", "--help"))` return exit code `0`, render topic-specific `Usage: reharn <cmd>` without unrelated commands, and never emit bogus flag-requirement text.
+   - `run_cli(("--help", "--json"))` returns exit code `0` with valid JSON (`"ok": true`, `"command": "help"`) whose `details["commands"].split(",")` matches the exact set of all 13 registered commands; `run_cli(("scan", "--help", "--json"))` additionally sets `details["topic"] == "scan"`.
+3. **All 13 Verbs Routed Accurately**:
    - All 6 Porcelain verbs forward exact arguments to `stage_baseline_map` and `stage_unit_verify`.
    - All 7 Plumbing verbs forward exact arguments (`legacy`, `lang`, `stage`, `role`, `raw_opts`) to `local_gates` and `host_ops`.
-3. **JSON-Safe Secret Redaction**:
+4. **JSON-Safe Secret Redaction**:
    - Redacts `sk-...`, `Bearer ...`, `token=abcdefghijkl1234`, and `token="abcdefghijkl1234"` in both text and JSON outputs while keeping JSON strictly parseable via `json.loads`.
    - Non-vacuously redacts secrets embedded in `CLI_INVALID_FLAG` parse errors in both text and `--json` modes.
-4. **Fail-Closed Exit Codes**:
+5. **Fail-Closed Exit Codes**:
    - Empty `findings` and empty `unchecked_scope` -> `0`.
    - Any blocking `Finding` -> non-zero via `resolve_exit_code`.
    - Non-empty `unchecked_scope` (even with zero `findings`) -> non-zero via `resolve_exit_code`.
    - `parse_cli_args` errors -> `1`.
-5. **No Duplicate Findings in Text Mode**: Plumbing summaries that already contain finding codes are not duplicated when formatting text output.
+6. **No Duplicate Findings in Text Mode**: Plumbing summaries that already contain finding codes are not duplicated when formatting text output.
