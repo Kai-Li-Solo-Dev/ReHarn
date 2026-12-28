@@ -14,11 +14,11 @@ class TestIrCore(unittest.TestCase):
         )
 
     def test_compute_fingerprint_positive(self) -> None:
-        fp1 = ir_core.compute_fingerprint(b"reharn-0.4.0")
-        fp2 = ir_core.compute_fingerprint(b"reharn-0.4.0")
+        fp1 = ir_core.compute_fingerprint(b"reharn-0.5.0")
+        fp2 = ir_core.compute_fingerprint(b"reharn-0.5.0")
         self.assertEqual(fp1, fp2)
         self.assertEqual(len(fp1), 64)
-        self.assertNotEqual(fp1, ir_core.compute_fingerprint(b"reharn-0.4.1"))
+        self.assertNotEqual(fp1, ir_core.compute_fingerprint(b"reharn-0.5.1"))
 
     def test_compute_fingerprint_rejects_non_bytes(self) -> None:
         with self.assertRaises(TypeError):
@@ -143,6 +143,8 @@ class TestIrCore(unittest.TestCase):
         self.assertIn(ir_core.SurfaceBaseline, ir_core.IR_RECORD_TYPES)
         self.assertEqual(pos_baseline.unchecked_scope, ())
         self.assertEqual(kw_baseline.unchecked_scope, ())
+        self.assertEqual(pos_baseline.baseline_test_count, 0)
+        self.assertEqual(kw_baseline.baseline_test_count, 0)
         self.assertEqual(ir_core.validate_ir_record(pos_baseline), ())
         self.assertEqual(ir_core.validate_ir_record(kw_baseline), ())
         with self.assertRaises(dataclasses.FrozenInstanceError):
@@ -163,6 +165,7 @@ class TestIrCore(unittest.TestCase):
             unchecked_scope=items,
         )
         self.assertEqual(baseline.unchecked_scope, items)
+        self.assertEqual(baseline.baseline_test_count, 0)
         self.assertEqual(ir_core.validate_ir_record(baseline), ())
 
     def test_surface_baseline_unchecked_scope_rejects_non_tuple_and_mutable(
@@ -234,10 +237,114 @@ class TestIrCore(unittest.TestCase):
             )
             self.assertTrue(len(ir_core.validate_ir_record(baseline)) > 0)
 
-    def test_ir_record_types_all_46_unique_frozen_dataclasses(self) -> None:
+    def test_surface_baseline_test_count_valid_and_immutable(self) -> None:
+        baseline = ir_core.SurfaceBaseline(
+            legacy_fp="a" * 64,
+            surfaces=(self._sample_surface(),),
+            surface_tests_fp="b" * 64,
+            public_inventory=self._sample_inventory(),
+            live_files=("pkg/api.py",),
+            baseline_fp="c" * 64,
+            baseline_test_count=42,
+        )
+        self.assertEqual(baseline.baseline_test_count, 42)
+        self.assertEqual(ir_core.validate_ir_record(baseline), ())
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            baseline.baseline_test_count = 10  # type: ignore[misc]
+
+    def test_surface_baseline_test_count_rejects_negative_bool_and_non_int(
+        self,
+    ) -> None:
+        inv = self._sample_inventory()
+        surfaces = (self._sample_surface(),)
+        bad_counts = (-1, -99, True, False, "10", 3.5, None, [1])
+        for bad_count in bad_counts:
+            baseline = ir_core.SurfaceBaseline(
+                legacy_fp="a" * 64,
+                surfaces=surfaces,
+                surface_tests_fp="b" * 64,
+                public_inventory=inv,
+                live_files=("pkg/api.py",),
+                baseline_fp="c" * 64,
+                baseline_test_count=bad_count,  # type: ignore[arg-type]
+            )
+            self.assertTrue(len(ir_core.validate_ir_record(baseline)) > 0)
+
+    def test_test_discovery_plan_valid_defaults_and_immutable(self) -> None:
+        plan = ir_core.TestDiscoveryPlan(
+            test_paths=("tests/test_api.py",),
+            doctest_paths=("pkg/api.py",),
+            runner_hint="pytest",
+            config_files=("pyproject.toml",),
+        )
+        self.assertIn(ir_core.TestDiscoveryPlan, ir_core.IR_RECORD_TYPES)
+        self.assertEqual(plan.extra_args, ())
+        self.assertEqual(ir_core.validate_ir_record(plan), ())
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            plan.runner_hint = "unittest"  # type: ignore[misc]
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            plan.extra_args = ("--doctest-modules",)  # type: ignore[misc]
+
+        full_plan = ir_core.TestDiscoveryPlan(
+            test_paths=("tests/test_api.py", "tests/test_cli.py"),
+            doctest_paths=("pkg/api.py",),
+            runner_hint="auto",
+            config_files=("pytest.ini", "pyproject.toml"),
+            extra_args=("--doctest-modules", "-q"),
+        )
+        self.assertEqual(full_plan.extra_args, ("--doctest-modules", "-q"))
+        self.assertEqual(ir_core.validate_ir_record(full_plan), ())
+
+    def test_test_discovery_plan_rejects_mutable_callable_and_bad_types(
+        self,
+    ) -> None:
+        bad_plans = (
+            ir_core.TestDiscoveryPlan(
+                test_paths=["tests/test_a.py"],  # type: ignore[arg-type]
+                doctest_paths=(),
+                runner_hint="pytest",
+                config_files=(),
+            ),
+            ir_core.TestDiscoveryPlan(
+                test_paths=(),
+                doctest_paths={"pkg/a.py"},  # type: ignore[arg-type]
+                runner_hint="pytest",
+                config_files=(),
+            ),
+            ir_core.TestDiscoveryPlan(
+                test_paths=(),
+                doctest_paths=(),
+                runner_hint=lambda: "pytest",  # type: ignore[arg-type]
+                config_files=(),
+            ),
+            ir_core.TestDiscoveryPlan(
+                test_paths=(),
+                doctest_paths=(),
+                runner_hint=123,  # type: ignore[arg-type]
+                config_files=(),
+            ),
+            ir_core.TestDiscoveryPlan(
+                test_paths=(123,),  # type: ignore[arg-type]
+                doctest_paths=(),
+                runner_hint="pytest",
+                config_files=(),
+            ),
+            ir_core.TestDiscoveryPlan(
+                test_paths=(),
+                doctest_paths=(),
+                runner_hint="pytest",
+                config_files=(),
+                extra_args=["--doctest-modules"],  # type: ignore[arg-type]
+            ),
+        )
+        for bad_plan in bad_plans:
+            self.assertTrue(len(ir_core.validate_ir_record(bad_plan)) > 0)
+
+    def test_ir_record_types_all_47_unique_frozen_dataclasses(self) -> None:
         record_types = ir_core.IR_RECORD_TYPES
-        self.assertEqual(len(record_types), 46)
-        self.assertEqual(len(set(record_types)), 46)
+        self.assertEqual(len(record_types), 47)
+        self.assertEqual(len(set(record_types)), 47)
+        self.assertIn(ir_core.TestDiscoveryPlan, record_types)
         for record_type in record_types:
             self.assertTrue(dataclasses.is_dataclass(record_type))
             params = getattr(record_type, "__dataclass_params__", None)

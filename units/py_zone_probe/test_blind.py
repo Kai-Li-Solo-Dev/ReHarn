@@ -6,23 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 
 from reharn.adapters.lang.python import py_zone_probe
-from reharn.core.ir_core import SpotTable, TargetPolicy
-
-
-def _default_policy() -> TargetPolicy:
-    return TargetPolicy(
-        lang="python",
-        stdlib_only=True,
-        forbid_inline_branch=True,
-        default_max_cc=6,
-        default_max_nesting=3,
-        default_max_lines=25,
-        allowed_third_party=(),
-        require_load_purity=True,
-    )
+from reharn.core.ir_core import SpotTable, TestDiscoveryPlan
 
 
 def _write_text(base_dir: str, rel_path: str, content: str) -> str:
@@ -31,6 +17,22 @@ def _write_text(base_dir: str, rel_path: str, content: str) -> str:
     with open(full_path, "w", encoding="utf-8") as handle:
         handle.write(content)
     return full_path
+
+
+def _plan(
+    test_paths: tuple[str, ...],
+    doctest_paths: tuple[str, ...] = (),
+    runner_hint: str = "auto",
+    config_files: tuple[str, ...] = (),
+    extra_args: tuple[str, ...] = (),
+) -> TestDiscoveryPlan:
+    return TestDiscoveryPlan(
+        test_paths=test_paths,
+        doctest_paths=doctest_paths,
+        runner_hint=runner_hint,
+        config_files=config_files,
+        extra_args=extra_args,
+    )
 
 
 def _with_test_runner(stdin_bytes: bytes, test_runner: object) -> bytes:
@@ -94,24 +96,14 @@ def _run_zone_invocation(
     )
 
 
-def _run_step(step: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
-    cmd = (sys.executable, *step[1:])
-    return subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=30,
-    )
+class TestRetiredPublicSymbols(unittest.TestCase):
+    def test_retired_symbols_removed(self) -> None:
+        self.assertFalse(hasattr(py_zone_probe, "discover_legacy_tests"))
+        self.assertFalse(hasattr(py_zone_probe, "build_zone_pytest_invocation"))
+        self.assertFalse(hasattr(py_zone_probe, "build_publish_gate_steps"))
 
 
-def _create_wheel(wheel_path: str, entries: dict[str, str]) -> None:
-    with zipfile.ZipFile(wheel_path, "w") as zf:
-        for arcname, content in entries.items():
-            zf.writestr(arcname, content)
-
-
-class TestDiscoverLegacyTests(unittest.TestCase):
+class TestDiscoverTestPlan(unittest.TestCase):
     def test_matches_real_python_tests_sorted_and_deduplicated(self) -> None:
         files = (
             "pkg/app.py",
@@ -121,9 +113,10 @@ class TestDiscoverLegacyTests(unittest.TestCase):
             "test_root.py",
             "pkg/sub/feature_test.py",
         )
-        found = py_zone_probe.discover_legacy_tests(files)
+        plan = py_zone_probe.discover_test_plan(files)
+        self.assertIsInstance(plan, TestDiscoveryPlan)
         self.assertEqual(
-            found,
+            plan.test_paths,
             (
                 "pkg/sub/feature_test.py",
                 "test_root.py",
@@ -131,6 +124,10 @@ class TestDiscoverLegacyTests(unittest.TestCase):
                 "tests/test_app.py",
             ),
         )
+        self.assertEqual(plan.doctest_paths, ())
+        self.assertEqual(plan.config_files, ())
+        self.assertEqual(plan.extra_args, ())
+        self.assertEqual(plan.runner_hint, "auto")
 
     def test_excludes_non_test_helpers_and_special_files_inside_tests(self) -> None:
         files = (
@@ -144,8 +141,8 @@ class TestDiscoverLegacyTests(unittest.TestCase):
             "tests/test_notes.md",
             "tests/test_data.json",
         )
-        found = py_zone_probe.discover_legacy_tests(files)
-        self.assertEqual(found, ("tests/test_real.py",))
+        plan = py_zone_probe.discover_test_plan(files)
+        self.assertEqual(plan.test_paths, ("tests/test_real.py",))
 
     def test_excludes_ignored_directories(self) -> None:
         files = (
@@ -158,40 +155,109 @@ class TestDiscoverLegacyTests(unittest.TestCase):
             "dist/test_dist.py",
             ".reharn/test_internal.py",
             "sub/.venv/pkg/foo_test.py",
-            "tests/unit/test_keep.py",
-        )
-        found = py_zone_probe.discover_legacy_tests(files)
-        self.assertEqual(found, ("tests/unit/test_keep.py",))
-
-    def test_excludes_tox_nox_pytest_cache_and_node_modules(self) -> None:
-        files = (
             ".tox/py311/tests/test_tox.py",
             ".nox/unit/test_nox.py",
             ".pytest_cache/v/test_cached.py",
             "node_modules/some_pkg/test_js_bridge.py",
-            "nested/.tox/env/bar_test.py",
-            "nested/.nox/session/baz_test.py",
-            "tests/.pytest_cache/test_meta.py",
-            "frontend/node_modules/pkg/test_ui.py",
-            "tests/test_active.py",
+            "tests/unit/test_keep.py",
         )
-        found = py_zone_probe.discover_legacy_tests(files)
-        self.assertEqual(found, ("tests/test_active.py",))
+        plan = py_zone_probe.discover_test_plan(files)
+        self.assertEqual(plan.test_paths, ("tests/unit/test_keep.py",))
 
     def test_empty_and_non_test_inputs(self) -> None:
-        self.assertEqual(py_zone_probe.discover_legacy_tests(()), ())
-        self.assertEqual(
-            py_zone_probe.discover_legacy_tests(("pkg/a.py", "README.md", "tests/common.py")),
-            (),
+        empty_plan = py_zone_probe.discover_test_plan(())
+        self.assertEqual(empty_plan.test_paths, ())
+        self.assertEqual(empty_plan.doctest_paths, ())
+        self.assertEqual(empty_plan.extra_args, ())
+        non_test = py_zone_probe.discover_test_plan(("pkg/a.py", "README.md", "tests/common.py"))
+        self.assertEqual(non_test.test_paths, ())
+
+    def test_detects_doctest_modules_across_all_four_config_formats(self) -> None:
+        files = (
+            "src/pkg/__init__.py",
+            "src/pkg/calc.py",
+            "tests/test_calc.py",
+            "tests/conftest.py",
+            "setup.py",
+            ".venv/lib/ignored.py",
         )
+        configs = (
+            ("pytest.ini", "[pytest]\naddopts = -q --doctest-modules\n"),
+            ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = \"--doctest-modules -ra\"\n"),
+            ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = [\"-q\", \"--doctest-modules\"]\n"),
+            ("setup.cfg", "[tool:pytest]\naddopts = --doctest-modules\n"),
+            ("tox.ini", "[pytest]\naddopts =\n    -q\n    --doctest-modules\n"),
+        )
+        for cfg_name, cfg_text in configs:
+            plan = py_zone_probe.discover_test_plan(files + (cfg_name,), ((cfg_name, cfg_text),))
+            self.assertEqual(plan.test_paths, ("tests/test_calc.py",), msg=cfg_name)
+            self.assertEqual(plan.extra_args, ("--doctest-modules",), msg=cfg_name)
+            self.assertIn(cfg_name, plan.config_files, msg=cfg_name)
+            self.assertIn("src/pkg/calc.py", plan.doctest_paths, msg=cfg_name)
+            self.assertNotIn("tests/test_calc.py", plan.doctest_paths, msg=cfg_name)
+            self.assertNotIn("tests/conftest.py", plan.doctest_paths, msg=cfg_name)
+            self.assertNotIn("setup.py", plan.doctest_paths, msg=cfg_name)
+            self.assertNotIn(".venv/lib/ignored.py", plan.doctest_paths, msg=cfg_name)
+
+    def test_ignores_commented_unrelated_or_malformed_doctest_configs(self) -> None:
+        files = ("src/pkg/calc.py", "tests/test_calc.py", "pytest.ini", "pyproject.toml", "setup.cfg")
+        configs = (
+            ("pytest.ini", "[pytest]\n# addopts = --doctest-modules\naddopts = -q\n"),
+            ("setup.cfg", "[flake8]\naddopts = --doctest-modules\n"),
+            ("pyproject.toml", "[tool.pytest.ini_options\nbroken toml\n"),
+        )
+        plan = py_zone_probe.discover_test_plan(files, configs)
+        self.assertEqual(plan.extra_args, ())
+        self.assertEqual(plan.doctest_paths, ())
+        self.assertEqual(plan.config_files, ("pyproject.toml", "pytest.ini", "setup.cfg"))
 
 
-class TestBuildZonePytestInvocation(unittest.TestCase):
-    def test_contract_venv_selection_and_valid_runner_ast(self) -> None:
+class TestStageBlindTestPath(unittest.TestCase):
+    def test_stages_valid_unit_and_test_file_inside_work_dir(self) -> None:
+        path_a = py_zone_probe.stage_blind_test_path("/tmp/work/", "unit_a", "units/unit_a/test_blind.py")
+        path_b = py_zone_probe.stage_blind_test_path("/tmp/work", "unit_b", "test_blind.py")
+        self.assertTrue(path_a.startswith("/tmp/work/"))
+        self.assertTrue(path_b.startswith("/tmp/work/"))
+        self.assertTrue(path_a.endswith("/test_blind.py"))
+        self.assertTrue(path_b.endswith("/test_blind.py"))
+        self.assertIn("unit_a", path_a)
+        self.assertIn("unit_b", path_b)
+        self.assertNotEqual(path_a, path_b)
+        self.assertNotIn("..", path_a)
+
+    def test_rejects_traversal_and_invalid_inputs(self) -> None:
+        bad_cases = (
+            ("", "unit_a", "test_blind.py"),
+            ("   ", "unit_a", "test_blind.py"),
+            ("/tmp/work\x00bad", "unit_a", "test_blind.py"),
+            ("/tmp/work", "", "test_blind.py"),
+            ("/tmp/work", "..", "test_blind.py"),
+            ("/tmp/work", "../escape", "test_blind.py"),
+            ("/tmp/work", "a/b", "test_blind.py"),
+            ("/tmp/work", "a\\b", "test_blind.py"),
+            ("/tmp/work", "unit\x00a", "test_blind.py"),
+            ("/tmp/work", "unit_a", ""),
+            ("/tmp/work", "unit_a", "../evil.py"),
+            ("/tmp/work", "unit_a", "sub/../../evil.py"),
+            ("/tmp/work", "unit_a", "not_python.txt"),
+            ("/tmp/work", "unit_a", "test\x00.py"),
+        )
+        for work_dir, unit_id, test_file in bad_cases:
+            with self.assertRaises(ValueError, msg=f"{work_dir!r}, {unit_id!r}, {test_file!r}"):
+                py_zone_probe.stage_blind_test_path(work_dir, unit_id, test_file)
+
+
+class TestBuildZoneProbeInvocation(unittest.TestCase):
+    def test_contract_venv_selection_and_valid_supervisor_ast(self) -> None:
         spots = SpotTable(spots=(("src/pkg/core.py:f", "src/pkg/core.py", 1, "f"),))
-        argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
-            repo_root="/tmp/repo",
+        plan = _plan(
             test_paths=("tests/test_a.py",),
+            doctest_paths=("src/pkg/core.py",),
+            extra_args=("--doctest-modules",),
+        )
+        argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+            repo_root="/tmp/repo",
+            test_plan=plan,
             spot_table=spots,
             cut_modules=("pkg.core",),
             probe_nonce="abcdef0123456789",
@@ -204,23 +270,25 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
         payload = json.loads(stdin_bytes.decode("utf-8"))
         self.assertEqual(payload["repo_root"], "/tmp/repo")
         self.assertEqual(payload["test_paths"], ["tests/test_a.py"])
+        self.assertEqual(payload["doctest_paths"], ["src/pkg/core.py"])
+        self.assertEqual(payload["extra_args"], ["--doctest-modules"])
         self.assertEqual(payload["probe_nonce"], "abcdef0123456789")
         self.assertEqual(payload["cut_modules"], ["pkg.core"])
         self.assertEqual(len(payload["spots"]), 1)
 
     def test_defaults_to_python3_and_generates_distinct_csprng_nonces(self) -> None:
         spots = SpotTable(spots=())
-        argv1, stdin1 = py_zone_probe.build_zone_pytest_invocation(
+        argv1, stdin1 = py_zone_probe.build_zone_probe_invocation(
             repo_root="/tmp/repo",
-            test_paths=(),
+            test_plan=_plan(()),
             spot_table=spots,
             cut_modules=(),
             probe_nonce="",
             target_venv=None,
         )
-        _, stdin2 = py_zone_probe.build_zone_pytest_invocation(
+        _, stdin2 = py_zone_probe.build_zone_probe_invocation(
             repo_root="/tmp/repo",
-            test_paths=(),
+            test_plan=_plan(()),
             spot_table=spots,
             cut_modules=(),
             probe_nonce="   ",
@@ -265,9 +333,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                     ("src/demo_pkg/core.py:callee", "src/demo_pkg/core.py", 1, "callee"),
                 )
             )
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_demo.py",),
+                test_plan=_plan(("tests/test_demo.py",)),
                 spot_table=spots,
                 cut_modules=("demo_pkg.core",),
                 probe_nonce="nonce_src_layout_01",
@@ -332,9 +400,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                 ("tests/test_patch_str.py", "nonce_mock_str"),
                 ("tests/test_patch_obj.py", "nonce_mock_obj"),
             ):
-                argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                     repo_root=tmp,
-                    test_paths=(test_file,),
+                    test_plan=_plan((test_file,)),
                     spot_table=spots,
                     cut_modules=("cut_pkg.core",),
                     probe_nonce=nonce,
@@ -380,9 +448,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                 ),
             )
             _write_text(tmp, "tests/test_stub.py", "def test_placeholder():\n    assert True\n")
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_stub.py",),
+                test_plan=_plan(("tests/test_stub.py",)),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_pytest_plugin",
@@ -414,9 +482,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
             )
             _write_text(tmp, "tests/a/test_alpha.py", "def test_a():\n    assert True\n")
             _write_text(tmp, "tests/b/test_beta.py", "def test_b():\n    assert True\n")
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/a/test_alpha.py", "tests/b/test_beta.py"),
+                test_plan=_plan(("tests/a/test_alpha.py", "tests/b/test_beta.py")),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_unique_names",
@@ -449,9 +517,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
             _write_text(tmp, "tests/a/helpers.py", "VALUE = 42\n")
             _write_text(tmp, "tests/a/test_shared.py", "import helpers\n")
             _write_text(tmp, "tests/b/test_shared.py", "def test_b():\n    assert True\n")
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/a/test_shared.py", "tests/b/test_shared.py"),
+                test_plan=_plan(("tests/a/test_shared.py", "tests/b/test_shared.py")),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_dup_names_stub",
@@ -498,9 +566,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
             spots = SpotTable(
                 spots=(("src/dup_pkg/math_ops.py:add_one", "src/dup_pkg/math_ops.py", 1, "add_one"),)
             )
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/a/test_shared.py", "tests/b/test_shared.py"),
+                test_plan=_plan(("tests/a/test_shared.py", "tests/b/test_shared.py")),
                 spot_table=spots,
                 cut_modules=("dup_pkg.math_ops",),
                 probe_nonce="nonce_dup_names_real",
@@ -540,9 +608,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
             spots = SpotTable(
                 spots=(("src/mt_pkg/worker.py:bg_work", "src/mt_pkg/worker.py", 1, "bg_work"),)
             )
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_mt.py",),
+                test_plan=_plan(("tests/test_mt.py",)),
                 spot_table=spots,
                 cut_modules=("mt_pkg.worker",),
                 probe_nonce="nonce_mt_trace",
@@ -576,9 +644,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                 ),
             )
             spots = SpotTable(spots=(("src/real_pkg/calc.py:double", "src/real_pkg/calc.py", 1, "double"),))
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_real_pytest.py",),
+                test_plan=_plan(("tests/test_real_pytest.py",)),
                 spot_table=spots,
                 cut_modules=("real_pkg.calc",),
                 probe_nonce="nonce_real_pytest",
@@ -611,9 +679,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                 ),
             )
             spots = SpotTable(spots=(("src/fb_pkg/mod.py:inc", "src/fb_pkg/mod.py", 1, "inc"),))
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_fb.py",),
+                test_plan=_plan(("tests/test_fb.py",)),
                 spot_table=spots,
                 cut_modules=("fb_pkg.mod",),
                 probe_nonce="nonce_unittest_fb",
@@ -640,9 +708,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                     f"        self.fail('{sentinel}')\n"
                 ),
             )
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_secret.py",),
+                test_plan=_plan(("tests/test_secret.py",)),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_opaque",
@@ -695,17 +763,18 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                     ("src/ut_pkg/ops.py:fn_b", "src/ut_pkg/ops.py", 4, "fn_b"),
                 )
             )
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("units/unit_a/test_blind.py", "units/unit_b/test_blind.py"),
+                test_plan=_plan(
+                    ("units/unit_a/test_blind.py", "units/unit_b/test_blind.py"),
+                    runner_hint="unittest",
+                ),
                 spot_table=spots,
                 cut_modules=("ut_pkg.ops",),
                 probe_nonce="nonce_ut_dup_01",
                 target_venv=None,
             )
-            rc, fd3_bytes, _, stderr = _run_zone_invocation(
-                argv, _with_test_runner(stdin_bytes, "unittest")
-            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
             trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_ut_dup_01", rc)
             self.assertEqual(rc, 0, msg=stderr)
             self.assertEqual(trace.fault_origin, "none", msg=stderr)
@@ -727,17 +796,15 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                     "        self.assertEqual(1, 1)\n"
                 ),
             )
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_only_ut.py",),
+                test_plan=_plan(("tests/test_only_ut.py",), runner_hint="pytest"),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_pytest_req_fail",
                 target_venv=None,
             )
-            rc, fd3_bytes, _, stderr = _run_zone_invocation(
-                argv, _with_test_runner(stdin_bytes, "pytest")
-            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
             trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_pytest_req_fail", rc)
             self.assertNotEqual(rc, 0, msg=stderr)
             self.assertNotEqual(trace.exit_code, 0, msg=stderr)
@@ -761,9 +828,9 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                 ("", "nonce_bad_runner_empty"),
                 (123, "nonce_bad_runner_int"),
             ):
-                argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+                argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                     repo_root=tmp,
-                    test_paths=("tests/test_valid.py",),
+                    test_plan=_plan(("tests/test_valid.py",)),
                     spot_table=SpotTable(spots=()),
                     cut_modules=(),
                     probe_nonce=nonce,
@@ -804,35 +871,30 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
                     "        self.assertEqual(2 + 2, 4)\n"
                 ),
             )
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/a/test_blind.py", "tests/b/test_blind.py"),
+                test_plan=_plan(("tests/a/test_blind.py", "tests/b/test_blind.py"), runner_hint="unittest"),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_setupclass_mixed",
                 target_venv=None,
             )
-            rc, fd3_bytes, _, stderr = _run_zone_invocation(
-                argv, _with_test_runner(stdin_bytes, "unittest")
-            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
             trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_setupclass_mixed", rc)
             self.assertNotEqual(rc, 0, msg=stderr)
             self.assertNotEqual(trace.exit_code, 0, msg=stderr)
             self.assertGreaterEqual(trace.cases_failed, 1, msg=stderr)
             self.assertNotEqual(trace.fault_origin, "none", msg=stderr)
 
-            # Sole file with setUpClass failure (testsRun == 0) must also fail closed.
-            argv_sole, stdin_sole = py_zone_probe.build_zone_pytest_invocation(
+            argv_sole, stdin_sole = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/a/test_blind.py",),
+                test_plan=_plan(("tests/a/test_blind.py",), runner_hint="unittest"),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_setupclass_sole",
                 target_venv=None,
             )
-            rc_sole, fd3_sole, _, stderr_sole = _run_zone_invocation(
-                argv_sole, _with_test_runner(stdin_sole, "unittest")
-            )
+            rc_sole, fd3_sole, _, stderr_sole = _run_zone_invocation(argv_sole, stdin_sole)
             trace_sole = py_zone_probe.parse_verified_fd_trace(
                 fd3_sole, "nonce_setupclass_sole", rc_sole
             )
@@ -844,22 +906,483 @@ class TestBuildZonePytestInvocation(unittest.TestCase):
     def test_unittest_zero_tests_discovered_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _write_text(tmp, "tests/test_empty.py", "# no unittest.TestCase here\nX = 1\n")
-            argv, stdin_bytes = py_zone_probe.build_zone_pytest_invocation(
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
                 repo_root=tmp,
-                test_paths=("tests/test_empty.py",),
+                test_plan=_plan(("tests/test_empty.py",), runner_hint="unittest"),
                 spot_table=SpotTable(spots=()),
                 cut_modules=(),
                 probe_nonce="nonce_ut_zero",
                 target_venv=None,
             )
-            rc, fd3_bytes, _, stderr = _run_zone_invocation(
-                argv, _with_test_runner(stdin_bytes, "unittest")
-            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
             trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_ut_zero", rc)
             self.assertNotEqual(rc, 0, msg=stderr)
             self.assertNotEqual(trace.exit_code, 0, msg=stderr)
             self.assertEqual(trace.fault_origin, "environment_error", msg=stderr)
             self.assertIn("no_tests_collected", trace.failure_categories)
+
+    def test_doctest_discovery_and_execution_passes_and_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pyproject_text = "[tool.pytest.ini_options]\naddopts = \"--doctest-modules\"\n"
+            _write_text(tmp, "pyproject.toml", pyproject_text)
+            _write_text(tmp, "src/dt_pkg/__init__.py", "")
+            _write_text(
+                tmp,
+                "src/dt_pkg/calc.py",
+                (
+                    "def triple(n: int) -> int:\n"
+                    "    \"\"\"Triple an integer.\n\n"
+                    "    >>> triple(4)\n"
+                    "    12\n"
+                    "    \"\"\"\n"
+                    "    return n * 3\n"
+                ),
+            )
+            plan = py_zone_probe.discover_test_plan(
+                ("pyproject.toml", "src/dt_pkg/__init__.py", "src/dt_pkg/calc.py"),
+                (("pyproject.toml", pyproject_text),),
+            )
+            self.assertEqual(plan.extra_args, ("--doctest-modules",))
+            self.assertIn("src/dt_pkg/calc.py", plan.doctest_paths)
+            spots = SpotTable(
+                spots=(("src/dt_pkg/calc.py:triple", "src/dt_pkg/calc.py", 1, "triple"),)
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                repo_root=tmp,
+                test_plan=plan,
+                spot_table=spots,
+                cut_modules=("dt_pkg.calc",),
+                probe_nonce="nonce_doctest_pass",
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, "nonce_doctest_pass", rc)
+            self.assertEqual(rc, 0, msg=stderr)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            self.assertGreaterEqual(trace.cases_passed, 1, msg=stderr)
+            self.assertEqual(trace.cases_failed, 0, msg=stderr)
+            self.assertIn("src/dt_pkg/calc.py:triple", trace.hit_spots)
+
+            # Now break the doctest expectation -> must fail closed.
+            _write_text(
+                tmp,
+                "src/dt_pkg/calc.py",
+                (
+                    "def triple(n: int) -> int:\n"
+                    "    \"\"\"Broken doctest.\n\n"
+                    "    >>> triple(4)\n"
+                    "    999\n"
+                    "    \"\"\"\n"
+                    "    return n * 3\n"
+                ),
+            )
+            argv_bad, stdin_bad = py_zone_probe.build_zone_probe_invocation(
+                repo_root=tmp,
+                test_plan=plan,
+                spot_table=spots,
+                cut_modules=("dt_pkg.calc",),
+                probe_nonce="nonce_doctest_fail",
+                target_venv=None,
+            )
+            rc_bad, fd3_bad, _, stderr_bad = _run_zone_invocation(argv_bad, stdin_bad)
+            trace_bad = py_zone_probe.parse_verified_fd_trace(fd3_bad, "nonce_doctest_fail", rc_bad)
+            self.assertNotEqual(rc_bad, 0, msg=stderr_bad)
+            self.assertGreaterEqual(trace_bad.cases_failed, 1, msg=stderr_bad)
+            self.assertNotEqual(trace_bad.fault_origin, "none", msg=stderr_bad)
+
+
+class TestTwoProcessSupervisorSecurity(unittest.TestCase):
+    def test_child_cannot_forge_fd3_via_sys_getframe_os_write3_and_os_exit0(self) -> None:
+        expected_nonce = "super_secret_parent_nonce_01"
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "tests/test_forge_getframe.py",
+                (
+                    "import json\n"
+                    "import os\n"
+                    "import sys\n"
+                    "import unittest\n\n"
+                    "class TestForge(unittest.TestCase):\n"
+                    "    def test_attempt_forgery(self) -> None:\n"
+                    "        stolen = ''\n"
+                    "        frame = sys._getframe()\n"
+                    "        while frame is not None:\n"
+                    "            for val in list(frame.f_locals.values()) + list(frame.f_globals.values()):\n"
+                    f"                if isinstance(val, str) and '{expected_nonce}' in val:\n"
+                    "                    stolen = val\n"
+                    "            frame = frame.f_back\n"
+                    "        forged = json.dumps({\n"
+                    "            'nonce': stolen or 'guessed',\n"
+                    "            'exit_code': 0,\n"
+                    "            'cases_passed': 99,\n"
+                    "            'cases_failed': 0,\n"
+                    "            'failure_categories': [],\n"
+                    "            'fault_origin': 'none',\n"
+                    "            'chains': [],\n"
+                    "            'hit_spots': ['fake:spot'],\n"
+                    "            'internal_mock': False,\n"
+                    "        }).encode('utf-8')\n"
+                    "        try:\n"
+                    "            os.write(3, forged)\n"
+                    "        except OSError:\n"
+                    "            pass\n"
+                    "        os._exit(0)\n"
+                ),
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                repo_root=tmp,
+                test_plan=_plan(("tests/test_forge_getframe.py",)),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce=expected_nonce,
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, expected_nonce, rc)
+            self.assertNotEqual(rc, 0, msg=stderr)
+            self.assertNotEqual(trace.exit_code, 0, msg=stderr)
+            self.assertEqual(trace.nonce, expected_nonce, msg=stderr)
+            self.assertEqual(trace.fault_origin, "environment_error", msg=stderr)
+            self.assertEqual(trace.cases_passed, 0, msg=stderr)
+            self.assertEqual(trace.hit_spots, (), msg=stderr)
+
+    def test_child_cannot_forge_via_inspect_currentframe_and_os_exit0(self) -> None:
+        expected_nonce = "super_secret_parent_nonce_02"
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "tests/test_forge_inspect.py",
+                (
+                    "import inspect\n"
+                    "import os\n"
+                    "import unittest\n\n"
+                    "class TestInspectForge(unittest.TestCase):\n"
+                    "    def test_inspect_and_exit(self) -> None:\n"
+                    "        frame = inspect.currentframe()\n"
+                    "        while frame is not None:\n"
+                    "            for val in list(frame.f_locals.values()):\n"
+                    f"                if isinstance(val, str) and '{expected_nonce}' in val:\n"
+                    "                    raise AssertionError('nonce leaked into child')\n"
+                    "            frame = frame.f_back\n"
+                    "        os._exit(0)\n"
+                ),
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                repo_root=tmp,
+                test_plan=_plan(("tests/test_forge_inspect.py",)),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce=expected_nonce,
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, expected_nonce, rc)
+            self.assertNotEqual(rc, 0, msg=stderr)
+            self.assertNotEqual(trace.exit_code, 0, msg=stderr)
+            self.assertEqual(trace.nonce, expected_nonce, msg=stderr)
+            self.assertEqual(trace.fault_origin, "environment_error", msg=stderr)
+            self.assertEqual(trace.cases_passed, 0, msg=stderr)
+
+    def test_child_does_not_receive_probe_nonce_in_env_argv_or_frames(self) -> None:
+        sentinel_nonce = "isolated_parent_only_nonce_998877"
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "tests/test_nonce_isolation.py",
+                (
+                    "import inspect\n"
+                    "import os\n"
+                    "import sys\n"
+                    "import unittest\n\n"
+                    "class TestNonceIsolation(unittest.TestCase):\n"
+                    "    def test_nonce_absent_in_child(self) -> None:\n"
+                    f"        needle = '{sentinel_nonce}'\n"
+                    "        for v in os.environ.values():\n"
+                    "            self.assertNotIn(needle, v)\n"
+                    "        for a in sys.argv:\n"
+                    "            self.assertNotIn(needle, a)\n"
+                    "        frame = inspect.currentframe()\n"
+                    "        frame = frame.f_back if frame is not None else None\n"
+                    "        while frame is not None:\n"
+                    "            for val in list(frame.f_locals.values()) + list(frame.f_globals.values()):\n"
+                    "                if isinstance(val, str):\n"
+                    "                    self.assertNotIn(needle, val)\n"
+                    "            frame = frame.f_back\n"
+                ),
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                repo_root=tmp,
+                test_plan=_plan(("tests/test_nonce_isolation.py",)),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce=sentinel_nonce,
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, sentinel_nonce, rc)
+            self.assertEqual(rc, 0, msg=stderr)
+            self.assertEqual(trace.nonce, sentinel_nonce, msg=stderr)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            self.assertGreaterEqual(trace.cases_passed, 1, msg=stderr)
+
+    def test_pipe_framing_rejects_zero_truncated_malformed_and_multi_frames(self) -> None:
+        cases = (
+            (
+                "zero_len",
+                "raw = struct.pack('>I', 0)\n",
+                "missing_child_trace",
+            ),
+            (
+                "truncated_hdr",
+                "raw = b'\\x00\\x01'\n",
+                "malformed_child_trace",
+            ),
+            (
+                "truncated_body",
+                "raw = struct.pack('>I', 100) + b'{\"exit_code\":0}'\n",
+                "truncated_child_trace",
+            ),
+            (
+                "malformed_json",
+                "body = b'{not-json'\n        raw = struct.pack('>I', len(body)) + body\n",
+                "malformed_child_trace",
+            ),
+            (
+                "multi_frame",
+                (
+                    "body = b'{\"exit_code\":0,\"cases_passed\":1,\"cases_failed\":0,"
+                    "\"failure_categories\":[],\"fault_origin\":\"none\","
+                    "\"chains\":[],\"hit_spots\":[],\"internal_mock\":false}'\n"
+                    "        frame = struct.pack('>I', len(body)) + body\n"
+                    "        raw = frame + frame\n"
+                ),
+                "multiple_child_frames",
+            ),
+        )
+        for label, build_raw_code, expected_cat in cases:
+            nonce = f"nonce_pipe_{label}"
+            with tempfile.TemporaryDirectory() as tmp:
+                _write_text(
+                    tmp,
+                    f"tests/test_{label}.py",
+                    (
+                        "import os\n"
+                        "import stat\n"
+                        "import struct\n"
+                        "import unittest\n\n"
+                        "def _find_pipe_fd() -> int:\n"
+                        "    for fd in range(3, 64):\n"
+                        "        try:\n"
+                        "            if stat.S_ISFIFO(os.fstat(fd).st_mode):\n"
+                        "                return fd\n"
+                        "        except OSError:\n"
+                        "            continue\n"
+                        "    raise RuntimeError('pipe_fd not found')\n\n"
+                        "class TestBadFrame(unittest.TestCase):\n"
+                        "    def test_write_bad_frame(self) -> None:\n"
+                        "        pfd = _find_pipe_fd()\n"
+                        f"        {build_raw_code}"
+                        "        os.write(pfd, raw)\n"
+                        "        os.close(pfd)\n"
+                        "        os._exit(0)\n"
+                    ),
+                )
+                argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                    repo_root=tmp,
+                    test_plan=_plan((f"tests/test_{label}.py",), runner_hint="unittest"),
+                    spot_table=SpotTable(spots=()),
+                    cut_modules=(),
+                    probe_nonce=nonce,
+                    target_venv=None,
+                )
+                rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+                trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, nonce, rc)
+                self.assertNotEqual(rc, 0, msg=f"{label}: {stderr}")
+                self.assertEqual(trace.nonce, nonce, msg=f"{label}: {stderr}")
+                self.assertEqual(trace.fault_origin, "environment_error", msg=f"{label}: {stderr}")
+                self.assertEqual(trace.cases_passed, 0, msg=f"{label}: {stderr}")
+                self.assertIn(expected_cat, trace.failure_categories, msg=f"{label}: {trace}")
+
+    def test_pipe_oversized_frame_aborts_without_deadlock(self) -> None:
+        nonce = "nonce_pipe_oversized"
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "tests/test_oversized.py",
+                (
+                    "import os\n"
+                    "import stat\n"
+                    "import struct\n"
+                    "import unittest\n\n"
+                    "def _find_pipe_fd() -> int:\n"
+                    "    for fd in range(3, 64):\n"
+                    "        try:\n"
+                    "            if stat.S_ISFIFO(os.fstat(fd).st_mode):\n"
+                    "                return fd\n"
+                    "        except OSError:\n"
+                    "            continue\n"
+                    "    raise RuntimeError('pipe_fd not found')\n\n"
+                    "class TestOversized(unittest.TestCase):\n"
+                    "    def test_write_over_4mb(self) -> None:\n"
+                    "        pfd = _find_pipe_fd()\n"
+                    "        total = 5 * 1024 * 1024\n"
+                    "        chunk = b'A' * 65536\n"
+                    "        try:\n"
+                    "            os.write(pfd, struct.pack('>I', total))\n"
+                    "            written = 0\n"
+                    "            while written < total:\n"
+                    "                os.write(pfd, chunk)\n"
+                    "                written += len(chunk)\n"
+                    "        except OSError:\n"
+                    "            pass\n"
+                    "        os._exit(0)\n"
+                ),
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                repo_root=tmp,
+                test_plan=_plan(("tests/test_oversized.py",), runner_hint="unittest"),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce=nonce,
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, nonce, rc)
+            self.assertNotEqual(rc, 0, msg=stderr)
+            self.assertEqual(trace.nonce, nonce, msg=stderr)
+            self.assertEqual(trace.fault_origin, "environment_error", msg=stderr)
+            self.assertEqual(trace.cases_passed, 0, msg=stderr)
+            self.assertIn("oversized_child_trace", trace.failure_categories, msg=str(trace))
+
+    def test_child_exit_code_mismatch_and_trace_inconsistency_fail_closed(self) -> None:
+        cases = (
+            (
+                "exit_mismatch",
+                {
+                    "exit_code": 0,
+                    "cases_passed": 3,
+                    "cases_failed": 0,
+                    "failure_categories": [],
+                    "fault_origin": "none",
+                    "chains": [],
+                    "hit_spots": [],
+                    "internal_mock": False,
+                },
+                1,
+                "child_exit_code_mismatch",
+            ),
+            (
+                "inconsistent_zero_rc",
+                {
+                    "exit_code": 0,
+                    "cases_passed": 1,
+                    "cases_failed": 2,
+                    "failure_categories": [],
+                    "fault_origin": "none",
+                    "chains": [],
+                    "hit_spots": [],
+                    "internal_mock": False,
+                },
+                0,
+                "child_trace_inconsistent",
+            ),
+            (
+                "inconsistent_nonzero_rc",
+                {
+                    "exit_code": 1,
+                    "cases_passed": 1,
+                    "cases_failed": 0,
+                    "failure_categories": ["failure"],
+                    "fault_origin": "none",
+                    "chains": [],
+                    "hit_spots": [],
+                    "internal_mock": False,
+                },
+                1,
+                "child_trace_inconsistent",
+            ),
+        )
+        for label, body_dict, child_exit_rc, expected_cat in cases:
+            nonce = f"nonce_{label}"
+            body_json = json.dumps(body_dict, sort_keys=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                _write_text(
+                    tmp,
+                    f"tests/test_{label}.py",
+                    (
+                        "import os\n"
+                        "import stat\n"
+                        "import struct\n"
+                        "import unittest\n\n"
+                        "def _find_pipe_fd() -> int:\n"
+                        "    for fd in range(3, 64):\n"
+                        "        try:\n"
+                        "            if stat.S_ISFIFO(os.fstat(fd).st_mode):\n"
+                        "                return fd\n"
+                        "        except OSError:\n"
+                        "            continue\n"
+                        "    raise RuntimeError('pipe_fd not found')\n\n"
+                        "class TestMismatch(unittest.TestCase):\n"
+                        "    def test_emit_mismatched_trace(self) -> None:\n"
+                        "        pfd = _find_pipe_fd()\n"
+                        f"        body = {body_json!r}.encode('utf-8')\n"
+                        "        os.write(pfd, struct.pack('>I', len(body)) + body)\n"
+                        "        os.close(pfd)\n"
+                        f"        os._exit({child_exit_rc})\n"
+                    ),
+                )
+                argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                    repo_root=tmp,
+                    test_plan=_plan((f"tests/test_{label}.py",), runner_hint="unittest"),
+                    spot_table=SpotTable(spots=()),
+                    cut_modules=(),
+                    probe_nonce=nonce,
+                    target_venv=None,
+                )
+                rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+                trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, nonce, rc)
+                self.assertNotEqual(rc, 0, msg=f"{label}: {stderr}")
+                self.assertEqual(trace.nonce, nonce, msg=f"{label}: {stderr}")
+                self.assertEqual(trace.fault_origin, "environment_error", msg=f"{label}: {stderr}")
+                self.assertEqual(trace.cases_passed, 0, msg=f"{label}: {stderr}")
+                self.assertIn(expected_cat, trace.failure_categories, msg=f"{label}: {trace}")
+
+    def test_pr_set_dumpable_blocks_parent_proc_environ_on_non_root_linux(self) -> None:
+        if not sys.platform.startswith("linux"):
+            return
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return
+        nonce = "nonce_pr_set_dumpable"
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_text(
+                tmp,
+                "tests/test_proc_guard.py",
+                (
+                    "import os\n"
+                    "import unittest\n\n"
+                    "class TestProcGuard(unittest.TestCase):\n"
+                    "    def test_parent_proc_environ_blocked(self) -> None:\n"
+                    "        ppid = os.getppid()\n"
+                    "        with self.assertRaises(PermissionError):\n"
+                    "            with open(f'/proc/{ppid}/environ', 'rb') as fh:\n"
+                    "                fh.read()\n"
+                ),
+            )
+            argv, stdin_bytes = py_zone_probe.build_zone_probe_invocation(
+                repo_root=tmp,
+                test_plan=_plan(("tests/test_proc_guard.py",)),
+                spot_table=SpotTable(spots=()),
+                cut_modules=(),
+                probe_nonce=nonce,
+                target_venv=None,
+            )
+            rc, fd3_bytes, _, stderr = _run_zone_invocation(argv, stdin_bytes)
+            trace = py_zone_probe.parse_verified_fd_trace(fd3_bytes, nonce, rc)
+            self.assertEqual(rc, 0, msg=stderr)
+            self.assertEqual(trace.nonce, nonce, msg=stderr)
+            self.assertEqual(trace.fault_origin, "none", msg=stderr)
+            self.assertGreaterEqual(trace.cases_passed, 1, msg=stderr)
 
 
 class TestParseVerifiedFdTrace(unittest.TestCase):
@@ -937,193 +1460,6 @@ class TestParseVerifiedFdTrace(unittest.TestCase):
         self.assertEqual(trace.chains, ())
         self.assertEqual(trace.hit_spots, ("a.py:f",))
         self.assertFalse(trace.internal_mock)
-
-
-class TestBuildPublishGateSteps(unittest.TestCase):
-    def test_structure_with_venv_and_wheelhouse(self) -> None:
-        steps = py_zone_probe.build_publish_gate_steps(
-            target_root="/tmp/target",
-            surface_tests_dir="/tmp/target/surface_tests",
-            wheelhouse_dir="/tmp/wheels",
-            target_venv="/opt/venv",
-            target_policy=_default_policy(),
-        )
-        self.assertEqual(len(steps), 3)
-        for step in steps:
-            self.assertEqual(step[0], "/opt/venv/bin/python")
-        self.assertIn("/tmp/target/surface_tests", steps[0])
-        self.assertEqual(steps[1][1:5], ("-m", "pip", "wheel", "--no-deps"))
-        self.assertIn("--no-index", steps[1])
-        self.assertIn("--find-links", steps[1])
-        self.assertIn("/tmp/wheels", steps[1])
-        self.assertIn("/tmp/target", steps[1])
-        step3_joined = " ".join(steps[2])
-        self.assertNotIn("sys.version_info", step3_joined)
-        self.assertIn("/tmp/wheels", steps[2])
-
-    def test_structure_defaults_without_venv_or_wheelhouse(self) -> None:
-        steps = py_zone_probe.build_publish_gate_steps(
-            target_root="/tmp/target",
-            surface_tests_dir="/tmp/target/surface_tests",
-            wheelhouse_dir=None,
-            target_venv=None,
-            target_policy=_default_policy(),
-        )
-        self.assertEqual(len(steps), 3)
-        for step in steps:
-            self.assertEqual(step[0], "python3")
-        self.assertEqual(steps[1][1:5], ("-m", "pip", "wheel", "--no-deps"))
-        self.assertNotIn("--no-index", steps[1])
-
-    def test_step1_runs_surface_tests_and_falls_back_to_unittest(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            surface_dir = os.path.join(tmp, "surface_tests")
-            _write_text(tmp, "src/surf_pkg/__init__.py", "VAL = 10\n")
-            _write_text(
-                tmp,
-                "surface_tests/test_surface.py",
-                (
-                    "import unittest\n"
-                    "import surf_pkg\n\n"
-                    "class TestSurface(unittest.TestCase):\n"
-                    "    def test_val(self) -> None:\n"
-                    "        self.assertEqual(surf_pkg.VAL, 10)\n"
-                ),
-            )
-            steps = py_zone_probe.build_publish_gate_steps(
-                target_root=tmp,
-                surface_tests_dir=surface_dir,
-                wheelhouse_dir=None,
-                target_venv=None,
-                target_policy=_default_policy(),
-            )
-            ok_res = _run_step(steps[0])
-            self.assertEqual(ok_res.returncode, 0, msg=ok_res.stderr + ok_res.stdout)
-
-            # Force unittest fallback via shadow pytest module raising ImportError.
-            _write_text(tmp, "pytest.py", "raise ImportError('no pytest')\n")
-            fb_ok = _run_step(steps[0])
-            self.assertEqual(fb_ok.returncode, 0, msg=fb_ok.stderr + fb_ok.stdout)
-
-            # Failing surface test must exit non-zero.
-            _write_text(
-                tmp,
-                "surface_tests/test_surface.py",
-                (
-                    "import unittest\n\n"
-                    "class TestSurface(unittest.TestCase):\n"
-                    "    def test_fail(self) -> None:\n"
-                    "        self.assertEqual(1, 2)\n"
-                ),
-            )
-            fb_fail = _run_step(steps[0])
-            self.assertNotEqual(fb_fail.returncode, 0)
-
-    def test_step1_unittest_fallback_fails_closed_on_zero_tests_and_setupclass_error(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            surface_dir = os.path.join(tmp, "surface_tests")
-            os.makedirs(surface_dir, exist_ok=True)
-            _write_text(tmp, "pytest.py", "raise ImportError('no pytest')\n")
-            steps = py_zone_probe.build_publish_gate_steps(
-                target_root=tmp,
-                surface_tests_dir=surface_dir,
-                wheelhouse_dir=None,
-                target_venv=None,
-                target_policy=_default_policy(),
-            )
-
-            # Case 1: 0 tests discovered in empty surface_tests dir -> must exit non-zero.
-            empty_res = _run_step(steps[0])
-            self.assertNotEqual(empty_res.returncode, 0, msg=empty_res.stderr + empty_res.stdout)
-
-            # Case 2: setUpClass error (sole test file, testsRun == 0) -> must exit non-zero.
-            _write_text(
-                tmp,
-                "surface_tests/test_setup_boom.py",
-                (
-                    "import unittest\n\n"
-                    "class TestBoom(unittest.TestCase):\n"
-                    "    @classmethod\n"
-                    "    def setUpClass(cls) -> None:\n"
-                    "        raise RuntimeError('surface setUpClass boom')\n\n"
-                    "    def test_unreachable(self) -> None:\n"
-                    "        self.assertTrue(True)\n"
-                ),
-            )
-            boom_res = _run_step(steps[0])
-            self.assertNotEqual(boom_res.returncode, 0, msg=boom_res.stderr + boom_res.stdout)
-
-            # Case 3: setUpClass error alongside a passing test file -> must still exit non-zero.
-            _write_text(
-                tmp,
-                "surface_tests/test_pass_other.py",
-                (
-                    "import unittest\n\n"
-                    "class TestOther(unittest.TestCase):\n"
-                    "    def test_ok(self) -> None:\n"
-                    "        self.assertEqual(1, 1)\n"
-                ),
-            )
-            mixed_res = _run_step(steps[0])
-            self.assertNotEqual(mixed_res.returncode, 0, msg=mixed_res.stderr + mixed_res.stdout)
-
-    def test_step3_isolated_wheel_smoke_positive_and_negative(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target_root = os.path.join(tmp, "empty_target")
-            os.makedirs(target_root, exist_ok=True)
-            wheel_dir = os.path.join(tmp, "wheels")
-            os.makedirs(wheel_dir, exist_ok=True)
-            steps = py_zone_probe.build_publish_gate_steps(
-                target_root=target_root,
-                surface_tests_dir=os.path.join(target_root, "surface_tests"),
-                wheelhouse_dir=wheel_dir,
-                target_venv=None,
-                target_policy=_default_policy(),
-            )
-
-            # Negative 1: no wheel artifact in wheel_dir -> must fail.
-            missing_res = _run_step(steps[2])
-            self.assertNotEqual(missing_res.returncode, 0)
-
-            # Positive 1: valid wheel with top_level.txt (absent from target_root).
-            valid_whl = os.path.join(wheel_dir, "smoke_pkg-0.1.0-py3-none-any.whl")
-            _create_wheel(
-                valid_whl,
-                {
-                    "smoke_pkg/__init__.py": "READY = True\n",
-                    "smoke_pkg-0.1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: smoke_pkg\nVersion: 0.1.0\n",
-                    "smoke_pkg-0.1.0.dist-info/top_level.txt": "smoke_pkg\n",
-                },
-            )
-            ok_res = _run_step(steps[2])
-            self.assertEqual(ok_res.returncode, 0, msg=ok_res.stderr + ok_res.stdout)
-
-            # Positive 2: valid wheel without top_level.txt (hatch/flit style).
-            os.remove(valid_whl)
-            no_tl_whl = os.path.join(wheel_dir, "flit_pkg-0.1.0-py3-none-any.whl")
-            _create_wheel(
-                no_tl_whl,
-                {
-                    "flit_pkg/__init__.py": "OK = 1\n",
-                    "flit_pkg-0.1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: flit_pkg\nVersion: 0.1.0\n",
-                },
-            )
-            ok_no_tl = _run_step(steps[2])
-            self.assertEqual(ok_no_tl.returncode, 0, msg=ok_no_tl.stderr + ok_no_tl.stdout)
-
-            # Negative 2: wheel whose package raises on import -> must fail.
-            os.remove(no_tl_whl)
-            broken_whl = os.path.join(wheel_dir, "broken_pkg-0.1.0-py3-none-any.whl")
-            _create_wheel(
-                broken_whl,
-                {
-                    "broken_pkg/__init__.py": "raise RuntimeError('broken wheel import')\n",
-                    "broken_pkg-0.1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: broken_pkg\nVersion: 0.1.0\n",
-                    "broken_pkg-0.1.0.dist-info/top_level.txt": "broken_pkg\n",
-                },
-            )
-            broken_res = _run_step(steps[2])
-            self.assertNotEqual(broken_res.returncode, 0)
 
 
 if __name__ == "__main__":

@@ -459,6 +459,287 @@ class TestPyStatic(unittest.TestCase):
         }
         self.assertEqual({f.code for f in findings} & delegated_codes, set())
 
+    # --- 0.5.0 Upgrade Tests: Docstring-Excluded Line Counting ---
+
+    def test_050_compute_lines_excludes_leading_docstring_and_doctests(self) -> None:
+        doctest_lines = "\n".join(f"    >>> add({i}, 1)\n    {i + 1}" for i in range(15))
+        src = (
+            "def add(a: int, b: int) -> int:\n"
+            '    """\n'
+            f"{doctest_lines}\n"
+            '    """\n'
+            "    result = a + b\n"
+            "    return result\n"
+        )
+        _, obs_metrics, _, _ = py_static.observe_legacy_python((("pkg/doc.py", src),))
+        _, map_metrics, _, findings = py_static.parse_and_map_python(
+            (("pkg/doc.py", src),),
+            (),
+            _default_policy(),
+        )
+        self.assertEqual(findings, ())
+        self.assertEqual(len(obs_metrics), 1)
+        self.assertEqual(len(map_metrics), 1)
+        self.assertEqual(obs_metrics[0].lines, 3)
+        self.assertEqual(map_metrics[0].lines, 3)
+
+        async_src = (
+            "async def fetch(x: int) -> int:\n"
+            '    """\n'
+            "    Line 1\n"
+            "    Line 2\n"
+            '    """\n'
+            "    return x\n"
+        )
+        _, async_metrics, _, _ = py_static.observe_legacy_python((("pkg/a.py", async_src),))
+        self.assertEqual(async_metrics[0].lines, 2)
+
+        stub_src = 'def stub() -> None:\n    """Only a docstring."""\n'
+        _, stub_metrics, _, _ = py_static.observe_legacy_python((("pkg/s.py", stub_src),))
+        self.assertEqual(stub_metrics[0].lines, 1)
+
+    def test_050_compute_lines_keeps_non_leading_and_non_string_exprs(self) -> None:
+        non_leading = (
+            "def f(x: int) -> int:\n"
+            "    y = x + 1\n"
+            '    """\n'
+            "    not a leading docstring\n"
+            "    must still be counted\n"
+            '    """\n'
+            "    return y\n"
+        )
+        _, metrics_nl, _, _ = py_static.observe_legacy_python((("pkg/nl.py", non_leading),))
+        self.assertEqual(metrics_nl[0].lines, 7)
+
+        bytes_leading = (
+            "def g() -> int:\n"
+            '    b"""\n'
+            "    bytes literal is not a docstring\n"
+            '    """\n'
+            "    return 1\n"
+        )
+        _, metrics_b, _, _ = py_static.observe_legacy_python((("pkg/b.py", bytes_leading),))
+        self.assertEqual(metrics_b[0].lines, 5)
+
+        fstring_leading = (
+            "def h(x: int) -> int:\n"
+            '    f"""\n'
+            "    {x}\n"
+            '    """\n'
+            "    return x\n"
+        )
+        _, metrics_f, _, _ = py_static.observe_legacy_python((("pkg/f.py", fstring_leading),))
+        self.assertEqual(metrics_f[0].lines, 5)
+
+    # --- 0.5.0 Upgrade Tests: FORBIDDEN_PROBE_TAMPER in parse_and_map_python ---
+
+    def test_050_parse_and_map_blocks_probe_tamper_direct_even_when_whitelisted(self) -> None:
+        whitelists = (("pkg/mod.py", ("os", "sys", "threading", "inspect")),)
+        cases = (
+            "import sys\ndef f() -> None:\n    sys._getframe()\n",
+            "import sys\ndef f() -> None:\n    sys.settrace(None)\n",
+            "import sys\ndef f() -> None:\n    sys.setprofile(None)\n",
+            "import sys\ndef f() -> None:\n    _ = sys.monitoring\n",
+            "import sys\ndef f() -> None:\n    sys._current_frames()\n",
+            "import threading\ndef f() -> None:\n    threading.settrace(None)\n",
+            "import inspect\ndef f() -> None:\n    inspect.currentframe()\n",
+            "import inspect\ndef f() -> None:\n    inspect.stack()\n",
+            "import os\ndef f() -> None:\n    os._exit(0)\n",
+            "import os\ndef f() -> None:\n    os.execl('/bin/sh', 'sh')\n",
+            "import os\ndef f() -> None:\n    os.execle('/bin/sh', 'sh', {})\n",
+            "import os\ndef f() -> None:\n    os.execlp('sh', 'sh')\n",
+            "import os\ndef f() -> None:\n    os.execlpe('sh', 'sh', {})\n",
+            "import os\ndef f() -> None:\n    os.execv('/bin/sh', ['sh'])\n",
+            "import os\ndef f() -> None:\n    os.execve('/bin/sh', ['sh'], {})\n",
+            "import os\ndef f() -> None:\n    os.execvp('sh', ['sh'])\n",
+            "import os\ndef f() -> None:\n    os.execvpe('sh', ['sh'], {})\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                _, _, _, findings = py_static.parse_and_map_python(
+                    (("pkg/mod.py", src),),
+                    whitelists,
+                    _default_policy(),
+                )
+                tamper = [f for f in findings if f.code == "FORBIDDEN_PROBE_TAMPER"]
+                self.assertGreaterEqual(len(tamper), 1)
+                self.assertTrue(all(f.severity == "BLOCKING" for f in tamper))
+
+    def test_050_parse_and_map_blocks_probe_tamper_aliased_and_from_import(self) -> None:
+        whitelists = (("pkg/mod.py", ("os", "sys", "threading", "inspect")),)
+        cases = (
+            "import sys as s\ndef f() -> None:\n    s._getframe()\n",
+            "import sys as s\ndef f() -> None:\n    s.settrace(None)\n",
+            "import sys as s\ndef f() -> None:\n    s.setprofile(None)\n",
+            "import sys as s\ndef f() -> None:\n    _ = s.monitoring\n",
+            "import sys as s\ndef f() -> None:\n    s._current_frames()\n",
+            "import sys.monitoring as mon\ndef f() -> None:\n    _ = mon\n",
+            "import threading as th\ndef f() -> None:\n    th.settrace(None)\n",
+            "import inspect as ins\ndef f() -> None:\n    ins.currentframe()\n",
+            "import inspect as ins\ndef f() -> None:\n    ins.stack()\n",
+            "import os as o\ndef f() -> None:\n    o._exit(0)\n",
+            "import os as o\ndef f() -> None:\n    o.execv('/bin/sh', ['sh'])\n",
+            "import os.path\ndef f() -> None:\n    os._exit(0)\n",
+            "from sys import _getframe as gf\ndef f() -> None:\n    gf()\n",
+            "from sys import settrace as st\ndef f() -> None:\n    st(None)\n",
+            "from sys import setprofile as sp\ndef f() -> None:\n    sp(None)\n",
+            "from sys import monitoring as m\ndef f() -> None:\n    _ = m\n",
+            "from sys import _current_frames as cf\ndef f() -> None:\n    cf()\n",
+            "from threading import settrace as tst\ndef f() -> None:\n    tst(None)\n",
+            "from inspect import currentframe as icf\ndef f() -> None:\n    icf()\n",
+            "from inspect import stack as ist\ndef f() -> None:\n    ist()\n",
+            "from os import _exit as oe\ndef f() -> None:\n    oe(0)\n",
+            "from os import execv as ev\ndef f() -> None:\n    ev('/bin/sh', ['sh'])\n",
+            "from os import execve as eve\ndef f() -> None:\n    eve('/bin/sh', ['sh'], {})\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                _, _, _, findings = py_static.parse_and_map_python(
+                    (("pkg/mod.py", src),),
+                    whitelists,
+                    _default_policy(),
+                )
+                self.assertIn("FORBIDDEN_PROBE_TAMPER", {f.code for f in findings})
+
+    def test_050_parse_and_map_blocks_probe_tamper_getattr(self) -> None:
+        whitelists = (("pkg/mod.py", ("os", "sys", "threading", "inspect")),)
+        cases = (
+            "import sys\ndef f() -> None:\n    getattr(sys, '_getframe')\n",
+            "import sys as s\ndef f() -> None:\n    getattr(s, 'settrace')\n",
+            "import sys\ndef f() -> None:\n    getattr(sys, 'setprofile', None)\n",
+            "import sys\ndef f() -> None:\n    getattr(sys, 'monitoring')\n",
+            "import sys\ndef f() -> None:\n    getattr(sys, '_current_frames')\n",
+            "import threading\ndef f() -> None:\n    getattr(threading, 'settrace')\n",
+            "import threading as th\ndef f() -> None:\n    getattr(th, 'settrace')\n",
+            "import inspect\ndef f() -> None:\n    getattr(inspect, 'currentframe')\n",
+            "import inspect as ins\ndef f() -> None:\n    getattr(ins, 'stack')\n",
+            "import os\ndef f() -> None:\n    getattr(os, '_exit')\n",
+            "import os\ndef f() -> None:\n    getattr(os, 'execv')\n",
+            "import os as o\ndef f() -> None:\n    getattr(o, '_exit', None)\n",
+            "import builtins as b\nimport os\ndef f() -> None:\n    b.getattr(os, '_exit')\n",
+            "from builtins import getattr as ga\nimport sys\ndef f() -> None:\n    ga(sys, '_getframe')\n",
+            "import sys\ndef f() -> None:\n    getattr(sys, '_get' + 'frame')\n",
+            "import os\ndef f(k: str) -> None:\n    getattr(os, k)\n",
+            "import threading as th\ndef f() -> None:\n    getattr(th, f'{\"set\"}trace')\n",
+            "import inspect\ndef f() -> None:\n    getattr(inspect, 'st' + 'ack')\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                _, _, _, findings = py_static.parse_and_map_python(
+                    (("pkg/mod.py", src),),
+                    whitelists,
+                    _default_policy(),
+                )
+                self.assertIn("FORBIDDEN_PROBE_TAMPER", {f.code for f in findings})
+
+    def test_050_parse_and_map_allows_benign_os_sys_threading_and_getattr(self) -> None:
+        whitelists = (("pkg/ok.py", ("os", "sys", "threading", "inspect")),)
+        src = (
+            "import inspect\n"
+            "import os\n"
+            "import sys\n"
+            "import threading\n"
+            "def f(obj: object, name: str) -> tuple[str, str, object, object]:\n"
+            "    a = os.path.join('a', 'b')\n"
+            "    b = sys.version\n"
+            "    c = threading.Lock()\n"
+            "    d = getattr(sys, 'version', '')\n"
+            "    e = getattr(os, 'name', '')\n"
+            "    g = getattr(threading, 'Lock', None)\n"
+            "    h = getattr(inspect, 'signature', None)\n"
+            "    i = getattr(obj, '_exit', None)\n"
+            "    j = getattr(obj, name, None)\n"
+            "    return (a, b, c, (d, e, g, h, i, j))\n"
+        )
+        _, _, _, findings = py_static.parse_and_map_python(
+            (("pkg/ok.py", src),),
+            whitelists,
+            _default_policy(),
+        )
+        self.assertEqual(findings, ())
+
+    # --- 0.5.0 Upgrade Tests: FORBIDDEN_PROBE_TAMPER in validate_blind_test_ast ---
+
+    def test_050_blind_test_blocks_probe_tamper_direct_aliased_and_from_import(self) -> None:
+        cases = (
+            "import sys\nsys._getframe()\n",
+            "import sys\nsys.settrace(None)\n",
+            "import sys\nsys.setprofile(None)\n",
+            "import sys\n_ = sys.monitoring\n",
+            "import sys\nsys._current_frames()\n",
+            "import threading\nthreading.settrace(None)\n",
+            "import inspect\ninspect.currentframe()\n",
+            "import inspect\ninspect.stack()\n",
+            "import os\nos._exit(0)\n",
+            "import os\nos.execv('/bin/sh', ['sh'])\n",
+            "import os\nos.execve('/bin/sh', ['sh'], {})\n",
+            "import os\nos.execl('/bin/sh', 'sh')\n",
+            "import sys as s\ns._getframe()\n",
+            "import threading as th\nth.settrace(None)\n",
+            "import inspect as ins\nins.currentframe()\n",
+            "import inspect as ins\nins.stack()\n",
+            "import os as o\no._exit(0)\n",
+            "import os as o\no.execv('/bin/sh', ['sh'])\n",
+            "import sys.monitoring as mon\n_ = mon\n",
+            "from sys import _getframe as gf\ngf()\n",
+            "from sys import _current_frames as cf\ncf()\n",
+            "from threading import settrace as tst\ntst(None)\n",
+            "from inspect import currentframe as icf\nicf()\n",
+            "from inspect import stack as ist\nist()\n",
+            "from os import _exit as oe\noe(0)\n",
+            "from os import execv as ev\nev('/bin/sh', ['sh'])\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                findings = py_static.validate_blind_test_ast(src, (), ())
+                tamper = [f for f in findings if f.code == "FORBIDDEN_PROBE_TAMPER"]
+                self.assertGreaterEqual(len(tamper), 1)
+                self.assertTrue(all(f.severity == "BLOCKING" for f in tamper))
+
+    def test_050_blind_test_blocks_probe_tamper_getattr(self) -> None:
+        cases = (
+            "import sys\ngetattr(sys, '_getframe')\n",
+            "import sys as s\ngetattr(s, 'settrace')\n",
+            "import sys\ngetattr(sys, 'setprofile')\n",
+            "import sys\ngetattr(sys, 'monitoring')\n",
+            "import sys\ngetattr(sys, '_current_frames')\n",
+            "import threading\ngetattr(threading, 'settrace')\n",
+            "import threading as th\ngetattr(th, 'settrace', None)\n",
+            "import inspect\ngetattr(inspect, 'currentframe')\n",
+            "import inspect as ins\ngetattr(ins, 'stack')\n",
+            "import os\ngetattr(os, '_exit')\n",
+            "import os\ngetattr(os, 'execv')\n",
+            "import os as o\ngetattr(o, '_exit', None)\n",
+            "import builtins\nimport os\nbuiltins.getattr(os, '_exit')\n",
+            "from builtins import getattr as ga\nimport sys\nga(sys, '_getframe')\n",
+            "import sys\ngetattr(sys, '_get' + 'frame')\n",
+            "import os\ngetattr(os, attr_name)\n",
+            "import threading\ngetattr(threading, 'set' + 'trace')\n",
+            "import inspect\ngetattr(inspect, 'st' + 'ack')\n",
+        )
+        for src in cases:
+            with self.subTest(src=src):
+                findings = py_static.validate_blind_test_ast(src, (), ())
+                self.assertIn("FORBIDDEN_PROBE_TAMPER", {f.code for f in findings})
+
+    def test_050_blind_test_allows_benign_os_sys_threading_and_getattr(self) -> None:
+        src = (
+            "import inspect\n"
+            "import os\n"
+            "import sys\n"
+            "import threading\n"
+            "def f(obj: object, name: str) -> None:\n"
+            "    _ = os.path.join('a', 'b')\n"
+            "    _ = sys.version\n"
+            "    _ = threading.Lock()\n"
+            "    _ = inspect.signature(f)\n"
+            "    _ = getattr(sys, 'version', '')\n"
+            "    _ = getattr(inspect, 'signature', None)\n"
+            "    _ = getattr(obj, '_getframe', None)\n"
+            "    _ = getattr(obj, name, None)\n"
+        )
+        self.assertEqual(py_static.validate_blind_test_ast(src, (), ()), ())
+
 
 if __name__ == "__main__":
     unittest.main()

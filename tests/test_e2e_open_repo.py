@@ -546,20 +546,25 @@ class TestE2EOpenRepo(unittest.TestCase):
                 server.server_close()
 
     def test_b1_b2_b3_b4_b5_b6_b7_and_kp4_unchecked_negative_guards(self) -> None:
-        from reharn.adapters.registry import get_language_adapter
+        from reharn.adapters.registry import get_test_supply
         from reharn.units import room_runner, stage_baseline_map, stage_unit_verify
 
         # B4: src/-layout module stripping for MOCK_CUT
         self.assertEqual(stage_unit_verify._module_from_file("src/minilib/core.py"), "minilib.core")
 
         # B5: unittest runner fails closed when 0 tests collected
-        adapter = get_language_adapter("python")
+        test_supply = get_test_supply("python")
         with tempfile.TemporaryDirectory() as tmp:
             empty_dir = pathlib.Path(tmp) / "empty"
             empty_dir.mkdir()
             (empty_dir / "test_empty.py").write_text("x = 1\n", encoding="utf-8")
-            argv, stdin_b = adapter.build_zone_pytest_invocation(
-                str(empty_dir), ("test_empty.py",), ir_core.SpotTable(()), (), "n1", None
+            argv, stdin_b = test_supply.build_zone_probe_invocation(
+                str(empty_dir),
+                ir_core.TestDiscoveryPlan(("test_empty.py",), (), "auto", (), ()),
+                ir_core.SpotTable(()),
+                (),
+                "n1",
+                None,
             )
             r_fd, w_fd = os.pipe()
             if r_fd == 3:
@@ -589,7 +594,7 @@ class TestE2EOpenRepo(unittest.TestCase):
                     break
                 fd3 += chunk
             os.close(r_fd)
-            trace = adapter.parse_fd_trace(fd3, "n1", proc.returncode)
+            trace = test_supply.parse_fd_trace(fd3, "n1", proc.returncode)
             self.assertEqual(trace.fault_origin, "environment_error")
             self.assertEqual(trace.cases_passed, 0)
 

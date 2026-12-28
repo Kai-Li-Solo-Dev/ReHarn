@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import secrets
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 
 from reharn.adapters import registry as adapter_registry
-from reharn.core import ir_core, map_core, map_to_env_core, pipeline_core, zone_chain_core
+from reharn.core import (
+    ir_core,
+    map_core,
+    map_to_env_core,
+    pipeline_core,
+    verify_core,
+    zone_chain_core,
+)
 from reharn.core.ir_core import (
     BLOCKING_SEVERITIES,
     FactEnvelope,
@@ -18,18 +27,33 @@ from reharn.core.ir_core import (
     ProbeTrace,
     RepoCutPlan,
     TargetPolicy,
+    TestDiscoveryPlan,
     UncheckedItem,
     UnitContract,
 )
 from reharn.units import repo_io, trust_store_io
 
 _SUBPROCESS_TIMEOUT_SEC = 60
+_GIT_TIMEOUT_SEC = 15
 _DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
 _SKIP_COPY_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache"})
 _ACTIVE_SCOPES = ("adapt", "reconstruct")
 _VALID_TEST_RUNNERS = ("auto", "pytest", "unittest")
 _SYS_RO_PREFIXES = ("/usr", "/lib", "/lib64", "/bin")
 _FORBIDDEN_EXTRA_MOUNTS = frozenset({"/", "/home", "/Users", "/root", "/tmp"})
+_BASELINE_CORE_KEYS = (
+    "lang",
+    "py_file_count",
+    "symbols",
+    "env_signal_count",
+    "file_hashes",
+    "baseline_test_count",
+    "baseline_test_plan",
+)
+_RECEIPT_STAGE_SCOPES = {
+    "kp1c": "KP1c_map",
+    "kp2b": "KP2b_unit",
+}
 
 
 def _blocking_finding(code: str, pointer: str, message: str, suggestion: str) -> Finding:
@@ -89,6 +113,47 @@ def _safe_get_adapter(lang_id: str) -> tuple[object | None, Finding | None]:
             "Use an installed language adapter such as 'python'",
         )
         return (None, err)
+
+
+def _safe_get_test_supply(lang_id: str) -> tuple[object | None, Finding | None]:
+    try:
+        return (adapter_registry.get_test_supply(lang_id), None)
+    except ValueError as exc:
+        err = _blocking_finding(
+            "UNKNOWN_LANG_ADAPTER",
+            lang_id,
+            str(exc),
+            "Use an installed language test supply such as 'python'",
+        )
+        return (None, err)
+
+
+def _safe_get_toolchain_supply(lang_id: str) -> tuple[object | None, Finding | None]:
+    try:
+        return (adapter_registry.get_toolchain_supply(lang_id), None)
+    except ValueError as exc:
+        err = _blocking_finding(
+            "UNKNOWN_LANG_ADAPTER",
+            lang_id,
+            str(exc),
+            "Use an installed language toolchain supply such as 'python'",
+        )
+        return (None, err)
+
+
+def _safe_get_lang_ports(
+    lang_id: str,
+) -> tuple[object | None, object | None, object | None, Finding | None]:
+    adapter, err = _safe_get_adapter(lang_id)
+    if err is not None:
+        return (None, None, None, err)
+    test_supply, err = _safe_get_test_supply(lang_id)
+    if err is not None:
+        return (None, None, None, err)
+    toolchain_supply, err = _safe_get_toolchain_supply(lang_id)
+    if err is not None:
+        return (None, None, None, err)
+    return (adapter, test_supply, toolchain_supply, None)
 
 
 def _normalize_opt_key(key: str) -> str:
@@ -344,6 +409,11 @@ def _read_text_file(path: str) -> str:
         return handle.read()
 
 
+def _read_bytes_file(path: str) -> bytes:
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
 def _filter_py_files(files: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
     return tuple((rel, text) for rel, text in files if rel.endswith(".py"))
 
@@ -435,8 +505,7 @@ def _hash_applied_files(target_dir: str, rel_files: tuple[str, ...]) -> tuple[tu
     pairs: list[tuple[str, str]] = []
     for rel in rel_files:
         full_path = os.path.join(target_dir, rel)
-        with open(full_path, "rb") as handle:
-            pairs.append((rel, ir_core.compute_fingerprint(handle.read())))
+        pairs.append((rel, ir_core.compute_fingerprint(_read_bytes_file(full_path))))
     return tuple(sorted(pairs))
 
 
@@ -571,8 +640,21 @@ def _append_extra_ro_mount(
     )
 
 
+def _merge_supply_mounts(
+    mounts: list[ir_core.SupplyMount],
+    seen: set[str],
+    supply_mounts: tuple[ir_core.SupplyMount, ...],
+) -> None:
+    for mount in supply_mounts:
+        real = os.path.realpath(mount.source_path)
+        if real not in seen:
+            seen.add(real)
+            mounts.append(mount)
+
+
 def _build_sandbox_mounts(
     driver: object,
+    toolchain_supply: object | None,
     legacy_root: str,
     target_venv: str | None,
     python_exe: str,
@@ -580,6 +662,10 @@ def _build_sandbox_mounts(
 ) -> tuple[tuple[ir_core.SupplyMount, ...], Finding | None]:
     try:
         mounts = list(driver.resolve_runtime_mounts(legacy_root, target_venv, None))
+        seen = {os.path.realpath(m.source_path) for m in mounts}
+        if toolchain_supply is not None:
+            tc_mounts = toolchain_supply.resolve_supply_mounts(legacy_root, target_venv, None)
+            _merge_supply_mounts(mounts, seen, tc_mounts)
     except ValueError as exc:
         err = _blocking_finding(
             "SANDBOX_MOUNT_ERROR",
@@ -588,7 +674,6 @@ def _build_sandbox_mounts(
             "Pass a valid --venv directory or fix runtime mounts",
         )
         return ((), err)
-    seen = {m.source_path for m in mounts}
     for cand in _collect_python_ro_prefixes(python_exe, target_venv) + extra_ro_dirs:
         _append_extra_ro_mount(mounts, seen, cand)
     return (tuple(mounts), None)
@@ -633,9 +718,9 @@ def _replace_python_bin(
 
 
 def _prepare_zone_call(
-    adapter: object,
+    test_supply: object,
     work_dir: str,
-    test_paths: tuple[str, ...],
+    test_plan: TestDiscoveryPlan,
     spot_table: ir_core.SpotTable,
     cut_modules: tuple[str, ...],
     target_venv: str | None,
@@ -643,8 +728,8 @@ def _prepare_zone_call(
     test_runner: str,
 ) -> tuple[str, tuple[str, ...], bytes]:
     probe_nonce = secrets.token_hex(16)
-    raw_argv, raw_stdin = adapter.build_zone_pytest_invocation(
-        work_dir, test_paths, spot_table, cut_modules, probe_nonce, target_venv
+    raw_argv, raw_stdin = test_supply.build_zone_probe_invocation(
+        work_dir, test_plan, spot_table, cut_modules, probe_nonce, target_venv
     )
     py_argv = _replace_python_bin(raw_argv, python_exe, target_venv)
     wrapped_argv = _wrap_env_argv(py_argv, work_dir, python_exe)
@@ -685,7 +770,7 @@ def _run_in_sandbox_checked(
 
 def _exec_zone_manifest(
     sandbox_ctx: dict[str, object],
-    adapter: object,
+    test_supply: object,
     spot_table: ir_core.SpotTable,
     mounts: tuple[ir_core.SupplyMount, ...],
     nonce: str,
@@ -699,30 +784,31 @@ def _exec_zone_manifest(
     rc, _, _, fd3_b, extra_f = _run_in_sandbox_checked(
         sandbox_ctx["driver"], dname, str(sandbox_ctx["legacy_root"]), manifest, argv, stdin_b
     )
-    trace = adapter.parse_fd_trace(fd3_b, nonce, rc)
+    trace = test_supply.parse_fd_trace(fd3_b, nonce, rc)
     return (rc, trace, zone_chain_core.seal_chain_lock(spot_table, (trace,)), extra_f)
 
 
 def _run_zone_in_sandbox(
     sandbox_ctx: dict[str, object],
-    adapter: object,
+    test_supply: object,
+    toolchain_supply: object | None,
     spot_table: ir_core.SpotTable,
     cut_modules: tuple[str, ...],
-    test_paths: tuple[str, ...],
+    test_plan: TestDiscoveryPlan,
     extra_ro_dirs: tuple[str, ...],
 ) -> tuple[int, ProbeTrace, ir_core.ChainLock, tuple[Finding, ...]]:
     mounts, mount_err = _build_sandbox_mounts(
-        sandbox_ctx["driver"], str(sandbox_ctx["legacy_root"]),
+        sandbox_ctx["driver"], toolchain_supply, str(sandbox_ctx["legacy_root"]),
         sandbox_ctx["target_venv"], str(sandbox_ctx["python_exe"]), extra_ro_dirs,
     )
     if mount_err is not None:
-        err_trace = adapter.parse_fd_trace(b"", "", 1)
+        err_trace = test_supply.parse_fd_trace(b"", "", 1)
         return (1, err_trace, zone_chain_core.seal_chain_lock(spot_table, ()), (mount_err,))
     nonce, argv, stdin_b = _prepare_zone_call(
-        adapter, str(sandbox_ctx["work_dir"]), test_paths, spot_table, cut_modules,
+        test_supply, str(sandbox_ctx["work_dir"]), test_plan, spot_table, cut_modules,
         sandbox_ctx["target_venv"], str(sandbox_ctx["python_exe"]), str(sandbox_ctx["test_runner"]),
     )
-    return _exec_zone_manifest(sandbox_ctx, adapter, spot_table, mounts, nonce, argv, stdin_b)
+    return _exec_zone_manifest(sandbox_ctx, test_supply, spot_table, mounts, nonce, argv, stdin_b)
 
 
 def _has_test_error_markers(stdout: str, stderr: str) -> bool:
@@ -818,6 +904,7 @@ def _exec_cmd_manifest(
 
 def _run_cmd_in_sandbox(
     sandbox_ctx: dict[str, object],
+    toolchain_supply: object | None,
     test_cmd: str,
 ) -> tuple[int, tuple[Finding, ...]]:
     python_exe = str(sandbox_ctx["python_exe"])
@@ -826,6 +913,7 @@ def _run_cmd_in_sandbox(
         return (1, (cmd_err,))
     mounts, mount_err = _build_sandbox_mounts(
         sandbox_ctx["driver"],
+        toolchain_supply,
         str(sandbox_ctx["legacy_root"]),
         sandbox_ctx["target_venv"],
         python_exe,
@@ -940,21 +1028,38 @@ def _extract_live_files(
     return sorted(files)
 
 
+def _empty_baseline_test_plan(test_runner: str = "auto") -> dict[str, object]:
+    return {
+        "test_paths": [],
+        "doctest_paths": [],
+        "extra_args": [],
+        "test_runner": test_runner,
+    }
+
+
+def _recompute_baseline_fp(data: dict[str, object]) -> tuple[str | None, bool]:
+    core_obj: dict[str, object] = {}
+    for key in _BASELINE_CORE_KEYS:
+        if key not in data:
+            return (None, False)
+        core_obj[key] = data[key]
+    raw = json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return (ir_core.compute_fingerprint(raw), True)
+
+
 def _build_baseline_json(
-    lang_id: str,
-    py_file_count: int,
-    symbols: tuple[str, ...],
-    env_signal_count: int,
-    file_hashes: tuple[tuple[str, str], ...] = (),
-    hotspot_obj: dict[str, object] | None = None,
-    zone_meta: dict[str, object] | None = None,
+    lang_id: str, py_file_count: int, symbols: tuple[str, ...], env_signal_count: int,
+    file_hashes: tuple[tuple[str, str], ...] = (), hotspot_obj: dict[str, object] | None = None,
+    zone_meta: dict[str, object] | None = None, baseline_test_count: int = 0,
+    baseline_test_plan: dict[str, object] | None = None,
 ) -> str:
+    plan_obj = baseline_test_plan
+    if plan_obj is None:
+        plan_obj = _empty_baseline_test_plan()
     core_obj: dict[str, object] = {
-        "lang": lang_id,
-        "py_file_count": py_file_count,
-        "symbols": list(symbols),
-        "env_signal_count": env_signal_count,
-        "file_hashes": dict(sorted(file_hashes)),
+        "lang": lang_id, "py_file_count": py_file_count, "symbols": list(symbols),
+        "env_signal_count": env_signal_count, "file_hashes": dict(sorted(file_hashes)),
+        "baseline_test_count": baseline_test_count, "baseline_test_plan": plan_obj,
     }
     raw = json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     core_obj["baseline_fp"] = ir_core.compute_fingerprint(raw)
@@ -963,6 +1068,344 @@ def _build_baseline_json(
     if zone_meta:
         core_obj.update(zone_meta)
     return json.dumps(core_obj, indent=2, sort_keys=True) + "\n"
+
+
+def _load_verified_baseline(
+    paths: dict[str, str],
+) -> tuple[dict[str, object] | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+    bpath = os.path.join(paths["metadata_dir"], "surface_baseline.json")
+    if not os.path.isfile(bpath):
+        item = UncheckedItem(
+            item="kp0_baseline_integrity",
+            reason="metadata/surface_baseline.json missing; cannot verify baseline_fp or KP0 legacy file_hashes",
+        )
+        return (None, (item,), ())
+    try:
+        data = json.loads(_read_text_file(bpath))
+    except (ValueError, TypeError, OSError) as exc:
+        err = _blocking_finding(
+            "BASELINE_TAMPERED", bpath, f"Invalid surface_baseline.json: {exc}", "Regenerate via reharn scan"
+        )
+        return (None, (), (err,))
+    return _validate_baseline_dict(bpath, data)
+
+
+def _validate_baseline_dict(
+    bpath: str,
+    data: object,
+) -> tuple[dict[str, object] | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+    if not isinstance(data, dict):
+        err = _blocking_finding(
+            "BASELINE_TAMPERED", bpath, "surface_baseline.json root must be a JSON object", "Regenerate via reharn scan"
+        )
+        return (None, (), (err,))
+    expected_fp, complete = _recompute_baseline_fp(data)
+    if not complete or data.get("baseline_fp") != expected_fp:
+        err = _blocking_finding(
+            "BASELINE_TAMPERED", bpath, "surface_baseline.json baseline_fp mismatch or missing core fields", "Regenerate via reharn scan"
+        )
+        return (None, (), (err,))
+    file_hashes = data.get("file_hashes")
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        item = UncheckedItem(item="kp0_legacy_file_hashes", reason="surface_baseline.json missing file_hashes")
+        return (data, (item,), ())
+    return (data, (), ())
+
+
+def _check_legacy_baseline_hashes(
+    legacy_root: str,
+    baseline_data: dict[str, object] | None,
+) -> tuple[Finding, ...]:
+    if baseline_data is None:
+        return ()
+    file_hashes = baseline_data.get("file_hashes")
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        return ()
+    live_hashes, snap_err = _snapshot_legacy_hashes(legacy_root)
+    if snap_err is not None:
+        return (snap_err,)
+    if dict(live_hashes) != file_hashes:
+        err = _blocking_finding(
+            "LEGACY_ROOT_MUTATED",
+            legacy_root,
+            "legacy_root file_hashes differ from KP0 surface_baseline.json",
+            "Restore legacy_root to its exact KP0 baseline state",
+        )
+        return (err,)
+    return ()
+
+
+def _check_legacy_git_dirty(legacy_root: str) -> tuple[Finding, ...]:
+    if not os.path.exists(os.path.join(legacy_root, ".git")):
+        return ()
+    cmd = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", legacy_root, "status", "--porcelain"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_GIT_TIMEOUT_SEC, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        err = _blocking_finding(
+            "LEGACY_ROOT_DIRTY", legacy_root, f"git status check failed: {exc}", "Ensure legacy_root git repository is clean"
+        )
+        return (err,)
+    if proc.returncode != 0 or proc.stdout.strip():
+        err = _blocking_finding(
+            "LEGACY_ROOT_DIRTY", legacy_root, "legacy_root has uncommitted git changes or git error", "Clean or restore legacy_root git working tree"
+        )
+        return (err,)
+    return ()
+
+
+def _check_legacy_integrity(
+    legacy_root: str,
+    baseline_data: dict[str, object] | None,
+) -> tuple[Finding, ...]:
+    return _check_legacy_baseline_hashes(legacy_root, baseline_data) + _check_legacy_git_dirty(legacy_root)
+
+
+def _lookup_receipt_entry(
+    index_data: dict[str, object],
+    stage: str,
+    scope_id: str,
+) -> dict[str, object] | None:
+    keys = (f"{stage}_{scope_id}", f"{stage}:{scope_id}")
+    for key in keys:
+        val = index_data.get(key)
+        if isinstance(val, dict):
+            return val
+    nested = index_data.get("receipts")
+    if isinstance(nested, dict):
+        for key in keys:
+            val = nested.get(key)
+            if isinstance(val, dict):
+                return val
+    return None
+
+
+def _verify_receipt_bytes(
+    receipt_path: str,
+    entry: dict[str, object],
+) -> tuple[str | None, Finding | None]:
+    if not os.path.isfile(receipt_path):
+        err = _blocking_finding(
+            "AUDIT_RECEIPT_MISSING", receipt_path, "Audit receipt file missing", "Record audit receipt via reharn record-audit"
+        )
+        return (None, err)
+    expected_fp = entry.get("expected_fp")
+    if not isinstance(expected_fp, str) or not expected_fp:
+        err = _blocking_finding(
+            "AUDIT_RECEIPT_INVALID", receipt_path, "Receipt index entry missing expected_fp", "Re-record audit receipt via reharn record-audit"
+        )
+        return (None, err)
+    raw_bytes = _read_bytes_file(receipt_path)
+    if ir_core.compute_fingerprint(raw_bytes) != expected_fp:
+        err = _blocking_finding(
+            "AUDIT_RECEIPT_INVALID", receipt_path, "Audit receipt SHA-256 does not match index expected_fp", "Re-record audit receipt via reharn record-audit"
+        )
+        return (None, err)
+    return (raw_bytes.decode("utf-8", errors="strict"), None)
+
+
+def _find_baseline_for_receipt(paths: dict[str, str]) -> str | None:
+    meta_b = os.path.join(paths["metadata_dir"], "surface_baseline.json")
+    if os.path.isfile(meta_b):
+        return _read_text_file(meta_b)
+    base_b = os.path.join(paths["base_dir"], "surface_baseline.json")
+    if os.path.isfile(base_b):
+        return _read_text_file(base_b)
+    return None
+
+
+def _kp1c_live_targets(
+    paths: dict[str, str],
+    report: ir_core.AuditReport,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    map_path = paths["map_path"]
+    if not os.path.isfile(map_path):
+        err = _blocking_finding("AUDIT_RECEIPT_INVALID", map_path, "structure_map.md missing", "Restore structure_map.md")
+        return ((), (), err)
+    map_text = _read_text_file(map_path)
+    sources: list[tuple[str, str]] = [("structure_map.md", map_text)]
+    expected: list[tuple[str, str]] = [("structure_map.md", ir_core.compute_fingerprint(map_text.encode("utf-8")))]
+    base_text = _find_baseline_for_receipt(paths)
+    if base_text is not None:
+        sources.append(("surface_baseline.json", base_text))
+        if "surface_baseline.json" in dict(report.target_fingerprints):
+            expected.append(("surface_baseline.json", ir_core.compute_fingerprint(base_text.encode("utf-8"))))
+    return (tuple(sources), tuple(expected), None)
+
+
+def _read_kp2b_live_files(
+    paths: dict[str, str],
+    unit_id: str,
+) -> tuple[tuple[str, str, str] | None, Finding | None]:
+    map_path = paths["map_path"]
+    design_path = os.path.join(paths["units_dir"], unit_id, "design.md")
+    test_path = os.path.join(paths["units_dir"], unit_id, "test_blind.py")
+    for path, label in ((map_path, "structure_map.md"), (design_path, "design.md"), (test_path, "test_blind.py")):
+        if not os.path.isfile(path):
+            err = _blocking_finding("AUDIT_RECEIPT_INVALID", path, f"{label} missing for KP2b receipt verification", f"Ensure {label} exists")
+            return (None, err)
+    return ((_read_text_file(map_path), _read_text_file(design_path), _read_text_file(test_path)), None)
+
+
+def _kp2b_live_targets(
+    paths: dict[str, str], units: tuple[UnitContract, ...],
+    surfaces: tuple[object, ...], unit_id: str,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    loaded, err = _read_kp2b_live_files(paths, unit_id)
+    if err is not None:
+        return ((), (), err)
+    map_text, design_md, test_src = loaded
+    try:
+        ir_defs = map_core.parse_ir_definitions(map_text)
+        unit_slice = map_core.slice_unit_order(units, unit_id, ir_defs, surfaces)
+    except ValueError as exc:
+        err = _blocking_finding("AUDIT_RECEIPT_INVALID", unit_id, str(exc), "Ensure unit exists in structure_map.md")
+        return ((), (), err)
+    slice_json = json.dumps(dataclasses.asdict(unit_slice), sort_keys=True)
+    sources = (
+        ("structure_map.md", map_text), ("unit_slice.json", slice_json),
+        ("design.md", design_md), ("test_blind.py", test_src),
+    )
+    expected = (
+        ("slice_fp", unit_slice.slice_fp),
+        ("design_fp", ir_core.compute_fingerprint(design_md.encode("utf-8"))),
+        ("test_fp", ir_core.compute_fingerprint(test_src.encode("utf-8"))),
+    )
+    return (sources, expected, None)
+
+
+def _parse_and_check_receipt_header(
+    raw_text: str,
+    stage: str,
+    receipt_path: str,
+) -> tuple[ir_core.AuditReport | None, Finding | None]:
+    try:
+        report = verify_core.parse_audit_report(raw_text)
+    except ValueError as exc:
+        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Invalid AuditReport JSON: {exc}", "Re-record valid audit receipt")
+        return (None, err)
+    if report.scope != _RECEIPT_STAGE_SCOPES.get(stage):
+        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Receipt scope '{report.scope}' mismatches stage '{stage}'", "Record matching stage receipt")
+        return (None, err)
+    if report.verdict.upper() != "PASS":
+        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Receipt verdict is '{report.verdict}', expected PASS", "Pass cold audit and re-record receipt")
+        return (None, err)
+    return (report, None)
+
+
+def _verify_receipt_report_body(
+    stage: str,
+    receipt_path: str,
+    report: ir_core.AuditReport,
+    entry: dict[str, object],
+    sources: tuple[tuple[str, str], ...],
+    expected_fps: tuple[tuple[str, str], ...],
+) -> Finding | None:
+    builder_fam = str(entry.get("builder_family", ""))
+    auditor_fam = str(entry.get("auditor_family", "") or report.auditor_family)
+    env, _ = verify_core.verify_auditor_report(report, sources, expected_fps, builder_fam, auditor_fam, ())
+    if _has_blocking(env.findings):
+        msg = env.findings[0].message
+        return _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Audit receipt failed verification: {msg}", "Re-run cold audit and record-audit")
+    if stage == "kp2b":
+        fp_map = dict(expected_fps)
+        ok_seal, seal_msg = pipeline_core.verify_kp3_audit_seal(fp_map["slice_fp"], fp_map["design_fp"], fp_map["test_fp"], report)
+        if not ok_seal:
+            return _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"KP2b audit seal invalid: {seal_msg}", "Re-record valid KP2b receipt")
+    return None
+
+
+def _load_receipt_targets(
+    stage: str,
+    scope_id: str,
+    paths: dict[str, str],
+    units: tuple[UnitContract, ...],
+    surfaces: tuple[object, ...],
+    report: ir_core.AuditReport,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    if stage == "kp1c":
+        return _kp1c_live_targets(paths, report)
+    return _kp2b_live_targets(paths, units, surfaces, scope_id)
+
+
+def _read_verified_receipt_text(
+    receipt_path: str,
+    entry: dict[str, object],
+) -> tuple[str | None, Finding | None]:
+    try:
+        return _verify_receipt_bytes(receipt_path, entry)
+    except (UnicodeDecodeError, OSError) as exc:
+        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Unreadable audit receipt: {exc}", "Re-record audit receipt")
+        return (None, err)
+
+
+def _verify_single_receipt(
+    index_data: dict[str, object], paths: dict[str, str], units: tuple[UnitContract, ...],
+    surfaces: tuple[object, ...], stage: str, scope_id: str,
+) -> Finding | None:
+    entry = _lookup_receipt_entry(index_data, stage, scope_id)
+    if entry is None:
+        return _blocking_finding("AUDIT_RECEIPT_MISSING", f"{stage}:{scope_id}", f"Missing receipt index entry for {stage}:{scope_id}", "Run reharn record-audit")
+    receipt_path = os.path.join(paths["metadata_dir"], "receipts", f"{stage}_{scope_id}.json")
+    raw_text, byte_err = _read_verified_receipt_text(receipt_path, entry)
+    if byte_err is not None:
+        return byte_err
+    report, hdr_err = _parse_and_check_receipt_header(raw_text, stage, receipt_path)
+    if hdr_err is not None:
+        return hdr_err
+    sources, expected_fps, tgt_err = _load_receipt_targets(stage, scope_id, paths, units, surfaces, report)
+    if tgt_err is not None:
+        return tgt_err
+    return _verify_receipt_report_body(stage, receipt_path, report, entry, sources, expected_fps)
+
+
+def _load_receipt_index_strict(
+    paths: dict[str, str],
+) -> tuple[dict[str, object] | None, Finding | None]:
+    index_path = os.path.join(paths["metadata_dir"], "receipts", "index.json")
+    if not os.path.isfile(index_path):
+        err = _blocking_finding(
+            "AUDIT_RECEIPT_MISSING", index_path, "metadata/receipts/index.json missing", "Record KP1c/KP2b audit receipts via reharn record-audit"
+        )
+        return (None, err)
+    try:
+        data = json.loads(_read_text_file(index_path))
+    except (ValueError, TypeError, OSError) as exc:
+        err = _blocking_finding(
+            "AUDIT_RECEIPT_INVALID", index_path, f"Invalid receipts/index.json: {exc}", "Re-record audit receipts via reharn record-audit"
+        )
+        return (None, err)
+    if not isinstance(data, dict):
+        err = _blocking_finding(
+            "AUDIT_RECEIPT_INVALID", index_path, "receipts/index.json must be a JSON object", "Re-record audit receipts via reharn record-audit"
+        )
+        return (None, err)
+    return (data, None)
+
+
+def _verify_audit_receipts(
+    paths: dict[str, str],
+    opts: tuple[tuple[str, str], ...],
+    units: tuple[UnitContract, ...],
+    surfaces: tuple[object, ...],
+    required_units: tuple[UnitContract, ...],
+) -> tuple[tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+    if _opt_bool(opts, "allow_unverified_receipts"):
+        item = UncheckedItem(
+            item="audit_receipt_custody",
+            reason="explicitly bypassed via --allow-unverified-receipts",
+        )
+        return ((item,), ())
+    index_data, idx_err = _load_receipt_index_strict(paths)
+    if idx_err is not None:
+        return ((), (idx_err,))
+    findings: list[Finding] = []
+    required_pairs = [("kp1c", "map")] + [("kp2b", u.unit_id) for u in required_units]
+    for stage, scope_id in required_pairs:
+        err = _verify_single_receipt(index_data, paths, units, surfaces, stage, scope_id)
+        if err is not None:
+            findings.append(err)
+    return ((), tuple(findings))
 
 
 def _write_baseline_artifact(
@@ -1069,29 +1512,24 @@ def _default_zone_meta(spot_table: ir_core.SpotTable) -> dict[str, object]:
 
 
 def _run_repo_scan_cmd(
-    legacy_root: str,
-    paths: dict[str, str],
-    opts: tuple[tuple[str, str], ...],
-    spot_table: ir_core.SpotTable,
-    test_cmd: str,
-) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+    legacy_root: str, paths: dict[str, str], opts: tuple[tuple[str, str], ...],
+    toolchain_supply: object | None, spot_table: ir_core.SpotTable, test_cmd: str,
+) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...], int, dict[str, object]]:
     zone_meta = _default_zone_meta(spot_table)
+    empty_plan = _empty_baseline_test_plan("auto")
     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
     if sb_err is not None:
-        return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, (sb_err,))
+        return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, (sb_err,), 0, empty_plan)
     with tempfile.TemporaryDirectory() as tmp_dir:
         _copy_tree_isolated(legacy_root, tmp_dir)
-        ctx = _make_sandbox_ctx(
-            driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts),
-            paths["python_exe"], "auto", "scan", None,
-        )
-        rc, extra_f = _run_cmd_in_sandbox(ctx, test_cmd)
+        ctx = _make_sandbox_ctx(driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts), paths["python_exe"], "auto", "scan", None)
+        rc, extra_f = _run_cmd_in_sandbox(ctx, toolchain_supply, test_cmd)
     findings: list[Finding] = list(extra_f)
     if rc != 0 and not _has_pre_exec_error(extra_f):
         rc_err = _scan_rc_to_finding(rc)
         if rc_err is not None:
             findings.append(rc_err)
-    return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, tuple(findings))
+    return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, tuple(findings), 0, empty_plan)
 
 
 def _build_zone_meta(spot_table: ir_core.SpotTable, chain_lock: ir_core.ChainLock) -> tuple[dict[str, object], list[str]]:
@@ -1106,28 +1544,35 @@ def _build_zone_meta(spot_table: ir_core.SpotTable, chain_lock: ir_core.ChainLoc
     return (meta, live_files)
 
 
+def _serialize_test_plan(plan: TestDiscoveryPlan, test_runner: str) -> dict[str, object]:
+    return {
+        "test_paths": list(plan.test_paths),
+        "doctest_paths": list(plan.doctest_paths),
+        "extra_args": list(plan.extra_args),
+        "test_runner": test_runner,
+    }
+
+
 def _run_repo_scan_zone_paths(
-    legacy_root: str,
-    paths: dict[str, str],
-    opts: tuple[tuple[str, str], ...],
-    adapter: object,
-    spot_table: ir_core.SpotTable,
-    selected: tuple[str, ...],
-    test_runner: str,
-) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+    legacy_root: str, paths: dict[str, str], opts: tuple[tuple[str, str], ...],
+    test_supply: object, toolchain_supply: object | None, spot_table: ir_core.SpotTable,
+    selected: tuple[str, ...], test_runner: str,
+) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...], int, dict[str, object]]:
+    plan = TestDiscoveryPlan(test_paths=selected, doctest_paths=(), runner_hint=test_runner, config_files=(), extra_args=())
+    plan_dict = _serialize_test_plan(plan, test_runner)
     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
     if sb_err is not None:
-        return (_default_zone_meta(spot_table), (), sb_unchecked, (sb_err,))
+        return (_default_zone_meta(spot_table), (), sb_unchecked, (sb_err,), 0, plan_dict)
     with tempfile.TemporaryDirectory() as tmp_dir:
         _copy_tree_isolated(legacy_root, tmp_dir)
-        ctx = _make_sandbox_ctx(
-            driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts),
-            paths["python_exe"], test_runner, "scan", None,
-        )
-        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, adapter, spot_table, (), selected, ())
+        ctx = _make_sandbox_ctx(driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts), paths["python_exe"], test_runner, "scan", None)
+        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, spot_table, (), plan, ())
     zone_meta, live_files = _build_zone_meta(spot_table, chain_lock)
     extra_d = _zone_scan_extra_details(int(zone_meta["hit_count"]), int(zone_meta["dark_count"]), live_files)
-    return (zone_meta, extra_d, sb_unchecked, _zone_scan_findings(rc, trace, extra_f))
+    passed_count = 0
+    if _zone_run_passed(rc, trace):
+        passed_count = trace.cases_passed
+    return (zone_meta, extra_d, sb_unchecked, _zone_scan_findings(rc, trace, extra_f), passed_count, plan_dict)
 
 
 def _zone_scan_extra_details(
@@ -1162,20 +1607,21 @@ def _run_repo_scan_tests(
     legacy_root: str,
     paths: dict[str, str],
     opts: tuple[tuple[str, str], ...],
-    adapter: object,
+    test_supply: object,
+    toolchain_supply: object | None,
     spot_table: ir_core.SpotTable,
     test_runner: str,
-) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...], int, dict[str, object]]:
     if _has_opt(opts, "test_cmd"):
-        return _run_repo_scan_cmd(legacy_root, paths, opts, spot_table, _get_opt(opts, "test_cmd"))
+        return _run_repo_scan_cmd(legacy_root, paths, opts, toolchain_supply, spot_table, _get_opt(opts, "test_cmd"))
     test_paths_raw = _get_opt(opts, "test_paths")
     if not test_paths_raw:
-        return (_default_zone_meta(spot_table), (), (), ())
+        return (_default_zone_meta(spot_table), (), (), (), 0, _empty_baseline_test_plan(test_runner))
     excluded = set(_split_csv(_get_opt(opts, "exclude_tests")))
     selected = tuple(p for p in _split_csv(test_paths_raw) if p not in excluded)
     if not selected:
-        return (_default_zone_meta(spot_table), (), (), ())
-    return _run_repo_scan_zone_paths(legacy_root, paths, opts, adapter, spot_table, selected, test_runner)
+        return (_default_zone_meta(spot_table), (), (), (), 0, _empty_baseline_test_plan(test_runner))
+    return _run_repo_scan_zone_paths(legacy_root, paths, opts, test_supply, toolchain_supply, spot_table, selected, test_runner)
 
 
 def _repo_scan_details(
@@ -1202,9 +1648,10 @@ def _repo_scan_details(
 
 
 def _execute_repo_scan(
-    legacy_root: str, lang_id: str, adapter: object, test_runner: str,
+    legacy_root: str, lang_id: str, ports: tuple[object, object, object], test_runner: str,
     opts: tuple[tuple[str, str], ...], as_json: bool,
 ) -> tuple[FactEnvelope, str]:
+    adapter, test_supply, toolchain_supply = ports
     paths = _resolve_paths(legacy_root, opts)
     snapshot, snap_err = _safe_snapshot(legacy_root)
     if snap_err is not None:
@@ -1214,11 +1661,12 @@ def _execute_repo_scan(
     inv = adapter.extract_public_surface(code_files, _find_pyproject_text(snapshot.files))
     env_signals = adapter.extract_static_env(code_files, ())
     hotspot_obj, hotspot_details = _extract_static_hotspots(metrics, load_events, env_signals)
-    zone_meta, extra_details, sb_unchecked, test_f = _run_repo_scan_tests(
-        legacy_root, paths, opts, adapter, spot_table, test_runner
+    zone_meta, extra_details, sb_unchecked, test_f, base_cnt, base_plan = _run_repo_scan_tests(
+        legacy_root, paths, opts, test_supply, toolchain_supply, spot_table, test_runner
     )
     baseline_json = _build_baseline_json(
-        lang_id, len(code_files), inv.exports, len(env_signals), snapshot.file_hashes, hotspot_obj, zone_meta
+        lang_id, len(code_files), inv.exports, len(env_signals),
+        snapshot.file_hashes, hotspot_obj, zone_meta, base_cnt, base_plan,
     )
     findings = _merge_scan_findings(paths, legacy_root, baseline_json, test_f)
     details = _repo_scan_details(lang_id, len(code_files), len(env_signals), opts, hotspot_details, zone_meta, extra_details)
@@ -1249,6 +1697,18 @@ def _resolve_unit_scan_source(unit_file: str, overlay_dir: str, legacy_root: str
     return ""
 
 
+def _gate_blind_test_ast(
+    adapter: object,
+    unit: UnitContract,
+    test_source: str,
+) -> tuple[Finding, ...]:
+    return adapter.validate_blind_test_ast(
+        test_source,
+        (_file_to_module_name(unit.file),),
+        unit.allowed_env,
+    )
+
+
 def _unit_scan_details(
     unit_id: str,
     lang_id: str,
@@ -1275,24 +1735,26 @@ def _unit_scan_details(
 
 def _run_unit_scan_in_sandbox(
     legacy_root: str, paths: dict[str, str], opts: tuple[tuple[str, str], ...],
-    adapter: object, unit: UnitContract, spot_table: ir_core.SpotTable,
+    ports: tuple[object, object, object], unit: UnitContract, spot_table: ir_core.SpotTable,
     blind_path: str, test_runner: str,
 ) -> tuple[ir_core.ChainLock | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+    adapter, test_supply, toolchain_supply = ports
+    test_source = _read_text_file(blind_path)
+    ast_f = _gate_blind_test_ast(adapter, unit, test_source)
+    if _has_blocking(ast_f):
+        return (None, (), ast_f)
     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
     if sb_err is not None:
         return (None, sb_unchecked, (sb_err,))
-    blind_dir = os.path.dirname(os.path.realpath(blind_path))
     with tempfile.TemporaryDirectory() as merged_dir:
         _copy_tree_isolated(legacy_root, merged_dir)
         if os.path.isdir(paths["overlay_dir"]):
             _copy_tree_isolated(paths["overlay_dir"], merged_dir)
-        ctx = _make_sandbox_ctx(
-            driver, driver_name, legacy_root, merged_dir, _resolve_target_venv(opts),
-            paths["python_exe"], test_runner, "scan", unit.unit_id,
-        )
-        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(
-            ctx, adapter, spot_table, (_file_to_module_name(unit.file),), (blind_path,), (blind_dir,)
-        )
+        staged_path = test_supply.stage_blind_test_path(merged_dir, unit.unit_id, "test_blind.py")
+        repo_io.write_atomic_text(staged_path, test_source)
+        plan = TestDiscoveryPlan(test_paths=(staged_path,), doctest_paths=(), runner_hint=test_runner, config_files=(), extra_args=("--noconftest",))
+        ctx = _make_sandbox_ctx(driver, driver_name, legacy_root, merged_dir, _resolve_target_venv(opts), paths["python_exe"], test_runner, "scan", unit.unit_id)
+        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, spot_table, (_file_to_module_name(unit.file),), plan, ())
     return (chain_lock, sb_unchecked, _zone_blind_findings(unit.unit_id, rc, trace, extra_f))
 
 
@@ -1326,12 +1788,13 @@ def _prepare_unit_scan(
 def _execute_unit_scan(
     legacy_root: str,
     lang_id: str,
-    adapter: object,
+    ports: tuple[object, object, object],
     unit_opt: str,
     test_runner: str,
     opts: tuple[tuple[str, str], ...],
     as_json: bool,
 ) -> tuple[FactEnvelope, str]:
+    adapter = ports[0]
     paths = _resolve_paths(legacy_root, opts)
     unit, src_path, blind_path, prep_err = _prepare_unit_scan(legacy_root, paths, unit_opt)
     if prep_err is not None:
@@ -1341,7 +1804,7 @@ def _execute_unit_scan(
     env_signals = adapter.extract_static_env(code_files, ())
     _, hotspot_details = _extract_static_hotspots(metrics, load_events, env_signals)
     chain_lock, sb_unchecked, findings = _run_unit_scan_in_sandbox(
-        legacy_root, paths, opts, adapter, unit, spot_table, blind_path, test_runner
+        legacy_root, paths, opts, ports, unit, spot_table, blind_path, test_runner
     )
     if chain_lock is None:
         return _seal_and_format("scan", "local_gates.scan", (), obs_unchecked + sb_unchecked, findings, as_json)
@@ -1375,12 +1838,13 @@ def run_local_scan(
     test_runner, runner_err = _resolve_test_runner(opts, default_runner)
     if runner_err is not None:
         return _fail_receipt("scan", "local_gates.scan", runner_err, as_json)
-    adapter, adapter_err = _safe_get_adapter(lang_id)
-    if adapter_err is not None:
-        return _fail_receipt("scan", "local_gates.scan", adapter_err, as_json)
+    adapter, test_supply, toolchain_supply, port_err = _safe_get_lang_ports(lang_id)
+    if port_err is not None:
+        return _fail_receipt("scan", "local_gates.scan", port_err, as_json)
+    ports = (adapter, test_supply, toolchain_supply)
     if unit_opt:
-        return _execute_unit_scan(legacy_root, lang_id, adapter, unit_opt, test_runner, opts, as_json)
-    return _execute_repo_scan(legacy_root, lang_id, adapter, test_runner, opts, as_json)
+        return _execute_unit_scan(legacy_root, lang_id, ports, unit_opt, test_runner, opts, as_json)
+    return _execute_repo_scan(legacy_root, lang_id, ports, test_runner, opts, as_json)
 
 
 def _load_parsed_map(
@@ -1457,26 +1921,43 @@ def _select_kp3_units(
     return ((), err)
 
 
+def _stage_and_build_blind_plan(
+    test_supply: object,
+    work_dir: str,
+    unit_id: str,
+    test_source: str,
+    test_runner: str,
+) -> TestDiscoveryPlan:
+    staged_path = test_supply.stage_blind_test_path(work_dir, unit_id, "test_blind.py")
+    repo_io.write_atomic_text(staged_path, test_source)
+    return TestDiscoveryPlan(
+        test_paths=(staged_path,), doctest_paths=(), runner_hint=test_runner,
+        config_files=(), extra_args=("--noconftest",),
+    )
+
+
 def _run_blind_zone_in_dir(
-    sandbox_cfg: dict[str, object], adapter: object, unit: UnitContract,
+    sandbox_cfg: dict[str, object], ports: tuple[object, object, object], unit: UnitContract,
     spot_table: ir_core.SpotTable, work_dir: str, units_dir: str,
 ) -> tuple[tuple[Finding, ...], int, int, int, int]:
+    adapter, test_supply, toolchain_supply = ports
     blind_path = os.path.join(units_dir, unit.unit_id, "test_blind.py")
     if not os.path.isfile(blind_path):
-        err = _blocking_finding(
-            "MISSING_BLIND_SUITE", unit.unit_id, "blind test suite missing", f"Create units/{unit.unit_id}/test_blind.py"
-        )
+        err = _blocking_finding("MISSING_BLIND_SUITE", unit.unit_id, "blind test suite missing", f"Create units/{unit.unit_id}/test_blind.py")
         return ((err,), 0, 0, 0, len(spot_table.spots))
-    blind_dir = os.path.dirname(os.path.realpath(blind_path))
+    test_source = _read_text_file(blind_path)
+    ast_f = _gate_blind_test_ast(adapter, unit, test_source)
+    if _has_blocking(ast_f):
+        return (ast_f, 0, 1, 0, len(spot_table.spots))
+    plan = _stage_and_build_blind_plan(test_supply, work_dir, unit.unit_id, test_source, str(sandbox_cfg["test_runner"]))
     ctx = dict(sandbox_cfg)
     ctx["work_dir"] = work_dir
     ctx["unit_id"] = unit.unit_id
-    rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(
-        ctx, adapter, spot_table, (_file_to_module_name(unit.file),), (blind_path,), (blind_dir,)
-    )
-    findings = _zone_blind_findings(unit.unit_id, rc, trace, extra_f)
+    rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, spot_table, (_file_to_module_name(unit.file),), plan, ())
+    zone_f = zone_chain_core.verify_zero_dark_and_mocks(chain_lock, spot_table)
+    findings = _zone_blind_findings(unit.unit_id, rc, trace, extra_f) + zone_f
     hit_count = len(_compute_hit_spots(spot_table, chain_lock))
-    if _zone_run_passed(rc, trace):
+    if _zone_run_passed(rc, trace) and not _has_blocking(zone_f):
         return (findings, 1, 0, hit_count, len(chain_lock.dark_spots))
     return (findings, 0, 1, hit_count, len(chain_lock.dark_spots))
 
@@ -1525,20 +2006,21 @@ def _gate_kp1(
 
 
 def _run_kp3_unit_check(
-    adapter: object,
+    ports: tuple[object, object, object],
     unit: UnitContract,
     policy: TargetPolicy,
     legacy_root: str,
     paths: dict[str, str],
     sandbox_cfg: dict[str, object],
 ) -> tuple[tuple[Finding, ...], int, int, int, int]:
+    adapter = ports[0]
     static_f = _check_unit_static(adapter, unit, policy, paths["overlay_dir"])
     spot_table = _unit_spot_table(adapter, unit.file, paths["overlay_dir"])
     with tempfile.TemporaryDirectory() as merged_dir:
         _copy_tree_isolated(legacy_root, merged_dir)
         _copy_tree_isolated(paths["overlay_dir"], merged_dir)
         blind_f, passed, failed, hits, darks = _run_blind_zone_in_dir(
-            sandbox_cfg, adapter, unit, spot_table, merged_dir, paths["units_dir"]
+            sandbox_cfg, ports, unit, spot_table, merged_dir, paths["units_dir"]
         )
     return (static_f + blind_f, passed, failed, hits, darks)
 
@@ -1562,35 +2044,44 @@ def _kp3_details(
     )
 
 
-def _execute_kp3_units(
+def _run_pre_gate_guards(
     legacy_root: str,
-    policy: TargetPolicy,
-    selected: tuple[UnitContract, ...],
     paths: dict[str, str],
     opts: tuple[tuple[str, str], ...],
-    stripped: int,
-    test_runner: str,
-    as_json: bool,
+    units: tuple[UnitContract, ...],
+    surfaces: tuple[object, ...],
+    required_units: tuple[UnitContract, ...],
+) -> tuple[dict[str, object] | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
+    baseline_data, base_unch, base_f = _load_verified_baseline(paths)
+    legacy_f = _check_legacy_integrity(legacy_root, baseline_data)
+    rcpt_unch, rcpt_f = _verify_audit_receipts(paths, opts, units, surfaces, required_units)
+    return (baseline_data, base_unch + rcpt_unch, base_f + legacy_f + rcpt_f)
+
+
+def _execute_kp3_units(
+    legacy_root: str, parsed: tuple, selected: tuple[UnitContract, ...], paths: dict[str, str],
+    opts: tuple[tuple[str, str], ...], stripped: int, test_runner: str, as_json: bool,
 ) -> tuple[FactEnvelope, str]:
-    adapter, adapter_err = _safe_get_adapter(policy.lang or "python")
-    if adapter_err is not None:
-        return _fail_receipt("gate", "local_gates.gate.kp3", adapter_err, as_json)
+    policy, _, _, surfaces, units = parsed
+    _, pre_unch, pre_f = _run_pre_gate_guards(legacy_root, paths, opts, units, surfaces, selected)
+    adapter, test_supply, toolchain_supply, port_err = _safe_get_lang_ports(policy.lang or "python")
+    if port_err is not None:
+        return _seal_and_format("gate", "local_gates.gate.kp3", _kp3_details(selected, 0, 0, stripped, 0, 0), pre_unch, pre_f + (port_err,), as_json)
     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
     if sb_err is not None:
-        return _fail_receipt("gate", "local_gates.gate.kp3", sb_err, as_json)
+        return _seal_and_format("gate", "local_gates.gate.kp3", _kp3_details(selected, 0, 0, stripped, 0, 0), pre_unch + sb_unchecked, pre_f + (sb_err,), as_json)
     sandbox_cfg = _make_sandbox_ctx(
-        driver, driver_name, legacy_root, "", _resolve_target_venv(opts),
-        paths["python_exe"], test_runner, "kp3", None,
+        driver, driver_name, legacy_root, "", _resolve_target_venv(opts), paths["python_exe"], test_runner, "kp3", None
     )
-    findings, passed, failed, hits, darks = _collect_kp3_results(
-        adapter, selected, policy, legacy_root, paths, sandbox_cfg
+    u_f, passed, failed, hits, darks = _collect_kp3_results(
+        (adapter, test_supply, toolchain_supply), selected, policy, legacy_root, paths, sandbox_cfg
     )
     details = _kp3_details(selected, passed, failed, stripped, hits, darks)
-    return _seal_and_format("gate", "local_gates.gate.kp3", details, sb_unchecked, findings, as_json)
+    return _seal_and_format("gate", "local_gates.gate.kp3", details, pre_unch + sb_unchecked, pre_f + u_f, as_json)
 
 
 def _collect_kp3_results(
-    adapter: object,
+    ports: tuple[object, object, object],
     selected: tuple[UnitContract, ...],
     policy: TargetPolicy,
     legacy_root: str,
@@ -1604,7 +2095,7 @@ def _collect_kp3_results(
     darks = 0
     for unit in selected:
         u_f, u_p, u_fl, u_h, u_d = _run_kp3_unit_check(
-            adapter, unit, policy, legacy_root, paths, sandbox_cfg
+            ports, unit, policy, legacy_root, paths, sandbox_cfg
         )
         findings.extend(u_f)
         passed += u_p
@@ -1629,11 +2120,10 @@ def _gate_kp3(
     test_runner, runner_err = _resolve_test_runner(opts, "auto")
     if runner_err is not None:
         return _fail_receipt("gate", "local_gates.gate.kp3", runner_err, as_json)
-    policy, _, _, _, units = parsed
-    selected, sel_err = _select_kp3_units(units, _get_opt(opts, "unit"), paths["overlay_dir"])
+    selected, sel_err = _select_kp3_units(parsed[4], _get_opt(opts, "unit"), paths["overlay_dir"])
     if sel_err is not None:
         return _fail_receipt("gate", "local_gates.gate.kp3", sel_err, as_json)
-    return _execute_kp3_units(legacy_root, policy, selected, paths, opts, stripped, test_runner, as_json)
+    return _execute_kp3_units(legacy_root, parsed, selected, paths, opts, stripped, test_runner, as_json)
 
 
 def _check_kp4_surface_snaps(
@@ -1699,25 +2189,26 @@ def _kp4_snapshot_pair(
 
 
 def _run_one_kp4_unit(
-    adapter: object,
+    ports: tuple[object, object, object],
     unit: UnitContract,
     policy: TargetPolicy,
     target_root: str,
     paths: dict[str, str],
     sandbox_cfg: dict[str, object],
 ) -> tuple[tuple[Finding, ...], int, int, int, int]:
+    adapter = ports[0]
     static_f = _check_unit_static(adapter, unit, policy, target_root)
     spot_table = _unit_spot_table(adapter, unit.file, target_root)
     with tempfile.TemporaryDirectory() as unit_work_dir:
         _copy_tree_isolated(target_root, unit_work_dir)
         b_f, b_p, b_fl, b_h, b_d = _run_blind_zone_in_dir(
-            sandbox_cfg, adapter, unit, spot_table, unit_work_dir, paths["units_dir"]
+            sandbox_cfg, ports, unit, spot_table, unit_work_dir, paths["units_dir"]
         )
     return (static_f + b_f, b_p, b_fl, b_h, b_d)
 
 
 def _run_kp4_unit_checks(
-    adapter: object,
+    ports: tuple[object, object, object],
     units: tuple[UnitContract, ...],
     policy: TargetPolicy,
     target_root: str,
@@ -1733,7 +2224,7 @@ def _run_kp4_unit_checks(
         if unit.cut_scope not in _ACTIVE_SCOPES:
             continue
         u_f, b_p, b_fl, b_h, b_d = _run_one_kp4_unit(
-            adapter, unit, policy, target_root, paths, sandbox_cfg
+            ports, unit, policy, target_root, paths, sandbox_cfg
         )
         findings.extend(u_f)
         passed += b_p
@@ -1741,6 +2232,72 @@ def _run_kp4_unit_checks(
         hits += b_h
         darks += b_d
     return (tuple(findings), passed, failed, hits, darks)
+
+
+def _str_tuple_from_obj(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str))
+
+
+def _resolve_replay_runner(plan_obj: dict[str, object], fallback_runner: str) -> str:
+    runner = plan_obj.get("test_runner")
+    if isinstance(runner, str) and runner in _VALID_TEST_RUNNERS:
+        return runner
+    return fallback_runner
+
+
+def _positive_int_or_zero(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return 0
+    return value
+
+
+def _extract_replay_plan(
+    baseline_data: dict[str, object] | None,
+    fallback_runner: str,
+) -> tuple[int, TestDiscoveryPlan | None, str]:
+    if baseline_data is None:
+        return (0, None, fallback_runner)
+    count = _positive_int_or_zero(baseline_data.get("baseline_test_count"))
+    plan_obj = baseline_data.get("baseline_test_plan")
+    if count <= 0 or not isinstance(plan_obj, dict):
+        return (0, None, fallback_runner)
+    t_paths = _str_tuple_from_obj(plan_obj.get("test_paths"))
+    d_paths = _str_tuple_from_obj(plan_obj.get("doctest_paths"))
+    if not t_paths and not d_paths:
+        return (0, None, fallback_runner)
+    e_args = _str_tuple_from_obj(plan_obj.get("extra_args"))
+    runner = _resolve_replay_runner(plan_obj, fallback_runner)
+    plan = TestDiscoveryPlan(test_paths=t_paths, doctest_paths=d_paths, runner_hint=runner, config_files=(), extra_args=e_args)
+    return (count, plan, runner)
+
+
+def _replay_kp4_baseline_tests(
+    target_root: str,
+    baseline_data: dict[str, object] | None,
+    sandbox_cfg: dict[str, object],
+    ports: tuple[object, object, object],
+) -> tuple[tuple[Finding, ...], tuple[UncheckedItem, ...], tuple[tuple[str, str], ...]]:
+    fallback_runner = str(sandbox_cfg["test_runner"])
+    base_cnt, plan, runner = _extract_replay_plan(baseline_data, fallback_runner)
+    if plan is None:
+        item = UncheckedItem(item="test_count_regression", reason="No structured KP0 baseline_test_count available")
+        return ((), (item,), ())
+    _, test_supply, toolchain_supply = ports
+    with tempfile.TemporaryDirectory() as replay_dir:
+        _copy_tree_isolated(target_root, replay_dir)
+        ctx = dict(sandbox_cfg)
+        ctx["work_dir"] = replay_dir
+        ctx["test_runner"] = runner
+        ctx["unit_id"] = None
+        rc, trace, _, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, ir_core.SpotTable(spots=()), (), plan, ())
+    post_passed = 0
+    if _zone_run_passed(rc, trace):
+        post_passed = trace.cases_passed
+    reg_f = zone_chain_core.verify_test_count_preserved(base_cnt, post_passed, target_root)
+    details = (("baseline_test_count", str(base_cnt)), ("post_test_count", str(post_passed)))
+    return (extra_f + reg_f, (), details)
 
 
 def _bool_str(flag: bool) -> str:
@@ -1755,6 +2312,7 @@ def _kp4_details(
     failed: int,
     hits: int = 0,
     darks: int = 0,
+    extra: tuple[tuple[str, str], ...] = (),
 ) -> tuple[tuple[str, str], ...]:
     return (
         ("stage", "kp4"),
@@ -1765,57 +2323,55 @@ def _kp4_details(
         ("blind_failed", str(failed)),
         ("zone_hit_count", str(hits)),
         ("zone_dark_count", str(darks)),
+        *extra,
     )
 
 
 def _run_kp4_sandbox_units(
     legacy_root: str,
     target_root: str,
-    adapter: object,
+    ports: tuple[object, object, object],
     policy: TargetPolicy,
     units: tuple[UnitContract, ...],
     paths: dict[str, str],
     opts: tuple[tuple[str, str], ...],
     test_runner: str,
-) -> tuple[tuple[Finding, ...], tuple[UncheckedItem, ...], int, int, int, int]:
+    baseline_data: dict[str, object] | None,
+) -> tuple[tuple[Finding, ...], tuple[UncheckedItem, ...], int, int, int, int, tuple[tuple[str, str], ...]]:
     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
     if sb_err is not None:
-        return ((sb_err,), sb_unchecked, 0, 0, 0, 0)
+        return ((sb_err,), sb_unchecked, 0, 0, 0, 0, ())
     sandbox_cfg = _make_sandbox_ctx(
         driver, driver_name, legacy_root, "", _resolve_target_venv(opts),
         paths["python_exe"], test_runner, "kp4", None,
     )
     u_f, passed, failed, hits, darks = _run_kp4_unit_checks(
-        adapter, units, policy, target_root, paths, sandbox_cfg
+        ports, units, policy, target_root, paths, sandbox_cfg
     )
-    return (u_f, sb_unchecked, passed, failed, hits, darks)
+    rep_f, rep_unch, rep_details = _replay_kp4_baseline_tests(target_root, baseline_data, sandbox_cfg, ports)
+    return (u_f + rep_f, sb_unchecked + rep_unch, passed, failed, hits, darks, rep_details)
 
 
 def _evaluate_kp4_with_snaps(
-    legacy_root: str,
-    target_root: str,
-    preserve_ok: bool,
-    leg_snap: ir_core.RepoSnapshot,
-    tgt_snap: ir_core.RepoSnapshot,
-    parsed: tuple,
-    paths: dict[str, str],
-    opts: tuple[tuple[str, str], ...],
-    test_runner: str,
-    base_findings: list[Finding],
-    as_json: bool,
+    legacy_root: str, target_root: str, preserve_ok: bool, leg_snap: ir_core.RepoSnapshot,
+    tgt_snap: ir_core.RepoSnapshot, parsed: tuple, paths: dict[str, str],
+    opts: tuple[tuple[str, str], ...], test_runner: str, base_findings: list[Finding], as_json: bool,
 ) -> tuple[FactEnvelope, str]:
-    policy, _, _, _, units = parsed
-    adapter, adapter_err = _safe_get_adapter(policy.lang or "python")
-    if adapter_err is not None:
-        base_findings.append(adapter_err)
-        return _seal_and_format("gate", "local_gates.gate.kp4", _kp4_details(preserve_ok, 0, 0), (), tuple(base_findings), as_json)
+    policy, _, _, surfaces, units = parsed
+    active_units = tuple(u for u in units if u.cut_scope in _ACTIVE_SCOPES)
+    baseline_data, pre_unch, pre_f = _run_pre_gate_guards(legacy_root, paths, opts, units, surfaces, active_units)
+    base_findings.extend(pre_f)
+    adapter, test_supply, toolchain_supply, port_err = _safe_get_lang_ports(policy.lang or "python")
+    if port_err is not None:
+        base_findings.append(port_err)
+        return _seal_and_format("gate", "local_gates.gate.kp4", _kp4_details(preserve_ok, 0, 0), pre_unch, tuple(base_findings), as_json)
     base_findings.extend(_check_kp4_structural(adapter, leg_snap, tgt_snap, parsed))
-    u_f, sb_unchecked, passed, failed, hits, darks = _run_kp4_sandbox_units(
-        legacy_root, target_root, adapter, policy, units, paths, opts, test_runner
+    u_f, sb_unch, passed, failed, hits, darks, rep_d = _run_kp4_sandbox_units(
+        legacy_root, target_root, (adapter, test_supply, toolchain_supply), policy, units, paths, opts, test_runner, baseline_data
     )
     base_findings.extend(u_f)
-    details = _kp4_details(preserve_ok, passed, failed, hits, darks)
-    return _seal_and_format("gate", "local_gates.gate.kp4", details, sb_unchecked, tuple(base_findings), as_json)
+    details = _kp4_details(preserve_ok, passed, failed, hits, darks, rep_d)
+    return _seal_and_format("gate", "local_gates.gate.kp4", details, pre_unch + sb_unch, tuple(base_findings), as_json)
 
 
 def _evaluate_kp4_target(

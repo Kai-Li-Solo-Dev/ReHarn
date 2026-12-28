@@ -4,7 +4,7 @@ import dataclasses
 import json
 import secrets
 
-from reharn.adapters.registry import get_sandbox_driver
+from reharn.adapters import registry as adapter_registry
 from reharn.core.ir_core import (
     ChainLock,
     DispatchContext,
@@ -21,6 +21,7 @@ from reharn.core.ir_core import (
     SystemFnCall,
     SystemFnResult,
     TargetPolicy,
+    TestDiscoveryPlan,
     UnitContract,
     seal_envelope,
 )
@@ -117,6 +118,16 @@ def _build_probe_manifest(
     return dataclasses.replace(
         manifest, mounts=mounts, child_trace_fd=trace_fd, allowed_env=allowed_env
     )
+
+
+def _resolve_probe_manifest(
+    manifest: RoomManifest, legacy_root: str, policy: TargetPolicy, probe_ctx: ProbeContext
+) -> RoomManifest:
+    driver = adapter_registry.get_sandbox_driver(manifest.driver_name)
+    toolchain = adapter_registry.get_toolchain_supply(policy.lang)
+    runtime_mounts = driver.resolve_runtime_mounts(legacy_root, probe_ctx.target_venv, None)
+    supply_mounts = toolchain.resolve_supply_mounts(legacy_root, probe_ctx.target_venv, None)
+    return _build_probe_manifest(manifest, probe_ctx, runtime_mounts + supply_mounts)
 
 
 def _format_raw_test_summary(
@@ -228,22 +239,22 @@ def _exec_zone_probe(
     target_policy: TargetPolicy | None, probe_ctx: ProbeContext,
     candidate_source: str, timeout_sec: int,
 ) -> tuple[ProbeTrace, ChainLock, str]:
-    test_dest = _join_path(manifest.work_dir, probe_ctx.blind_suite.test_file)
-    write_atomic_text(test_dest, probe_ctx.blind_suite.test_source)
     policy = _effective_target_policy(target_policy)
+    test_supply = adapter_registry.get_test_supply(policy.lang)
+    test_dest = test_supply.stage_blind_test_path(manifest.work_dir, probe_ctx.unit_id, probe_ctx.blind_suite.test_file)
+    write_atomic_text(test_dest, probe_ctx.blind_suite.test_source)
     spot_table, _, _, _ = adapter.parse_and_map(((probe_ctx.unit_file, candidate_source),), (), policy)
     nonce = secrets.token_hex(16)
-    argv, stdin_bytes = adapter.build_zone_pytest_invocation(
-        probe_ctx.overlay_root, (test_dest,), spot_table, (probe_ctx.unit_module,), nonce, probe_ctx.target_venv
+    test_plan = TestDiscoveryPlan(test_paths=(test_dest,), doctest_paths=(), runner_hint="auto", config_files=(), extra_args=())
+    argv, stdin_bytes = test_supply.build_zone_probe_invocation(
+        probe_ctx.overlay_root, test_plan, spot_table, (probe_ctx.unit_module,), nonce, probe_ctx.target_venv
     )
-    driver = get_sandbox_driver(manifest.driver_name)
-    runtime_mounts = driver.resolve_runtime_mounts(legacy_root, probe_ctx.target_venv, None)
-    probe_manifest = _build_probe_manifest(manifest, probe_ctx, runtime_mounts)
+    probe_manifest = _resolve_probe_manifest(manifest, legacy_root, policy, probe_ctx)
     probe_timeout = timeout_sec
     if probe_ctx.timeout_sec > 0:
         probe_timeout = probe_ctx.timeout_sec
     rc, out_b, err_b, fd_b = run_room_probe(probe_manifest, argv, stdin_bytes, probe_timeout)
-    trace = adapter.parse_fd_trace(fd_b, nonce, rc)
+    trace = test_supply.parse_fd_trace(fd_b, nonce, rc)
     lock_data = seal_chain_lock(spot_table, (trace,))
     fb = f"exit_code={trace.exit_code} passed={trace.cases_passed} failed={trace.cases_failed}"
     return (trace, lock_data, _format_raw_test_summary(out_b, err_b, fb))
@@ -387,7 +398,7 @@ def run_room_probe(
     stdin_bytes: bytes,
     timeout_sec: int,
 ) -> tuple[int, bytes, bytes, bytes]:
-    driver = get_sandbox_driver(manifest.driver_name)
+    driver = adapter_registry.get_sandbox_driver(manifest.driver_name)
     return driver.run_in_room(manifest, argv, stdin_bytes, timeout_sec)
 
 
@@ -396,7 +407,7 @@ def run_room_publish(
     steps: tuple[tuple[str, ...], ...],
     timeout_sec: int,
 ) -> PublishResult:
-    driver = get_sandbox_driver(manifest.driver_name)
+    driver = adapter_registry.get_sandbox_driver(manifest.driver_name)
     try:
         return driver.run_publish_steps(manifest, steps, timeout_sec)
     except ValueError as exc:

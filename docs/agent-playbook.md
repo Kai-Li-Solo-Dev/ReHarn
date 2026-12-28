@@ -1,4 +1,4 @@
-# ReHarn AI Agent Playbook (v0.4.1)
+# ReHarn AI Agent Playbook (v0.5.0)
 
 > **English** | [繁體中文](agent-playbook.zh-TW.md)
 
@@ -30,7 +30,7 @@ Before scanning or dispatching any role, the Maintainer **MUST** confirm the 5-r
 - **Maintainer lives in the main conversation with the human.**
 - **Allowed**:
   - Read any repository file, `SurfaceBaseline`, `reconstruction_map.md`, `structure_map.md`, `design.md`, `test_blind.py`, `AuditReport`s, `HumanCard`s, and CLI receipts to inspect, diagnose, and explain results to the human.
-  - Run deterministic ReHarn gates, tests, and CLI commands (in **Host-Agent mode**, invoke the deterministic Python gate recipes in [`docs/maintainer.md`](maintainer.md) until CLI C1–C6 ship; do **not** run All-API `reharn scan-reconstruct` / `build-unit` without API endpoints), and report exact exit codes and findings verbatim.
+  - Run deterministic ReHarn gates, tests, and CLI commands (in **Host-Agent mode**, use the 14 CLI verbs including `reharn doctor`, `reharn scan`, `reharn packet`, `reharn record-audit`, `reharn gate kp1|kp3|kp4`, `reharn export-patch`, and `reharn report` in [`docs/maintainer.md`](maintainer.md); `gate kp3`/`kp4` enforce KP1c/KP2b audit receipt custody and `legacy_root` hash integrity by default; do **not** run All-API `reharn scan-reconstruct` / `build-unit` without API endpoints), and report exact exit codes and findings verbatim.
   - Lead the KP1a -> KP1b 3-viewpoint review with the human and author/update `structure_map.md` **only after explicit H1 human approval**.
   - Dispatch isolated zero-history roles and route bounce feedback between them.
 - **HARD FORBIDDEN (Never do another agent's job)**:

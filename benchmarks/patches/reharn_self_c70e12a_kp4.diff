@@ -1,0 +1,4273 @@
+--- a/reharn/adapters/lang/python/py_static.py
++++ b/reharn/adapters/lang/python/py_static.py
+@@ -43,18 +43,40 @@
+ _KEY_ENV_METHODS: frozenset[str] = frozenset({"get", "pop", "setdefault"})
+ _TRACE_NAMES: frozenset[str] = frozenset({"settrace", "setprofile", "monitoring"})
+ _OS_FD_NAMES: frozenset[str] = frozenset({"write", "fdopen"})
++_SYS_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset(
++    {"_getframe", "settrace", "setprofile", "monitoring", "_current_frames"}
++)
++_THREADING_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset({"settrace"})
++_INSPECT_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset({"currentframe", "stack"})
++_OS_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset(
++    {
++        "_exit",
++        "execl",
++        "execle",
++        "execlp",
++        "execlpe",
++        "execv",
++        "execve",
++        "execvp",
++        "execvpe",
++    }
++)
+ 
+ 
+ @dataclass
+ class _ModuleAliases:
+     os_aliases: set[str]
+     sys_aliases: set[str]
++    threading_aliases: set[str]
++    inspect_aliases: set[str]
+     io_aliases: set[str]
+     builtins_aliases: set[str]
+     importlib_aliases: set[str]
+     direct_env_funcs: set[str]
+     direct_env_maps: set[str]
+     direct_sys_trace: set[str]
++    direct_probe_tamper: set[str]
++    direct_getattr_funcs: set[str]
+     direct_os_fd_funcs: set[str]
+     direct_open_funcs: set[str]
+     direct_eval_funcs: dict[str, str]
+@@ -65,12 +87,16 @@
+     return _ModuleAliases(
+         os_aliases=set(),
+         sys_aliases=set(),
++        threading_aliases=set(),
++        inspect_aliases=set(),
+         io_aliases=set(),
+         builtins_aliases=set(),
+         importlib_aliases=set(),
+         direct_env_funcs=set(),
+         direct_env_maps=set(),
+         direct_sys_trace=set(),
++        direct_probe_tamper=set(),
++        direct_getattr_funcs=set(),
+         direct_os_fd_funcs=set(),
+         direct_open_funcs=set(),
+         direct_eval_funcs={},
+@@ -105,6 +131,8 @@
+     target = {
+         "os": aliases.os_aliases,
+         "sys": aliases.sys_aliases,
++        "threading": aliases.threading_aliases,
++        "inspect": aliases.inspect_aliases,
+         "io": aliases.io_aliases,
+         "builtins": aliases.builtins_aliases,
+         "importlib": aliases.importlib_aliases,
+@@ -124,6 +152,7 @@
+         _bind_module_alias(alias.name, alias.asname, aliases)
+         if alias.name == "sys.monitoring":
+             aliases.direct_sys_trace.add(alias.asname)
++            aliases.direct_probe_tamper.add(alias.asname)
+ 
+ 
+ def _record_from_os_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
+@@ -135,14 +164,27 @@
+         return
+     if name in _OS_FD_NAMES:
+         aliases.direct_os_fd_funcs.add(bound)
++        return
++    if name in _OS_PROBE_TAMPER_ATTRS:
++        aliases.direct_probe_tamper.add(bound)
+ 
+ 
+ def _record_from_builtin_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
+     if name == "open":
+         aliases.direct_open_funcs.add(bound)
+         return
++    if name == "getattr":
++        aliases.direct_getattr_funcs.add(bound)
++        return
+     if name in _FORBIDDEN_EVAL_NAMES:
+         aliases.direct_eval_funcs[bound] = name
++
++
++def _record_from_sys_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
++    if name in _TRACE_NAMES:
++        aliases.direct_sys_trace.add(bound)
++    if name in _SYS_PROBE_TAMPER_ATTRS:
++        aliases.direct_probe_tamper.add(bound)
+ 
+ 
+ def _record_from_other_alias(
+@@ -151,15 +193,19 @@
+     bound: str,
+     aliases: _ModuleAliases,
+ ) -> None:
+-    pair = (module, name)
+-    if pair == ("io", "open"):
++    if (module, name) == ("io", "open"):
+         aliases.direct_open_funcs.add(bound)
+         return
+-    if pair == ("importlib", "import_module"):
++    if (module, name) == ("importlib", "import_module"):
+         aliases.direct_eval_funcs[bound] = "import_module"
+         return
+-    if module == "sys" and name in _TRACE_NAMES:
+-        aliases.direct_sys_trace.add(bound)
++    tamper_map = {
++        "threading": _THREADING_PROBE_TAMPER_ATTRS,
++        "inspect": _INSPECT_PROBE_TAMPER_ATTRS,
++    }
++    attrs = tamper_map.get(module)
++    if attrs is not None and name in attrs:
++        aliases.direct_probe_tamper.add(bound)
+ 
+ 
+ def _dispatch_from_alias(
+@@ -173,6 +219,9 @@
+         return
+     if module == "builtins":
+         _record_from_builtin_alias(name, bound, aliases)
++        return
++    if module == "sys":
++        _record_from_sys_alias(name, bound, aliases)
+         return
+     _record_from_other_alias(module, name, bound, aliases)
+ 
+@@ -337,11 +386,29 @@
+     return max_depth
+ 
+ 
++def _leading_docstring_lines(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
++    if not fn.body:
++        return 0
++    first = fn.body[0]
++    if not isinstance(first, ast.Expr):
++        return 0
++    val = first.value
++    if not isinstance(val, ast.Constant):
++        return 0
++    if not isinstance(val.value, str):
++        return 0
++    doc_end = first.end_lineno
++    if doc_end is None:
++        doc_end = first.lineno
++    return max(0, doc_end - first.lineno + 1)
++
++
+ def _compute_lines(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+     end_line = fn.end_lineno
+     if end_line is None:
+         end_line = fn.lineno
+-    return max(1, end_line - fn.lineno + 1)
++    total = max(1, end_line - fn.lineno + 1)
++    return max(1, total - _leading_docstring_lines(fn))
+ 
+ 
+ def _is_main_guard(stmt: ast.stmt) -> bool:
+@@ -698,6 +765,99 @@
+             findings.append(_make_finding("DISALLOWED_META_BUILTIN", file_path, f"{file_path}:{node.lineno}", f"Controlled builtin '{name}' not whitelisted", "Remove or whitelist."))
+ 
+ 
++def _match_module_tamper_attr(
++    mod_name: str,
++    attr_name: str,
++    aliases: _ModuleAliases,
++) -> str | None:
++    checks = (
++        (aliases.sys_aliases, _SYS_PROBE_TAMPER_ATTRS),
++        (aliases.threading_aliases, _THREADING_PROBE_TAMPER_ATTRS),
++        (aliases.inspect_aliases, _INSPECT_PROBE_TAMPER_ATTRS),
++        (aliases.os_aliases, _OS_PROBE_TAMPER_ATTRS),
++    )
++    for mod_aliases, forbidden_attrs in checks:
++        if mod_name in mod_aliases and attr_name in forbidden_attrs:
++            return f"{mod_name}.{attr_name}"
++    return None
++
++
++def _is_sensitive_module_name(mod_name: str, aliases: _ModuleAliases) -> bool:
++    return (
++        mod_name in aliases.sys_aliases
++        or mod_name in aliases.threading_aliases
++        or mod_name in aliases.inspect_aliases
++        or mod_name in aliases.os_aliases
++    )
++
++
++def _extract_static_str(node: ast.AST) -> str | None:
++    if isinstance(node, ast.Constant) and isinstance(node.value, str):
++        return node.value
++    return None
++
++
++def _is_getattr_call(node: ast.Call, aliases: _ModuleAliases) -> bool:
++    func = node.func
++    if isinstance(func, ast.Name):
++        return func.id == "getattr" or func.id in aliases.direct_getattr_funcs
++    return _is_attr_on_aliases(func, aliases.builtins_aliases, ("getattr",))
++
++
++def _getattr_module_name(node: ast.Call, aliases: _ModuleAliases) -> str | None:
++    if not _is_getattr_call(node, aliases) or len(node.args) < 2:
++        return None
++    obj = node.args[0]
++    if isinstance(obj, ast.Name) and _is_sensitive_module_name(obj.id, aliases):
++        return obj.id
++    return None
++
++
++def _tampered_getattr_target(node: ast.Call, aliases: _ModuleAliases) -> str | None:
++    mod_name = _getattr_module_name(node, aliases)
++    if mod_name is None:
++        return None
++    attr_name = _extract_static_str(node.args[1])
++    if attr_name is None:
++        return f"{mod_name}.<dynamic>"
++    return _match_module_tamper_attr(mod_name, attr_name, aliases)
++
++
++def _probe_tamper_on_node(node: ast.expr, aliases: _ModuleAliases) -> str | None:
++    if isinstance(node, ast.Name):
++        if node.id in aliases.direct_probe_tamper:
++            return node.id
++        return None
++    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
++        return _match_module_tamper_attr(node.value.id, node.attr, aliases)
++    if isinstance(node, ast.Call):
++        return _tampered_getattr_target(node, aliases)
++    return None
++
++
++def _check_probe_tamper(
++    tree: ast.Module,
++    aliases: _ModuleAliases,
++    unit_id: str,
++    pointer_prefix: str,
++    findings: list[Finding],
++) -> None:
++    for node in ast.walk(tree):
++        if not isinstance(node, ast.expr):
++            continue
++        hit = _probe_tamper_on_node(node, aliases)
++        if hit is not None:
++            findings.append(
++                _make_finding(
++                    "FORBIDDEN_PROBE_TAMPER",
++                    unit_id,
++                    f"{pointer_prefix}:{node.lineno}",
++                    f"Probe-tampering primitive '{hit}' is forbidden",
++                    "Remove probe-tampering primitive.",
++                )
++            )
++
++
+ def _check_policy_on_file(
+     file_path: str,
+     tree: ast.Module,
+@@ -709,7 +869,9 @@
+     if target_policy.forbid_inline_branch:
+         _check_inline_branch(file_path, tree, findings)
+     _check_top_imports(file_path, tree, target_policy, whitelist, internal_roots, findings)
+-    _check_meta_builtins(file_path, tree, _collect_aliases(tree), whitelist, findings)
++    aliases = _collect_aliases(tree)
++    _check_meta_builtins(file_path, tree, aliases, whitelist, findings)
++    _check_probe_tamper(tree, aliases, file_path, file_path, findings)
+ 
+ 
+ def parse_and_map_python(
+@@ -1028,5 +1190,6 @@
+         _check_trace_tamper(node, aliases, findings)
+         if isinstance(node, ast.Call):
+             _check_blind_call(node, aliases, internal_modules, findings)
++    _check_probe_tamper(tree, aliases, "test_blind.py", "line", findings)
+     _check_blind_env_signals(tree, allowed_env, findings)
+     return tuple(findings)
+--- a/reharn/adapters/lang/python/py_toolchain.py
++++ b/reharn/adapters/lang/python/py_toolchain.py
+@@ -0,0 +1,396 @@
++from __future__ import annotations
++
++import os
++import pathlib
++import sys
++
++from reharn.core.ir_core import Finding, SupplyMount, TargetPolicy
++
++_SYSTEM_PREFIXES: tuple[str, ...] = ("/usr", "/lib", "/lib64", "/bin")
++
++_SURFACE_TEST_STEP_SCRIPT = """
++import os
++import sys
++import unittest
++
++target_root = os.path.abspath(sys.argv[1])
++tests_dir = sys.argv[2]
++if target_root not in sys.path:
++    sys.path.insert(0, target_root)
++src_dir = os.path.join(target_root, "src")
++if os.path.isdir(src_dir):
++    if src_dir in sys.path:
++        sys.path.remove(src_dir)
++    sys.path.insert(0, src_dir)
++try:
++    import pytest as _pytest_mod
++except ImportError:
++    _pytest_mod = None
++if _pytest_mod is not None:
++    sys.exit(int(_pytest_mod.main(["-q", "-p", "no:cacheprovider", tests_dir])))
++if not os.path.isdir(tests_dir):
++    sys.stderr.write(f"surface tests directory not found: {tests_dir}\\n")
++    sys.exit(1)
++try:
++    suite = unittest.defaultTestLoader.discover(start_dir=tests_dir)
++except Exception as exc:
++    sys.stderr.write(f"surface test discovery failed: {exc}\\n")
++    sys.exit(1)
++result = unittest.TextTestRunner(verbosity=1).run(suite)
++if result.testsRun == 0:
++    sys.stderr.write(f"no surface tests discovered in: {tests_dir}\\n")
++    sys.exit(1)
++if result.wasSuccessful() and result.testsRun > 0 and not result.errors and not result.failures:
++    sys.exit(0)
++sys.exit(1)
++"""
++
++_WHEEL_SMOKE_STEP_SCRIPT = """
++import importlib
++import os
++import sys
++import tempfile
++import zipfile
++
++wheel_dir = sys.argv[1]
++if not os.path.isdir(wheel_dir):
++    sys.stderr.write(f"wheelhouse directory not found: {wheel_dir}\\n")
++    sys.exit(1)
++wheels = []
++for name in os.listdir(wheel_dir):
++    full = os.path.join(wheel_dir, name)
++    if name.endswith(".whl") and os.path.isfile(full):
++        wheels.append(full)
++if not wheels:
++    sys.stderr.write(f"no wheel artifacts found in: {wheel_dir}\\n")
++    sys.exit(1)
++wheel_path = max(wheels, key=os.path.getmtime)
++with tempfile.TemporaryDirectory() as tmp_dir:
++    dest_root = os.path.realpath(tmp_dir)
++    with zipfile.ZipFile(wheel_path, "r") as zf:
++        for info in zf.infolist():
++            entry_name = info.filename
++            norm_parts = entry_name.replace("\\\\", "/").split("/")
++            if entry_name.startswith(("/", "\\\\")) or ".." in norm_parts:
++                sys.stderr.write(f"unsafe wheel entry: {entry_name}\\n")
++                sys.exit(1)
++            target_path = os.path.realpath(os.path.join(dest_root, entry_name))
++            if target_path != dest_root and not target_path.startswith(dest_root + os.sep):
++                sys.stderr.write(f"wheel path traversal: {entry_name}\\n")
++                sys.exit(1)
++        zf.extractall(dest_root)
++    modules = []
++    for entry in sorted(os.listdir(dest_root)):
++        if entry.endswith(".dist-info"):
++            tl_path = os.path.join(dest_root, entry, "top_level.txt")
++            if os.path.isfile(tl_path):
++                with open(tl_path, "r", encoding="utf-8") as fh:
++                    for line in fh:
++                        mod = line.strip().replace("/", ".").replace("\\\\", ".")
++                        if mod and not mod.startswith("#") and mod not in modules:
++                            modules.append(mod)
++    if not modules:
++        for entry in sorted(os.listdir(dest_root)):
++            if entry.endswith((".dist-info", ".data")) or entry == "__pycache__":
++                continue
++            full = os.path.join(dest_root, entry)
++            if os.path.isdir(full) and os.path.isfile(os.path.join(full, "__init__.py")):
++                modules.append(entry)
++            elif os.path.isfile(full) and entry.endswith(".py"):
++                modules.append(entry[:-3])
++    if not modules:
++        sys.stderr.write(f"no importable modules found in wheel: {wheel_path}\\n")
++        sys.exit(1)
++    sys.path.insert(0, dest_root)
++    importlib.invalidate_caches()
++    for mod in modules:
++        try:
++            importlib.import_module(mod)
++        except Exception as exc:
++            sys.stderr.write(f"smoke import failed for {mod}: {exc}\\n")
++            sys.exit(1)
++sys.exit(0)
++"""
++
++
++def _make_finding(
++    code: str,
++    severity: str,
++    pointer: str,
++    message: str,
++    suggestion: str,
++) -> Finding:
++    """Build a Finding attributed to the py_toolchain unit."""
++    return Finding(
++        code=code,
++        severity=severity,
++        unit_id="py_toolchain",
++        pointer=pointer,
++        message=message,
++        suggestion=suggestion,
++    )
++
++
++def _locate_venv_python(venv_path: str) -> str | None:
++    """Locate python or python3 inside a virtualenv bin directory."""
++    py_bin = os.path.join(venv_path, "bin", "python")
++    if os.path.exists(py_bin):
++        return py_bin
++    py3_bin = os.path.join(venv_path, "bin", "python3")
++    if os.path.exists(py3_bin):
++        return py3_bin
++    return None
++
++
++def _has_pip_binary(env_root: pathlib.Path) -> bool:
++    """Return True if bin/pip or bin/pip3 exists as a file in env_root."""
++    if (env_root / "bin" / "pip").is_file():
++        return True
++    if (env_root / "bin" / "pip3").is_file():
++        return True
++    return False
++
++
++def _has_pip_package(env_root: pathlib.Path) -> bool:
++    """Return True if a pip package is installed under env_root site-packages."""
++    patterns = (
++        "lib/python*/site-packages/pip/__init__.py",
++        "lib64/python*/site-packages/pip/__init__.py",
++    )
++    for pattern in patterns:
++        for matched in env_root.glob(pattern):
++            if matched.is_file():
++                return True
++    return False
++
++
++def _check_pip_available(env_root: pathlib.Path, pointer: str) -> Finding | None:
++    """Check via read-only filesystem inspection whether pip exists in env_root."""
++    if _has_pip_binary(env_root) or _has_pip_package(env_root):
++        return None
++    return _make_finding(
++        "DOCTOR_VENV_PIP_MISSING",
++        "WARNING",
++        pointer,
++        "pip is not available in target Python environment; KP4 wheel build will fail",
++        "recreate target venv with: uv venv --seed --python /usr/bin/python3",
++    )
++
++
++def _check_python_binary(py_path: str, env_root: pathlib.Path) -> tuple[str, tuple[Finding, ...]]:
++    """Inspect a Python executable for uv standalone paths and pip availability."""
++    real_py = os.path.realpath(py_path)
++    findings: list[Finding] = []
++    if ".local/share/uv/" in real_py.replace("\\", "/"):
++        findings.append(
++            _make_finding(
++                "DOCTOR_UV_STANDALONE_PYTHON",
++                "WARNING",
++                real_py,
++                "standalone uv CPython fails execvp inside bwrap",
++                "recreate target venv with: uv venv --seed --python /usr/bin/python3",
++            )
++        )
++    pip_finding = _check_pip_available(env_root, py_path)
++    if pip_finding is not None:
++        findings.append(pip_finding)
++    return (real_py, tuple(findings))
++
++
++def _host_home_real() -> str | None:
++    """Return the resolved host home directory, or None if unavailable."""
++    try:
++        return os.path.realpath(str(pathlib.Path.home()))
++    except RuntimeError:
++        return None
++
++
++def _exposes_protected_home(resolved: str) -> bool:
++    """Return True when resolved equals or is an ancestor of host home or /root."""
++    candidate = pathlib.Path(resolved)
++    if pathlib.Path("/root").is_relative_to(candidate):
++        return True
++    home_real = _host_home_real()
++    if home_real is not None and pathlib.Path(home_real).is_relative_to(candidate):
++        return True
++    return False
++
++
++def _has_bad_raw_path(path_str: str) -> bool:
++    """Return True when raw mount path is empty, unexpanded, or contains traversal."""
++    if not path_str.strip() or "\x00" in path_str:
++        return True
++    if path_str.startswith("~"):
++        return True
++    if path_str.rstrip("/") in ("$HOME", "${HOME}"):
++        return True
++    return ".." in pathlib.Path(path_str).parts
++
++
++def _validate_mount_source(path_str: str) -> str:
++    """Validate and resolve a read-only mount source path."""
++    if _has_bad_raw_path(path_str):
++        raise ValueError(f"invalid mount source: {path_str}")
++    resolved = os.path.realpath(path_str)
++    if _exposes_protected_home(resolved):
++        raise ValueError(f"host home root or ancestor forbidden: {path_str}")
++    return resolved
++
++
++def _is_system_path(path: pathlib.Path) -> bool:
++    """Return True if path resides under a standard system prefix."""
++    for prefix in _SYSTEM_PREFIXES:
++        if path.is_relative_to(pathlib.Path(prefix)):
++            return True
++    return False
++
++
++def _find_venv_python_symlink(venv_root: pathlib.Path) -> pathlib.Path | None:
++    """Return the first symlinked python or python3 binary in venv_root/bin."""
++    for name in ("python", "python3"):
++        candidate = venv_root / "bin" / name
++        if candidate.is_symlink():
++            return candidate
++    return None
++
++
++def _build_prefix_mount(prefix: pathlib.Path, resolved_venv: str) -> SupplyMount | None:
++    """Build a read-only runtime mount for a non-system base Python prefix."""
++    if _is_system_path(prefix):
++        return None
++    validated = _validate_mount_source(str(prefix))
++    if pathlib.Path(validated).is_relative_to(pathlib.Path(resolved_venv)):
++        return None
++    return SupplyMount(
++        kind="runtime",
++        source_path=validated,
++        target_path=validated,
++        read_only=True,
++    )
++
++
++def _resolve_venv_base_prefix_mount(resolved_venv: str) -> SupplyMount | None:
++    """Resolve a read-only runtime mount for a venv's non-system base Python."""
++    link = _find_venv_python_symlink(pathlib.Path(resolved_venv))
++    if link is None:
++        return None
++    real_py = pathlib.Path(os.path.realpath(str(link)))
++    if _is_system_path(real_py):
++        return None
++    if real_py.parent.name == "bin":
++        prefix = real_py.parent.parent
++    else:
++        prefix = real_py.parent
++    return _build_prefix_mount(prefix, resolved_venv)
++
++
++def _append_venv_mounts(mounts: list[SupplyMount], target_venv: str) -> None:
++    """Validate target_venv and append its read-only runtime mounts."""
++    resolved_venv = _validate_mount_source(target_venv)
++    mounts.append(
++        SupplyMount(
++            kind="runtime",
++            source_path=resolved_venv,
++            target_path=resolved_venv,
++            read_only=True,
++        )
++    )
++    base_mount = _resolve_venv_base_prefix_mount(resolved_venv)
++    if base_mount is not None:
++        mounts.append(base_mount)
++
++
++def _select_python_bin(target_venv: str | None) -> str:
++    """Select the Python executable path from target_venv or fallback to python3."""
++    if target_venv is not None and target_venv.strip():
++        return f"{target_venv.strip().rstrip('/')}/bin/python"
++    return "python3"
++
++
++def _resolve_wheel_out(target_root: str, wheelhouse_dir: str | None) -> str:
++    """Resolve the wheel output directory for publish gate steps."""
++    _ = target_root
++    if wheelhouse_dir is not None and wheelhouse_dir.strip():
++        return wheelhouse_dir.strip()
++    return ".reharn_wheels"
++
++
++def _build_wheel_step(
++    python_bin: str,
++    target_root: str,
++    wheelhouse_dir: str | None,
++) -> tuple[str, ...]:
++    """Construct the pip wheel build step argv."""
++    wheel_out = _resolve_wheel_out(target_root, wheelhouse_dir)
++    env_prefix = ("/usr/bin/env", "HOME=/tmp", "XDG_CACHE_HOME=/tmp", "XDG_CONFIG_HOME=/tmp")
++    pip_args = (python_bin, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation")
++    base = env_prefix + pip_args
++    if wheelhouse_dir is not None and wheelhouse_dir.strip():
++        return base + ("--no-index", "--find-links", wheel_out, "--wheel-dir", wheel_out, target_root)
++    return base + ("--wheel-dir", wheel_out, target_root)
++
++
++def check_python_toolchain(venv_path: str | None) -> tuple[str, tuple[Finding, ...]]:
++    """Verify the target Python interpreter, standalone uv path, and pip availability."""
++    if venv_path is None or not venv_path.strip():
++        return _check_python_binary(sys.executable, pathlib.Path(sys.prefix))
++    py_path = _locate_venv_python(venv_path)
++    if py_path is None:
++        finding = _make_finding(
++            "DOCTOR_VENV_MISSING",
++            "BLOCKING",
++            venv_path,
++            "target venv python executable not found",
++            "create a virtualenv with uv venv --seed --python /usr/bin/python3",
++        )
++        return ("missing", (finding,))
++    return _check_python_binary(py_path, pathlib.Path(venv_path))
++
++
++def resolve_python_supply_mounts(
++    legacy_root: str,
++    target_venv: str | None,
++    wheelhouse_dir: str | None,
++) -> tuple[SupplyMount, ...]:
++    """Declare read-only Python toolchain supply mounts for sandboxed execution."""
++    _validate_mount_source(legacy_root)
++    mounts: list[SupplyMount] = []
++    if target_venv is not None and target_venv.strip():
++        _append_venv_mounts(mounts, target_venv)
++    if wheelhouse_dir is not None and wheelhouse_dir.strip():
++        resolved_wh = _validate_mount_source(wheelhouse_dir)
++        mounts.append(
++            SupplyMount(
++                kind="wheelhouse",
++                source_path=resolved_wh,
++                target_path="/room/wheelhouse",
++                read_only=True,
++            )
++        )
++    return tuple(mounts)
++
++
++def build_python_check_steps(
++    target_root: str,
++    target_files: tuple[str, ...],
++    target_venv: str | None,
++) -> tuple[tuple[str, ...], ...]:
++    """Return compile/verify check commands for Python targets (empty; handled by py_static)."""
++    _ = (target_root, target_files, target_venv)
++    return ()
++
++
++def build_publish_gate_steps(
++    target_root: str,
++    surface_tests_dir: str,
++    wheelhouse_dir: str | None,
++    target_venv: str | None,
++    target_policy: TargetPolicy,
++) -> tuple[tuple[str, ...], ...]:
++    """Build the 3-step KP4 publish verification pipeline for Python packages."""
++    python_bin = _select_python_bin(target_venv)
++    wheel_out = _resolve_wheel_out(target_root, wheelhouse_dir)
++    surface_cmd = (python_bin, "-c", _SURFACE_TEST_STEP_SCRIPT, target_root, surface_tests_dir)
++    wheel_cmd = _build_wheel_step(python_bin, target_root, wheelhouse_dir)
++    smoke_cmd = (python_bin, "-I", "-c", _WHEEL_SMOKE_STEP_SCRIPT, wheel_out, target_policy.lang)
++    return (surface_cmd, wheel_cmd, smoke_cmd)
+--- a/reharn/adapters/lang/python/py_zone_probe.py
++++ b/reharn/adapters/lang/python/py_zone_probe.py
+@@ -1,14 +1,16 @@
+ from __future__ import annotations
+ 
++import configparser
+ import hmac
+ import json
+ import secrets
++import tomllib
+ 
+ from reharn.core.ir_core import (
+     ExecutionChain,
+     ProbeTrace,
+     SpotTable,
+-    TargetPolicy,
++    TestDiscoveryPlan,
+ )
+ 
+ _EXCLUDED_DIRS: frozenset[str] = frozenset(
+@@ -27,15 +29,22 @@
+     }
+ )
+ _EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "__init__.py"})
++_DOCTEST_EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "setup.py"})
++_PYTEST_CONFIG_NAMES: frozenset[str] = frozenset(
++    {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
++)
+ _VALID_FAULT_ORIGINS: frozenset[str] = frozenset(
+     {"none", "unit_under_test", "blind_test_bug", "environment_error"}
+ )
+ 
+-_ZONE_RUNNER_SCRIPT = """
++_ZONE_CHILD_SCRIPT = """
++import doctest
++import importlib
+ import importlib.util
+ import io
+ import json
+ import os
++import struct
+ import sys
+ import threading
+ import traceback
+@@ -76,11 +85,12 @@
+     return getattr(cls, "__module__", "")
+ 
+ 
+-def _write_fd3(payload):
++def _write_framed(pipe_fd, payload):
+     raw = json.dumps(payload, sort_keys=True).encode("utf-8")
++    frame = struct.pack(">I", len(raw)) + raw
+     sent = 0
+-    while sent < len(raw):
+-        written = os.write(3, raw[sent:])
++    while sent < len(frame):
++        written = os.write(pipe_fd, frame[sent:])
+         if written <= 0:
+             break
+         sent += written
+@@ -198,7 +208,7 @@
+     return _trace
+ 
+ 
+-def _run_with_pytest(pytest_mod, resolved_paths, current_ep, use_importlib):
++def _run_with_pytest(pytest_mod, combined_targets, extra_args, current_ep, use_importlib):
+     class _ReharnPlugin:
+         def __init__(self):
+             self.passed = 0
+@@ -232,9 +242,12 @@
+ 
+     plugin = _ReharnPlugin()
+     args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]
+-    if use_importlib:
++    for ea in extra_args:
++        if ea not in args:
++            args.append(ea)
++    if use_importlib and "--import-mode=importlib" not in args:
+         args.append("--import-mode=importlib")
+-    args = args + resolved_paths
++    args = args + combined_targets
+     rc = int(pytest_mod.main(args, plugins=[plugin]))
+     passed = plugin.passed
+     failed = plugin.failed + plugin.errors + plugin.collect_errors
+@@ -269,7 +282,59 @@
+     return "".join(chars) or "mod"
+ 
+ 
+-def _run_with_unittest(resolved_paths, abs_root, current_ep):
++def _module_name_for_path(path, abs_root):
++    try:
++        rel = os.path.relpath(os.path.abspath(path), abs_root).replace("\\\\", "/")
++    except ValueError:
++        return None
++    if rel.startswith(".."):
++        return None
++    if rel.startswith("src/"):
++        rel = rel[4:]
++    if not rel.endswith(".py"):
++        return None
++    stem = rel[:-3]
++    if stem.endswith("/__init__"):
++        stem = stem[:-9]
++    parts = [p for p in stem.split("/") if p]
++    if not parts:
++        return None
++    for part in parts:
++        if not part.isidentifier():
++            return None
++    return ".".join(parts)
++
++
++def _load_doctest_suites(suite, resolved_doctest_paths, abs_root):
++    for idx, dpath in enumerate(resolved_doctest_paths):
++        if not os.path.isfile(dpath):
++            continue
++        mod = None
++        mod_name = _module_name_for_path(dpath, abs_root)
++        if mod_name:
++            try:
++                mod = importlib.import_module(mod_name)
++            except Exception:
++                mod = None
++        if mod is None:
++            fallback_name = f"_reharn_dt_{idx}_{_safe_module_stem(dpath)}"
++            spec = importlib.util.spec_from_file_location(fallback_name, dpath)
++            if spec is not None and spec.loader is not None:
++                mod = importlib.util.module_from_spec(spec)
++                sys.modules[fallback_name] = mod
++                try:
++                    spec.loader.exec_module(mod)
++                except Exception:
++                    sys.modules.pop(fallback_name, None)
++                    mod = None
++        if mod is not None:
++            try:
++                suite.addTests(doctest.DocTestSuite(mod))
++            except ValueError:
++                pass
++
++
++def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_root, current_ep):
+     class _ReharnResult(unittest.TestResult):
+         def startTest(self, test):
+             current_ep[0] = test.id()
+@@ -322,6 +387,8 @@
+             sys.stderr.write(f"ERROR: failed to load {path}\\n{traceback.format_exc()}\\n")
+             if "collection_error" not in cats:
+                 cats.append("collection_error")
++    if "--doctest-modules" in extra_args and resolved_doctest_paths:
++        _load_doctest_suites(suite, resolved_doctest_paths, abs_root)
+     runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=_ReharnResult)
+     result = runner.run(suite)
+     has_failed_test = False
+@@ -373,9 +440,8 @@
+     return rc, passed, failed, cats, origin
+ 
+ 
+-def _main():
++def _child_main():
+     payload = {
+-        "nonce": "",
+         "exit_code": 1,
+         "cases_passed": 0,
+         "cases_failed": 0,
+@@ -394,79 +460,92 @@
+     trace_lock = threading.Lock()
+     orig_patch = None
+     orig_obj = None
++    pipe_fd = None
+     exit_code = 1
+     try:
+         cfg = json.loads(sys.stdin.read())
+-        nonce = cfg.get("probe_nonce", "")
+-        payload["nonce"] = nonce
++        pipe_fd = int(cfg["pipe_fd"])
+         test_runner = cfg.get("test_runner", "auto")
+-        if not isinstance(test_runner, str) or test_runner not in ("auto", "pytest", "unittest"):
+-            sys.stderr.write(f"invalid test_runner: {test_runner!r}\\n")
+-            rc, passed, failed, cats, origin = (
+-                2,
+-                0,
+-                0,
+-                ["invalid_test_runner"],
+-                "environment_error",
+-            )
++        abs_root = os.path.abspath(cfg["repo_root"])
++        _setup_sys_path(abs_root)
++        cut_modules = tuple(cfg.get("cut_modules", ()))
++        spot_index = _build_spot_index(cfg.get("spots", ()), abs_root)
++        orig_patch, orig_obj = _install_mock_guard(cut_modules, mock_flag)
++        resolved_test_paths = []
++        for tp in cfg.get("test_paths", ()):
++            if os.path.isabs(tp):
++                resolved_test_paths.append(tp)
++            else:
++                resolved_test_paths.append(os.path.join(abs_root, tp))
++        resolved_doctest_paths = []
++        for dp in cfg.get("doctest_paths", ()):
++            if os.path.isabs(dp):
++                resolved_doctest_paths.append(dp)
++            else:
++                resolved_doctest_paths.append(os.path.join(abs_root, dp))
++        extra_args = [
++            a for a in cfg.get("extra_args", ()) if isinstance(a, str) and a
++        ]
++        combined_targets = []
++        seen_targets = set()
++        for path in resolved_test_paths + resolved_doctest_paths:
++            if path not in seen_targets:
++                seen_targets.add(path)
++                combined_targets.append(path)
++        if not combined_targets:
++            rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
+         else:
+-            abs_root = os.path.abspath(cfg["repo_root"])
+-            _setup_sys_path(abs_root)
+-            cut_modules = tuple(cfg.get("cut_modules", ()))
+-            spot_index = _build_spot_index(cfg.get("spots", ()), abs_root)
+-            orig_patch, orig_obj = _install_mock_guard(cut_modules, mock_flag)
+-            resolved_paths = []
+-            for tp in cfg.get("test_paths", ()):
+-                if os.path.isabs(tp):
+-                    resolved_paths.append(tp)
+-                else:
+-                    resolved_paths.append(os.path.join(abs_root, tp))
+-            if not resolved_paths:
+-                rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
++            use_importlib = _has_duplicate_basenames(resolved_test_paths)
++            if use_importlib:
++                _append_test_dirs(resolved_test_paths, abs_root)
++            _pytest_mod = None
++            if test_runner in ("auto", "pytest"):
++                try:
++                    import pytest as _pytest_mod
++                except ImportError:
++                    _pytest_mod = None
++            if test_runner == "pytest" and _pytest_mod is None:
++                sys.stderr.write("pytest is not installed in target environment\\n")
++                rc, passed, failed, cats, origin = (
++                    2,
++                    0,
++                    0,
++                    ["pytest_unavailable"],
++                    "environment_error",
++                )
+             else:
+-                use_importlib = _has_duplicate_basenames(resolved_paths)
+-                if use_importlib:
+-                    _append_test_dirs(resolved_paths, abs_root)
+-                _pytest_mod = None
+-                if test_runner in ("auto", "pytest"):
+-                    try:
+-                        import pytest as _pytest_mod
+-                    except ImportError:
+-                        _pytest_mod = None
+-                if test_runner == "pytest" and _pytest_mod is None:
+-                    sys.stderr.write("pytest is not installed in target environment\\n")
+-                    rc, passed, failed, cats, origin = (
+-                        2,
+-                        0,
+-                        0,
+-                        ["pytest_unavailable"],
+-                        "environment_error",
+-                    )
+-                else:
+-                    tracer = _make_tracer(
+-                        spot_index,
+-                        abs_root,
+-                        current_ep,
+-                        hit_spots,
+-                        hit_seen,
+-                        chain_map,
+-                        chain_order,
+-                        trace_lock,
+-                    )
+-                    sys.settrace(tracer)
+-                    threading.settrace(tracer)
+-                    try:
+-                        if test_runner == "unittest" or _pytest_mod is None:
+-                            rc, passed, failed, cats, origin = _run_with_unittest(
+-                                resolved_paths, abs_root, current_ep
+-                            )
+-                        else:
+-                            rc, passed, failed, cats, origin = _run_with_pytest(
+-                                _pytest_mod, resolved_paths, current_ep, use_importlib
+-                            )
+-                    finally:
+-                        threading.settrace(None)
+-                        sys.settrace(None)
++                tracer = _make_tracer(
++                    spot_index,
++                    abs_root,
++                    current_ep,
++                    hit_spots,
++                    hit_seen,
++                    chain_map,
++                    chain_order,
++                    trace_lock,
++                )
++                sys.settrace(tracer)
++                threading.settrace(tracer)
++                try:
++                    if test_runner == "unittest" or _pytest_mod is None:
++                        rc, passed, failed, cats, origin = _run_with_unittest(
++                            resolved_test_paths,
++                            resolved_doctest_paths,
++                            extra_args,
++                            abs_root,
++                            current_ep,
++                        )
++                    else:
++                        rc, passed, failed, cats, origin = _run_with_pytest(
++                            _pytest_mod,
++                            combined_targets,
++                            extra_args,
++                            current_ep,
++                            use_importlib,
++                        )
++                finally:
++                    threading.settrace(None)
++                    sys.settrace(None)
+         exit_code = rc
+         payload["exit_code"] = rc
+         payload["cases_passed"] = passed
+@@ -493,6 +572,267 @@
+         payload["chains"] = chains
+         payload["hit_spots"] = hit_spots
+         payload["internal_mock"] = mock_flag[0]
++        if pipe_fd is not None:
++            try:
++                _write_framed(pipe_fd, payload)
++            except OSError:
++                exit_code = 1
++            finally:
++                try:
++                    os.close(pipe_fd)
++                except OSError:
++                    pass
++    sys.exit(exit_code)
++
++
++_child_main()
++"""
++
++_ZONE_SUPERVISOR_SCRIPT = """
++import json
++import os
++import struct
++import subprocess
++import sys
++import threading
++
++_MAX_FRAME_BYTES = 4 * 1024 * 1024
++_MAX_READ_BYTES = _MAX_FRAME_BYTES + 5
++_VALID_ORIGINS = frozenset(
++    {"none", "unit_under_test", "blind_test_bug", "environment_error"}
++)
++
++
++def _harden_process():
++    try:
++        import ctypes
++        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
++    except Exception:
++        pass
++
++
++def _write_fd3(payload):
++    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
++    sent = 0
++    while sent < len(raw):
++        written = os.write(3, raw[sent:])
++        if written <= 0:
++            break
++        sent += written
++
++
++def _open_internal_pipe():
++    temps = []
++    r_fd, w_fd = os.pipe()
++    while r_fd == 3 or w_fd == 3:
++        temps.append((r_fd, w_fd))
++        r_fd, w_fd = os.pipe()
++    for tr, tw in temps:
++        os.close(tr)
++        os.close(tw)
++    return r_fd, w_fd
++
++
++def _feed_stdin(stream, data):
++    try:
++        stream.write(data)
++        stream.flush()
++    except OSError:
++        pass
++    finally:
++        try:
++            stream.close()
++        except OSError:
++            pass
++
++
++def _read_child_frame(r_fd, proc):
++    buf = bytearray()
++    oversized = False
++    header_checked = False
++    try:
++        while len(buf) < _MAX_READ_BYTES:
++            to_read = min(65536, _MAX_READ_BYTES - len(buf))
++            chunk = os.read(r_fd, to_read)
++            if not chunk:
++                break
++            buf.extend(chunk)
++            if not header_checked and len(buf) >= 4:
++                header_checked = True
++                declared_len = struct.unpack(">I", bytes(buf[:4]))[0]
++                if declared_len > _MAX_FRAME_BYTES:
++                    oversized = True
++                    break
++            if len(buf) > _MAX_FRAME_BYTES + 4:
++                oversized = True
++                break
++    finally:
++        os.close(r_fd)
++    if oversized:
++        try:
++            proc.kill()
++        except OSError:
++            pass
++        proc.wait()
++        return None, None, "oversized_child_trace"
++    child_rc = proc.wait()
++    return bytes(buf), child_rc, None
++
++
++def _parse_child_frame(raw_buf):
++    if len(raw_buf) == 0:
++        return None, "missing_child_trace"
++    if len(raw_buf) < 4:
++        return None, "malformed_child_trace"
++    frame_len = struct.unpack(">I", raw_buf[:4])[0]
++    if frame_len == 0:
++        return None, "missing_child_trace"
++    if frame_len > _MAX_FRAME_BYTES:
++        return None, "oversized_child_trace"
++    if len(raw_buf) < 4 + frame_len:
++        return None, "truncated_child_trace"
++    if len(raw_buf) > 4 + frame_len:
++        return None, "multiple_child_frames"
++    try:
++        data = json.loads(raw_buf[4:].decode("utf-8"))
++    except (UnicodeDecodeError, json.JSONDecodeError):
++        return None, "malformed_child_trace"
++    if not isinstance(data, dict):
++        return None, "malformed_child_trace"
++    return data, None
++
++
++def _is_non_bool_int(val):
++    return isinstance(val, int) and not isinstance(val, bool)
++
++
++def _validate_child_trace(data, child_rc):
++    ec = data.get("exit_code")
++    passed = data.get("cases_passed")
++    failed = data.get("cases_failed")
++    origin = data.get("fault_origin")
++    chains = data.get("chains")
++    hit_spots = data.get("hit_spots")
++    cats = data.get("failure_categories")
++    internal_mock = data.get("internal_mock")
++    if not _is_non_bool_int(ec):
++        return "malformed_child_trace"
++    if not _is_non_bool_int(passed) or passed < 0:
++        return "malformed_child_trace"
++    if not _is_non_bool_int(failed) or failed < 0:
++        return "malformed_child_trace"
++    if not isinstance(origin, str) or origin not in _VALID_ORIGINS:
++        return "malformed_child_trace"
++    if not isinstance(chains, list) or not isinstance(hit_spots, list) or not isinstance(cats, list):
++        return "malformed_child_trace"
++    if not isinstance(internal_mock, bool):
++        return "malformed_child_trace"
++    if child_rc != ec:
++        return "child_exit_code_mismatch"
++    if child_rc == 0 and (failed > 0 or origin != "none"):
++        return "child_trace_inconsistent"
++    if child_rc != 0 and origin == "none":
++        return "child_trace_inconsistent"
++    return None
++
++
++def _make_error_payload(nonce, exit_code, category):
++    return {
++        "nonce": nonce,
++        "exit_code": exit_code,
++        "cases_passed": 0,
++        "cases_failed": 0,
++        "failure_categories": [category],
++        "fault_origin": "environment_error",
++        "chains": [],
++        "hit_spots": [],
++        "internal_mock": False,
++    }
++
++
++def _supervisor_main():
++    _harden_process()
++    nonce = ""
++    exit_code = 1
++    payload = _make_error_payload("", 1, "environment_error")
++    try:
++        cfg = json.loads(sys.stdin.read())
++        nonce = cfg.get("probe_nonce", "")
++        payload = _make_error_payload(nonce, 1, "environment_error")
++        test_runner = cfg.get("test_runner", "auto")
++        if not isinstance(test_runner, str) or test_runner not in ("auto", "pytest", "unittest"):
++            sys.stderr.write(f"invalid test_runner: {test_runner!r}\\n")
++            exit_code = 2
++            payload = _make_error_payload(nonce, 2, "invalid_test_runner")
++        else:
++            r_fd, w_fd = _open_internal_pipe()
++            child_cfg = {
++                "repo_root": cfg["repo_root"],
++                "test_paths": cfg.get("test_paths", []),
++                "doctest_paths": cfg.get("doctest_paths", []),
++                "extra_args": cfg.get("extra_args", []),
++                "test_runner": test_runner,
++                "spots": cfg.get("spots", []),
++                "cut_modules": cfg.get("cut_modules", []),
++                "pipe_fd": w_fd,
++            }
++            child_stdin = json.dumps(child_cfg, sort_keys=True).encode("utf-8")
++            child_env = {}
++            for k, v in os.environ.items():
++                if nonce and (nonce in v or nonce in k):
++                    continue
++                if k in ("PROBE_NONCE", "REHARN_PROBE_NONCE"):
++                    continue
++                child_env[k] = v
++            try:
++                proc = subprocess.Popen(
++                    [sys.executable, "-I", "-B", "-c", _CHILD_SCRIPT],
++                    stdin=subprocess.PIPE,
++                    env=child_env,
++                    close_fds=True,
++                    pass_fds=(w_fd,),
++                )
++            except Exception:
++                os.close(r_fd)
++                os.close(w_fd)
++                raise
++            os.close(w_fd)
++            writer = threading.Thread(
++                target=_feed_stdin, args=(proc.stdin, child_stdin), daemon=True
++            )
++            writer.start()
++            raw_buf, child_rc, read_err = _read_child_frame(r_fd, proc)
++            writer.join(timeout=2.0)
++            if read_err is not None:
++                exit_code = 1
++                payload = _make_error_payload(nonce, 1, read_err)
++            else:
++                data, parse_err = _parse_child_frame(raw_buf)
++                if parse_err is not None:
++                    exit_code = 1
++                    payload = _make_error_payload(nonce, 1, parse_err)
++                else:
++                    val_err = _validate_child_trace(data, child_rc)
++                    if val_err is not None:
++                        exit_code = 1
++                        payload = _make_error_payload(nonce, 1, val_err)
++                    else:
++                        exit_code = data["exit_code"]
++                        payload = {
++                            "nonce": nonce,
++                            "exit_code": data["exit_code"],
++                            "cases_passed": data["cases_passed"],
++                            "cases_failed": data["cases_failed"],
++                            "failure_categories": data["failure_categories"],
++                            "fault_origin": data["fault_origin"],
++                            "chains": data["chains"],
++                            "hit_spots": data["hit_spots"],
++                            "internal_mock": data["internal_mock"],
++                        }
++    except Exception:
++        exit_code = 1
++        payload = _make_error_payload(nonce, 1, "environment_error")
++    finally:
+         try:
+             _write_fd3(payload)
+         except OSError:
+@@ -500,111 +840,7 @@
+     sys.exit(exit_code)
+ 
+ 
+-_main()
+-"""
+-
+-_SURFACE_TEST_STEP_SCRIPT = """
+-import os
+-import sys
+-import unittest
+-
+-target_root = os.path.abspath(sys.argv[1])
+-tests_dir = sys.argv[2]
+-if target_root not in sys.path:
+-    sys.path.insert(0, target_root)
+-src_dir = os.path.join(target_root, "src")
+-if os.path.isdir(src_dir):
+-    if src_dir in sys.path:
+-        sys.path.remove(src_dir)
+-    sys.path.insert(0, src_dir)
+-try:
+-    import pytest as _pytest_mod
+-except ImportError:
+-    _pytest_mod = None
+-if _pytest_mod is not None:
+-    sys.exit(int(_pytest_mod.main(["-q", "-p", "no:cacheprovider", tests_dir])))
+-if not os.path.isdir(tests_dir):
+-    sys.stderr.write(f"surface tests directory not found: {tests_dir}\\n")
+-    sys.exit(1)
+-try:
+-    suite = unittest.defaultTestLoader.discover(start_dir=tests_dir)
+-except Exception as exc:
+-    sys.stderr.write(f"surface test discovery failed: {exc}\\n")
+-    sys.exit(1)
+-result = unittest.TextTestRunner(verbosity=1).run(suite)
+-if result.testsRun == 0:
+-    sys.stderr.write(f"no surface tests discovered in: {tests_dir}\\n")
+-    sys.exit(1)
+-if result.wasSuccessful() and result.testsRun > 0 and not result.errors and not result.failures:
+-    sys.exit(0)
+-sys.exit(1)
+-"""
+-
+-_WHEEL_SMOKE_STEP_SCRIPT = """
+-import importlib
+-import os
+-import sys
+-import tempfile
+-import zipfile
+-
+-wheel_dir = sys.argv[1]
+-if not os.path.isdir(wheel_dir):
+-    sys.stderr.write(f"wheelhouse directory not found: {wheel_dir}\\n")
+-    sys.exit(1)
+-wheels = []
+-for name in os.listdir(wheel_dir):
+-    full = os.path.join(wheel_dir, name)
+-    if name.endswith(".whl") and os.path.isfile(full):
+-        wheels.append(full)
+-if not wheels:
+-    sys.stderr.write(f"no wheel artifacts found in: {wheel_dir}\\n")
+-    sys.exit(1)
+-wheel_path = max(wheels, key=os.path.getmtime)
+-with tempfile.TemporaryDirectory() as tmp_dir:
+-    dest_root = os.path.realpath(tmp_dir)
+-    with zipfile.ZipFile(wheel_path, "r") as zf:
+-        for info in zf.infolist():
+-            entry_name = info.filename
+-            norm_parts = entry_name.replace("\\\\", "/").split("/")
+-            if entry_name.startswith(("/", "\\\\")) or ".." in norm_parts:
+-                sys.stderr.write(f"unsafe wheel entry: {entry_name}\\n")
+-                sys.exit(1)
+-            target_path = os.path.realpath(os.path.join(dest_root, entry_name))
+-            if target_path != dest_root and not target_path.startswith(dest_root + os.sep):
+-                sys.stderr.write(f"wheel path traversal: {entry_name}\\n")
+-                sys.exit(1)
+-        zf.extractall(dest_root)
+-    modules = []
+-    for entry in sorted(os.listdir(dest_root)):
+-        if entry.endswith(".dist-info"):
+-            tl_path = os.path.join(dest_root, entry, "top_level.txt")
+-            if os.path.isfile(tl_path):
+-                with open(tl_path, "r", encoding="utf-8") as fh:
+-                    for line in fh:
+-                        mod = line.strip().replace("/", ".").replace("\\\\", ".")
+-                        if mod and not mod.startswith("#") and mod not in modules:
+-                            modules.append(mod)
+-    if not modules:
+-        for entry in sorted(os.listdir(dest_root)):
+-            if entry.endswith((".dist-info", ".data")) or entry == "__pycache__":
+-                continue
+-            full = os.path.join(dest_root, entry)
+-            if os.path.isdir(full) and os.path.isfile(os.path.join(full, "__init__.py")):
+-                modules.append(entry)
+-            elif os.path.isfile(full) and entry.endswith(".py"):
+-                modules.append(entry[:-3])
+-    if not modules:
+-        sys.stderr.write(f"no importable modules found in wheel: {wheel_path}\\n")
+-        sys.exit(1)
+-    sys.path.insert(0, dest_root)
+-    importlib.invalidate_caches()
+-    for mod in modules:
+-        try:
+-            importlib.import_module(mod)
+-        except Exception as exc:
+-            sys.stderr.write(f"smoke import failed for {mod}: {exc}\\n")
+-            sys.exit(1)
+-sys.exit(0)
++_supervisor_main()
+ """
+ 
+ 
+@@ -623,7 +859,7 @@
+     return name.startswith("test_") or name.endswith("_test.py")
+ 
+ 
+-def discover_legacy_tests(repo_files: tuple[str, ...]) -> tuple[str, ...]:
++def _collect_test_paths(repo_files: tuple[str, ...]) -> tuple[str, ...]:
+     matched: set[str] = set()
+     for path in repo_files:
+         parts = path.replace("\\", "/").split("/")
+@@ -634,6 +870,188 @@
+     return tuple(sorted(matched))
+ 
+ 
++def _is_pytest_config_path(path: str) -> bool:
++    parts = path.replace("\\", "/").split("/")
++    if _has_excluded_dir(parts):
++        return False
++    return parts[-1] in _PYTEST_CONFIG_NAMES
++
++
++def _collect_config_files(
++    repo_files: tuple[str, ...],
++    config_texts: tuple[tuple[str, str], ...],
++) -> tuple[str, ...]:
++    matched: set[str] = set()
++    for path in repo_files:
++        if _is_pytest_config_path(path):
++            matched.add(path)
++    for cfg_path, _cfg_text in config_texts:
++        if _is_pytest_config_path(cfg_path):
++            matched.add(cfg_path)
++    return tuple(sorted(matched))
++
++
++def _tokens_have_doctest(raw_value: object) -> bool:
++    if isinstance(raw_value, str):
++        return "--doctest-modules" in raw_value.split()
++    if isinstance(raw_value, list):
++        for item in raw_value:
++            if isinstance(item, str) and "--doctest-modules" in item.split():
++                return True
++    return False
++
++
++def _pyproject_has_doctest(cfg_text: str) -> bool:
++    try:
++        data = tomllib.loads(cfg_text)
++    except tomllib.TOMLDecodeError:
++        return False
++    tool = data.get("tool")
++    if not isinstance(tool, dict):
++        return False
++    pytest_cfg = tool.get("pytest")
++    if not isinstance(pytest_cfg, dict):
++        return False
++    ini_opts = pytest_cfg.get("ini_options")
++    if not isinstance(ini_opts, dict):
++        return False
++    return _tokens_have_doctest(ini_opts.get("addopts"))
++
++
++def _ini_has_doctest(cfg_text: str, sections: tuple[str, ...]) -> bool:
++    parser = configparser.ConfigParser(interpolation=None)
++    try:
++        parser.read_string(cfg_text)
++    except configparser.Error:
++        return False
++    for section in sections:
++        if parser.has_option(section, "addopts"):
++            if _tokens_have_doctest(parser.get(section, "addopts")):
++                return True
++    return False
++
++
++def _config_has_doctest(cfg_path: str, cfg_text: str) -> bool:
++    parts = cfg_path.replace("\\", "/").split("/")
++    if _has_excluded_dir(parts):
++        return False
++    name = parts[-1]
++    if name == "pyproject.toml":
++        return _pyproject_has_doctest(cfg_text)
++    if name == "pytest.ini":
++        return _ini_has_doctest(cfg_text, ("pytest",))
++    if name in ("setup.cfg", "tox.ini"):
++        return _ini_has_doctest(cfg_text, ("tool:pytest", "pytest"))
++    return False
++
++
++def _has_doctest_modules(config_texts: tuple[tuple[str, str], ...]) -> bool:
++    for cfg_path, cfg_text in config_texts:
++        if _config_has_doctest(cfg_path, cfg_text):
++            return True
++    return False
++
++
++def _is_doctest_candidate(path: str, test_set: set[str]) -> bool:
++    if path in test_set:
++        return False
++    parts = path.replace("\\", "/").split("/")
++    if _has_excluded_dir(parts):
++        return False
++    name = parts[-1]
++    if not name.endswith(".py") or name in _DOCTEST_EXCLUDED_NAMES:
++        return False
++    return True
++
++
++def _collect_doctest_paths(
++    repo_files: tuple[str, ...],
++    test_paths: tuple[str, ...],
++) -> tuple[str, ...]:
++    test_set = set(test_paths)
++    matched: set[str] = set()
++    for path in repo_files:
++        if _is_doctest_candidate(path, test_set):
++            matched.add(path)
++    return tuple(sorted(matched))
++
++
++def discover_test_plan(
++    repo_files: tuple[str, ...],
++    config_texts: tuple[tuple[str, str], ...] = (),
++) -> TestDiscoveryPlan:
++    test_paths = _collect_test_paths(repo_files)
++    config_files = _collect_config_files(repo_files, config_texts)
++    if _has_doctest_modules(config_texts):
++        extra_args: tuple[str, ...] = ("--doctest-modules",)
++        doctest_paths = _collect_doctest_paths(repo_files, test_paths)
++    else:
++        extra_args = ()
++        doctest_paths = ()
++    return TestDiscoveryPlan(
++        test_paths=test_paths,
++        doctest_paths=doctest_paths,
++        runner_hint="auto",
++        config_files=config_files,
++        extra_args=extra_args,
++    )
++
++
++def _validate_work_dir(work_dir: str) -> str:
++    if not work_dir or not work_dir.strip() or "\x00" in work_dir:
++        raise ValueError("work_dir must be a non-empty path without NUL")
++    norm = work_dir.replace("\\", "/")
++    stripped = norm.rstrip("/")
++    if not stripped:
++        return "/"
++    return stripped
++
++
++def _is_unit_id_char(ch: str) -> bool:
++    if "a" <= ch <= "z" or "A" <= ch <= "Z" or "0" <= ch <= "9":
++        return True
++    return ch in "_.-"
++
++
++def _has_invalid_unit_chars(unit_id: str) -> bool:
++    for ch in unit_id:
++        if not _is_unit_id_char(ch):
++            return True
++    return False
++
++
++def _validate_unit_id(unit_id: str) -> str:
++    if not unit_id or unit_id == "." or ".." in unit_id:
++        raise ValueError(f"invalid unit_id: {unit_id!r}")
++    if _has_invalid_unit_chars(unit_id):
++        raise ValueError(f"invalid unit_id: {unit_id!r}")
++    return unit_id
++
++
++def _validate_test_basename(base: str, test_file: str) -> str:
++    if not base or base in (".", "..") or not base.endswith(".py"):
++        raise ValueError(f"invalid test_file basename: {test_file!r}")
++    return base
++
++
++def _extract_safe_test_basename(test_file: str) -> str:
++    if not test_file or not test_file.strip() or "\x00" in test_file:
++        raise ValueError("test_file must be a non-empty path without NUL")
++    parts = test_file.replace("\\", "/").split("/")
++    if ".." in parts:
++        raise ValueError(f"path traversal in test_file: {test_file!r}")
++    return _validate_test_basename(parts[-1], test_file)
++
++
++def stage_blind_test_path(work_dir: str, unit_id: str, test_file: str) -> str:
++    clean_work = _validate_work_dir(work_dir)
++    clean_unit = _validate_unit_id(unit_id)
++    base = _extract_safe_test_basename(test_file)
++    if clean_work == "/":
++        return f"/.reharn_blind/{clean_unit}/{base}"
++    return f"{clean_work}/.reharn_blind/{clean_unit}/{base}"
++
++
+ def _select_python_bin(target_venv: str | None) -> str:
+     if target_venv is not None and target_venv.strip():
+         return f"{target_venv.strip().rstrip('/')}/bin/python"
+@@ -646,9 +1064,14 @@
+     return probe_nonce
+ 
+ 
+-def build_zone_pytest_invocation(
++def _render_supervisor_script() -> str:
++    child_lit = json.dumps(_ZONE_CHILD_SCRIPT)
++    return f"_CHILD_SCRIPT = {child_lit}\n{_ZONE_SUPERVISOR_SCRIPT}"
++
++
++def build_zone_probe_invocation(
+     repo_root: str,
+-    test_paths: tuple[str, ...],
++    test_plan: TestDiscoveryPlan,
+     spot_table: SpotTable,
+     cut_modules: tuple[str, ...],
+     probe_nonce: str,
+@@ -659,13 +1082,16 @@
+     spots = [[sid, fpath, line, sym] for sid, fpath, line, sym in spot_table.spots]
+     payload = {
+         "repo_root": repo_root,
+-        "test_paths": list(test_paths),
++        "test_paths": list(test_plan.test_paths),
++        "doctest_paths": list(test_plan.doctest_paths),
++        "extra_args": list(test_plan.extra_args),
++        "test_runner": test_plan.runner_hint,
+         "spots": spots,
+         "cut_modules": list(cut_modules),
+         "probe_nonce": nonce,
+     }
+     stdin_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
+-    argv = (python_bin, "-I", "-B", "-c", _ZONE_RUNNER_SCRIPT)
++    argv = (python_bin, "-I", "-B", "-c", _render_supervisor_script())
+     return (argv, stdin_bytes)
+ 
+ 
+@@ -795,42 +1221,3 @@
+     if verified_nonce is None:
+         return _env_error_trace(expected_nonce, exit_code, "nonce_mismatch")
+     return _build_verified_trace(verified_nonce, data, exit_code)
+-
+-
+-def _resolve_wheel_out(target_root: str, wheelhouse_dir: str | None) -> str:
+-    if wheelhouse_dir is not None and wheelhouse_dir.strip():
+-        return wheelhouse_dir.strip()
+-    return ".reharn_wheels"
+-
+-
+-def _build_wheel_step(
+-    python_bin: str,
+-    target_root: str,
+-    wheelhouse_dir: str | None,
+-) -> tuple[str, ...]:
+-    wheel_out = _resolve_wheel_out(target_root, wheelhouse_dir)
+-    if wheelhouse_dir is not None and wheelhouse_dir.strip():
+-        return (
+-            python_bin, "-m", "pip", "wheel", "--no-deps",
+-            "--no-build-isolation", "--no-index", "--find-links", wheel_out,
+-            "--wheel-dir", wheel_out, target_root,
+-        )
+-    return (
+-        python_bin, "-m", "pip", "wheel", "--no-deps",
+-        "--no-build-isolation", "--wheel-dir", wheel_out, target_root,
+-    )
+-
+-
+-def build_publish_gate_steps(
+-    target_root: str,
+-    surface_tests_dir: str,
+-    wheelhouse_dir: str | None,
+-    target_venv: str | None,
+-    target_policy: TargetPolicy,
+-) -> tuple[tuple[str, ...], ...]:
+-    python_bin = _select_python_bin(target_venv)
+-    wheel_out = _resolve_wheel_out(target_root, wheelhouse_dir)
+-    surface_cmd = (python_bin, "-c", _SURFACE_TEST_STEP_SCRIPT, target_root, surface_tests_dir)
+-    wheel_cmd = _build_wheel_step(python_bin, target_root, wheelhouse_dir)
+-    smoke_cmd = (python_bin, "-I", "-c", _WHEEL_SMOKE_STEP_SCRIPT, wheel_out, target_policy.lang)
+-    return (surface_cmd, wheel_cmd, smoke_cmd)
+--- a/reharn/adapters/registry.py
++++ b/reharn/adapters/registry.py
+@@ -1,13 +1,17 @@
+ from __future__ import annotations
+ 
+-from reharn.adapters.lang.python import py_static, py_zone_probe
++from reharn.adapters.lang.python import py_static, py_toolchain, py_zone_probe
+ from reharn.adapters.sandbox import mount_builder, room_driver
+ from reharn.core.ports_core import (
+     LanguageAdapter,
+     SandboxDriver,
++    TestSupply,
++    ToolchainSupply,
+     resolve_plugin_id,
+     validate_language_adapter,
+     validate_sandbox_driver,
++    validate_test_supply,
++    validate_toolchain_supply,
+ )
+ 
+ _LANG_OPS: tuple[str, ...] = (
+@@ -19,9 +23,19 @@
+     "validate_signatures",
+     "extract_static_env",
+     "validate_blind_test_ast",
+-    "discover_legacy_tests",
+-    "build_zone_pytest_invocation",
++)
++
++_TEST_SUPPLY_OPS: tuple[str, ...] = (
++    "discover_test_plan",
++    "stage_blind_test_path",
++    "build_zone_probe_invocation",
+     "parse_fd_trace",
++)
++
++_TOOLCHAIN_SUPPLY_OPS: tuple[str, ...] = (
++    "check_toolchain",
++    "resolve_supply_mounts",
++    "build_check_steps",
+     "build_publish_steps",
+ )
+ 
+@@ -35,6 +49,7 @@
+ 
+ 
+ def list_installed_languages() -> tuple[str, ...]:
++    """Return installed language adapter identifiers."""
+     return ("python",)
+ 
+ 
+@@ -48,14 +63,11 @@
+         validate_signatures=py_static.validate_python_signatures,
+         extract_static_env=py_static.extract_static_env_signals,
+         validate_blind_test_ast=py_static.validate_blind_test_ast,
+-        discover_legacy_tests=py_zone_probe.discover_legacy_tests,
+-        build_zone_pytest_invocation=py_zone_probe.build_zone_pytest_invocation,
+-        parse_fd_trace=py_zone_probe.parse_verified_fd_trace,
+-        build_publish_steps=py_zone_probe.build_publish_gate_steps,
+     )
+ 
+ 
+ def get_language_adapter(lang: str) -> LanguageAdapter:
++    """Resolve and validate the language adapter for the given language."""
+     ok, resolved = resolve_plugin_id(lang, list_installed_languages(), "language")
+     if not ok:
+         raise ValueError(f"unsupported language adapter: {lang}")
+@@ -65,7 +77,50 @@
+     return _build_python_adapter()
+ 
+ 
++def _build_python_test_supply() -> TestSupply:
++    return TestSupply(
++        discover_test_plan=py_zone_probe.discover_test_plan,
++        stage_blind_test_path=py_zone_probe.stage_blind_test_path,
++        build_zone_probe_invocation=py_zone_probe.build_zone_probe_invocation,
++        parse_fd_trace=py_zone_probe.parse_verified_fd_trace,
++    )
++
++
++def get_test_supply(lang: str) -> TestSupply:
++    """Resolve and validate the test supply port for the given language."""
++    ok, resolved = resolve_plugin_id(lang, list_installed_languages(), "language")
++    if not ok:
++        raise ValueError(f"unsupported test supply: {lang}")
++    findings = validate_test_supply(resolved, _TEST_SUPPLY_OPS)
++    if findings:
++        raise ValueError(f"invalid test supply {resolved}: {findings[0].message}")
++    return _build_python_test_supply()
++
++
++def _build_python_toolchain_supply() -> ToolchainSupply:
++    return ToolchainSupply(
++        check_toolchain=py_toolchain.check_python_toolchain,
++        resolve_supply_mounts=py_toolchain.resolve_python_supply_mounts,
++        build_check_steps=py_toolchain.build_python_check_steps,
++        build_publish_steps=py_toolchain.build_publish_gate_steps,
++    )
++
++
++def get_toolchain_supply(lang: str) -> ToolchainSupply:
++    """Resolve and validate the toolchain supply port for the given language."""
++    ok, resolved = resolve_plugin_id(lang, list_installed_languages(), "language")
++    if not ok:
++        raise ValueError(f"unsupported toolchain supply: {lang}")
++    findings = validate_toolchain_supply(resolved, _TOOLCHAIN_SUPPLY_OPS)
++    if findings:
++        raise ValueError(
++            f"invalid toolchain supply {resolved}: {findings[0].message}"
++        )
++    return _build_python_toolchain_supply()
++
++
+ def list_installed_room_drivers() -> tuple[str, ...]:
++    """Return installed sandbox room driver identifiers."""
+     return ("bwrap", "seatbelt", "clean_dir")
+ 
+ 
+@@ -80,6 +135,7 @@
+ 
+ 
+ def get_sandbox_driver(driver_name: str) -> SandboxDriver:
++    """Resolve and validate the sandbox driver for the given driver name."""
+     ok, resolved = resolve_plugin_id(
+         driver_name,
+         list_installed_room_drivers(),
+--- a/reharn/core/ir_core.py
++++ b/reharn/core/ir_core.py
+@@ -154,6 +154,16 @@
+     live_files: tuple[str, ...]
+     baseline_fp: str
+     unchecked_scope: tuple[UncheckedItem, ...] = ()
++    baseline_test_count: int = 0
++
++
++@dataclasses.dataclass(frozen=True)
++class TestDiscoveryPlan:
++    test_paths: tuple[str, ...]
++    doctest_paths: tuple[str, ...]
++    runner_hint: str
++    config_files: tuple[str, ...]
++    extra_args: tuple[str, ...] = ()
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -495,6 +505,7 @@
+     PublicSurfaceInventory,
+     PublicSurfaceDiff,
+     SurfaceBaseline,
++    TestDiscoveryPlan,
+     UnitContract,
+     SignatureIR,
+     UnitSlice,
+@@ -590,6 +601,46 @@
+     return tuple(errors)
+ 
+ 
++def _check_surface_baseline_test_count(record: SurfaceBaseline) -> tuple[str, ...]:
++    val = record.baseline_test_count
++    if isinstance(val, bool) or not isinstance(val, int):
++        return ("invalid_field_type:SurfaceBaseline.baseline_test_count:expected_int",)
++    if val < 0:
++        return ("invalid_field_value:SurfaceBaseline.baseline_test_count:expected_non_negative",)
++    return ()
++
++
++def _check_surface_baseline(record: SurfaceBaseline) -> tuple[str, ...]:
++    errors = list(_check_surface_baseline_unchecked(record))
++    errors.extend(_check_surface_baseline_test_count(record))
++    return tuple(errors)
++
++
++def _check_str_tuple_field(field_path: str, value: object) -> tuple[str, ...]:
++    if not isinstance(value, tuple):
++        return (f"invalid_field_type:{field_path}:expected_tuple",)
++    errors: list[str] = []
++    for idx, item in enumerate(value):
++        if not isinstance(item, str):
++            errors.append(f"invalid_item_type:{field_path}[{idx}]:expected_str")
++    return tuple(errors)
++
++
++def _check_test_discovery_plan(record: TestDiscoveryPlan) -> tuple[str, ...]:
++    errors: list[str] = []
++    if not isinstance(record.runner_hint, str):
++        errors.append("invalid_field_type:TestDiscoveryPlan.runner_hint:expected_str")
++    fields = (
++        ("TestDiscoveryPlan.test_paths", record.test_paths),
++        ("TestDiscoveryPlan.doctest_paths", record.doctest_paths),
++        ("TestDiscoveryPlan.config_files", record.config_files),
++        ("TestDiscoveryPlan.extra_args", record.extra_args),
++    )
++    for field_path, value in fields:
++        errors.extend(_check_str_tuple_field(field_path, value))
++    return tuple(errors)
++
++
+ def _check_tuple_items(path: str, items: tuple[object, ...]) -> tuple[str, ...]:
+     errors: list[str] = []
+     for idx, item in enumerate(items):
+@@ -655,5 +706,7 @@
+         return (f"unregistered_ir_type:{type(record).__name__}",)
+     errors = list(_check_dataclass_fields(type(record).__name__, record))
+     if isinstance(record, SurfaceBaseline):
+-        errors.extend(_check_surface_baseline_unchecked(record))
++        errors.extend(_check_surface_baseline(record))
++    if isinstance(record, TestDiscoveryPlan):
++        errors.extend(_check_test_discovery_plan(record))
+     return tuple(errors)
+--- a/reharn/core/pipeline_core.py
++++ b/reharn/core/pipeline_core.py
+@@ -26,12 +26,14 @@
+     ("report", "Render Markdown or JSON summary of KP0-KP4 receipts", False),
+     ("doctor", "Run pre-flight host, sandbox, venv, and git checks", False),
+     ("init", "Generate host-only reharn.toml template", False),
++    ("record-audit", "Verify and register a Host-Agent KP1c/KP2b/KP4 audit receipt", False),
+ )
+ 
+ _HELP_TOKENS: tuple[str, ...] = ("--help", "-h", "help")
+ BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)
+ _SCAN_GATE_COMMANDS: tuple[str, ...] = ("scan", "gate")
+ _SCAN_GATE_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unsandboxed",)
++_GATE_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unverified-receipts",)
+ _SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner",)
+ _PORCELAIN_COMMANDS: tuple[str, ...] = (
+     "scan-reconstruct",
+@@ -61,6 +63,16 @@
+     "--mode",
+ )
+ VALID_FLAGS: tuple[str, ...] = _PORCELAIN_VALUE_FLAGS + _PLUMBING_VALUE_FLAGS
++_RECORD_AUDIT_VALUE_FLAGS: tuple[str, ...] = (
++    "--stage",
++    "--report",
++    "--legacy-repo",
++    "--unit",
++    "--run-dir",
++    "--map",
++    "--builder-family",
++    "--auditor-family",
++)
+ _REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]] = {
+     "scan-reconstruct": ("--legacy-repo",),
+     "approve-audit-map": ("--legacy-repo",),
+@@ -75,6 +87,7 @@
+     "report": ("--legacy-repo",),
+     "doctor": (),
+     "init": (),
++    "record-audit": ("--stage", "--report", "--legacy-repo"),
+ }
+ _PACKET_UNIT_ROLES: tuple[str, ...] = ("kp2a", "kp2b", "kp3")
+ _ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
+@@ -83,6 +96,7 @@
+     ("scan", "--test-runner"): ("auto", "pytest", "unittest"),
+     ("packet", "--role"): ("kp1a", "kp1c", "kp2a", "kp2b", "kp3", "kp4"),
+     ("init", "--mode"): ("api", "host_agent"),
++    ("record-audit", "--stage"): ("kp1c", "kp2b", "kp4"),
+ }
+ REQUIRED_STAGE_GATES: dict[str, tuple[str, ...]] = {
+     "KP0": ("zone_legacy",),
+@@ -169,6 +183,8 @@
+ 
+ 
+ def _allowed_boolean_flags(cmd: str) -> tuple[str, ...]:
++    if cmd == "gate":
++        return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _GATE_ONLY_BOOLEAN_FLAGS
+     if cmd in _SCAN_GATE_COMMANDS:
+         return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS
+     return BOOLEAN_FLAGS
+@@ -177,6 +193,8 @@
+ def _allowed_value_flags(cmd: str) -> tuple[str, ...]:
+     if cmd in _PORCELAIN_COMMANDS:
+         return _PORCELAIN_VALUE_FLAGS
++    if cmd == "record-audit":
++        return _RECORD_AUDIT_VALUE_FLAGS
+     if cmd in _SCAN_GATE_COMMANDS:
+         return VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS
+     return VALID_FLAGS
+@@ -226,8 +244,10 @@
+     return (flags, tuple(findings))
+ 
+ 
+-def _needs_packet_unit(cmd: str, flags: dict[str, str]) -> bool:
++def _needs_conditional_unit(cmd: str, flags: dict[str, str]) -> bool:
+     if cmd == "packet" and flags.get("--role") in _PACKET_UNIT_ROLES:
++        return True
++    if cmd == "record-audit" and flags.get("--stage") == "kp2b":
+         return True
+     return False
+ 
+@@ -237,7 +257,7 @@
+     for flag in _REQUIRED_FLAGS_BY_CMD.get(cmd, ()):
+         if flag not in flags:
+             findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", flag, f"{flag} required"))
+-    if _needs_packet_unit(cmd, flags) and "--unit" not in flags:
++    if _needs_conditional_unit(cmd, flags) and "--unit" not in flags:
+         findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--unit", "--unit required"))
+     return tuple(findings)
+ 
+--- a/reharn/core/ports_core.py
++++ b/reharn/core/ports_core.py
+@@ -14,9 +14,19 @@
+     "validate_signatures",
+     "extract_static_env",
+     "validate_blind_test_ast",
+-    "discover_legacy_tests",
+-    "build_zone_pytest_invocation",
++)
++
++TEST_SUPPLY_REQUIRED_OPS: tuple[str, ...] = (
++    "discover_test_plan",
++    "stage_blind_test_path",
++    "build_zone_probe_invocation",
+     "parse_fd_trace",
++)
++
++TOOLCHAIN_SUPPLY_REQUIRED_OPS: tuple[str, ...] = (
++    "check_toolchain",
++    "resolve_supply_mounts",
++    "build_check_steps",
+     "build_publish_steps",
+ )
+ 
+@@ -39,9 +49,21 @@
+     validate_signatures: Callable[..., object]
+     extract_static_env: Callable[..., object]
+     validate_blind_test_ast: Callable[..., object]
+-    discover_legacy_tests: Callable[..., object]
+-    build_zone_pytest_invocation: Callable[..., object]
++
++
++@dataclass(frozen=True)
++class TestSupply:
++    discover_test_plan: Callable[..., object]
++    stage_blind_test_path: Callable[..., object]
++    build_zone_probe_invocation: Callable[..., object]
+     parse_fd_trace: Callable[..., object]
++
++
++@dataclass(frozen=True)
++class ToolchainSupply:
++    check_toolchain: Callable[..., object]
++    resolve_supply_mounts: Callable[..., object]
++    build_check_steps: Callable[..., object]
+     build_publish_steps: Callable[..., object]
+ 
+ 
+@@ -119,6 +141,30 @@
+     )
+ 
+ 
++def validate_test_supply(
++    lang: str,
++    exported_ops: tuple[str, ...],
++) -> tuple[Finding, ...]:
++    return _validate_port_ops(
++        kind="test_supply",
++        plugin_id=lang,
++        required_ops=TEST_SUPPLY_REQUIRED_OPS,
++        exported_ops=exported_ops,
++    )
++
++
++def validate_toolchain_supply(
++    lang: str,
++    exported_ops: tuple[str, ...],
++) -> tuple[Finding, ...]:
++    return _validate_port_ops(
++        kind="toolchain_supply",
++        plugin_id=lang,
++        required_ops=TOOLCHAIN_SUPPLY_REQUIRED_OPS,
++        exported_ops=exported_ops,
++    )
++
++
+ def validate_sandbox_driver(
+     driver_name: str,
+     exported_ops: tuple[str, ...],
+--- a/reharn/core/zone_chain_core.py
++++ b/reharn/core/zone_chain_core.py
+@@ -16,14 +16,19 @@
+ )
+ 
+ 
+-def _make_finding(code: str, pointer: str, message: str) -> Finding:
++def _make_finding(
++    code: str,
++    pointer: str,
++    message: str,
++    suggestion: str = "Ensure 0 DARK spots and 0 MOCK_CUT on reconstructed backbone.",
++) -> Finding:
+     return Finding(
+         code=code,
+         severity="BLOCKING",
+         unit_id="zone_chain_core",
+         pointer=pointer,
+         message=message,
+-        suggestion="Ensure 0 DARK spots and 0 MOCK_CUT on reconstructed backbone.",
++        suggestion=suggestion,
+     )
+ 
+ 
+@@ -156,6 +161,24 @@
+     return tuple(findings)
+ 
+ 
++def verify_test_count_preserved(
++    baseline_passed: int,
++    post_passed: int,
++    pointer: str,
++) -> tuple[Finding, ...]:
++    if baseline_passed <= 0:
++        return ()
++    if post_passed >= baseline_passed:
++        return ()
++    finding = _make_finding(
++        "TEST_COUNT_REGRESSION",
++        pointer,
++        f"Passed test count regressed from {baseline_passed} to {post_passed}.",
++        "Restore missing or failing tests so post_passed >= baseline_passed.",
++    )
++    return (finding,)
++
++
+ def _is_clean_trace(trace: ProbeTrace) -> bool:
+     return trace.exit_code == 0 and trace.cases_failed == 0 and not trace.internal_mock
+ 
+--- a/reharn/units/cli.py
++++ b/reharn/units/cli.py
+@@ -159,6 +159,8 @@
+         return host_ops.run_host_doctor(raw_opts)
+     if verb == "init":
+         return host_ops.run_host_init(raw_opts)
++    if verb == "record-audit":
++        return host_ops.run_record_audit(_opt_either(opts, "--stage", "stage"), legacy, raw_opts)
+     return None
+ 
+ 
+--- a/reharn/units/host_ops.py
++++ b/reharn/units/host_ops.py
+@@ -2,27 +2,46 @@
+ 
+ import json
+ import os
++import pathlib
+ import subprocess
+ 
+-from reharn.adapters.registry import get_sandbox_driver
++from reharn.adapters.registry import get_sandbox_driver, get_toolchain_supply
+ from reharn.core.ir_core import (
+     BLOCKING_SEVERITIES,
++    AuditReport,
+     FactEnvelope,
+     Finding,
++    compute_fingerprint,
+     seal_envelope,
+ )
+-from reharn.core.map_core import parse_structure_map
+-from reharn.core.pipeline_core import format_cli_receipt, resolve_workspace_layout
++from reharn.core.map_core import (
++    parse_ir_definitions,
++    parse_structure_map,
++    slice_unit_order,
++)
++from reharn.core.pipeline_core import (
++    format_cli_receipt,
++    resolve_workspace_layout,
++    verify_kp3_audit_seal,
++)
+ from reharn.core.role_contract_core import build_role_packet_contract
++from reharn.core.verify_core import parse_audit_report, verify_auditor_report
+ from reharn.units.repo_io import read_repo_file_bounded, write_atomic_text
+ from reharn.units.trust_store_io import resolve_trust_root
+ 
+ _UNIT_ID = "host_ops"
+ _TRUST_TIER = "HOST_PLUMBING"
+ _VALID_INIT_MODES = ("host_agent", "api")
++_VALID_AUDIT_STAGES = ("kp1c", "kp2b", "kp4")
++_STAGE_TO_SCOPE = {
++    "kp1c": "KP1c_map",
++    "kp2b": "KP2b_unit",
++    "kp4": "KP4_patch_security",
++}
+ _FORBIDDEN_UNIT_TOKENS = ("/", "\\", "..", "\x00")
+ _MAX_MAP_READ_BYTES = 4 * 1024 * 1024
+ _MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024
++_MAX_AUDIT_READ_BYTES = 4 * 1024 * 1024
+ _KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")
+ _DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")
+ _REPO_ARTIFACT_KEYS = (
+@@ -117,6 +136,13 @@
+         if key.lstrip("-") == target:
+             return value
+     return None
++
++
++def _opt_str(opts: tuple[tuple[str, str], ...], name: str) -> str:
++    val = _opt_get(opts, name)
++    if val is None:
++        return ""
++    return val.strip()
+ 
+ 
+ def _opt_bool(opts: tuple[tuple[str, str], ...], name: str) -> bool:
+@@ -422,40 +448,20 @@
+     return ("missing", [finding])
+ 
+ 
+-def _locate_venv_python(venv_path: str) -> str | None:
+-    primary = os.path.join(venv_path, "bin", "python")
+-    if os.path.exists(primary):
+-        return primary
+-    fallback = os.path.join(venv_path, "bin", "python3")
+-    if os.path.exists(fallback):
+-        return fallback
+-    return None
+-
+-
+ def _check_target_venv(venv_path: str) -> tuple[str, list[Finding]]:
+-    py_path = _locate_venv_python(venv_path)
+-    if py_path is None:
++    try:
++        tc = get_toolchain_supply("python")
++        venv_status, tc_findings = tc.check_toolchain(venv_path)
++    except Exception as exc:
+         finding = _make_finding(
+-            "DOCTOR_VENV_MISSING",
++            "DOCTOR_TOOLCHAIN_UNAVAILABLE",
+             "BLOCKING",
+             venv_path,
+-            "target venv python executable not found",
+-            "create a virtualenv with uv venv --python /usr/bin/python3",
++            str(exc),
++            "ensure python ToolchainSupply is available and venv path is valid",
+         )
+         return ("missing", [finding])
+-    real_py = os.path.realpath(py_path)
+-    findings: list[Finding] = []
+-    if ".local/share/uv/" in real_py.replace("\\", "/"):
+-        findings.append(
+-            _make_finding(
+-                "DOCTOR_UV_STANDALONE_PYTHON",
+-                "WARNING",
+-                real_py,
+-                "standalone uv CPython fails execvp inside bwrap",
+-                "recreate target venv with: uv venv --python /usr/bin/python3",
+-            )
+-        )
+-    return (real_py, findings)
++    return (venv_status, list(tc_findings))
+ 
+ 
+ def _nearest_existing_dir(path: str) -> str:
+@@ -601,3 +607,312 @@
+     env = seal_envelope("host_ops.init", _TRUST_TIER, ("host_ops.init",), (), findings)
+     receipt = format_cli_receipt("init", ok, summary, details, findings, as_json)
+     return (env, receipt)
++
++
++def _read_utf8_bounded(path: str, max_bytes: int) -> str | None:
++    if not path:
++        return None
++    target = pathlib.Path(path)
++    try:
++        if not target.is_file() or target.stat().st_size > max_bytes:
++            return None
++        return target.read_text(encoding="utf-8")
++    except (OSError, UnicodeDecodeError):
++        return None
++
++
++def _fail_record_audit(
++    as_json: bool,
++    findings: tuple[Finding, ...],
++    summary: str,
++) -> tuple[FactEnvelope, str]:
++    env = seal_envelope("host_ops.record-audit", _TRUST_TIER, ("host_ops.record-audit",), (), findings)
++    receipt = format_cli_receipt("record-audit", False, summary, (), findings, as_json)
++    return (env, receipt)
++
++
++def _resolve_audit_base_dir(
++    legacy_root: str,
++    unit_id: str | None,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[str, str]:
++    run_dir = _opt_get(opts, "run-dir")
++    if run_dir is not None:
++        base_dir = run_dir
++    else:
++        trust_root, repo_id = resolve_trust_root(legacy_root)
++        layout = dict(resolve_workspace_layout(trust_root, repo_id, unit_id))
++        base_dir = layout["repo_dir"]
++    map_path = _opt_get(opts, "map")
++    if map_path is None:
++        map_path = os.path.join(base_dir, "structure_map.md")
++    return (base_dir, map_path)
++
++
++def _find_baseline_text(base_dir: str) -> str | None:
++    meta_base = os.path.join(base_dir, "metadata", "surface_baseline.json")
++    if os.path.isfile(meta_base):
++        return _read_utf8_bounded(meta_base, _MAX_AUDIT_READ_BYTES)
++    return _read_utf8_bounded(os.path.join(base_dir, "surface_baseline.json"), _MAX_AUDIT_READ_BYTES)
++
++
++def _load_kp1c_targets(
++    base_dir: str,
++    map_path: str,
++    report: AuditReport,
++) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    map_text = _read_utf8_bounded(map_path, _MAX_AUDIT_READ_BYTES)
++    if map_text is None:
++        err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", map_path, "structure_map.md missing or unreadable", "ensure structure_map.md exists before recording KP1c audit")
++        return ((), (), err)
++    sources: list[tuple[str, str]] = [("structure_map.md", map_text)]
++    expected: list[tuple[str, str]] = [("structure_map.md", compute_fingerprint(map_text.encode("utf-8")))]
++    baseline_text = _find_baseline_text(base_dir)
++    if baseline_text is not None:
++        sources.append(("surface_baseline.json", baseline_text))
++        if "surface_baseline.json" in dict(report.target_fingerprints):
++            expected.append(("surface_baseline.json", compute_fingerprint(baseline_text.encode("utf-8"))))
++    return (tuple(sources), tuple(expected), None)
++
++
++def _read_kp2b_files(
++    base_dir: str,
++    map_path: str,
++    unit_id: str,
++) -> tuple[tuple[str, str, str] | None, Finding | None]:
++    design_path = os.path.join(base_dir, "units", unit_id, "design.md")
++    test_path = os.path.join(base_dir, "units", unit_id, "test_blind.py")
++    targets = ((map_path, "structure_map.md"), (design_path, "design.md"), (test_path, "test_blind.py"))
++    texts: list[str] = []
++    for path, label in targets:
++        content = _read_utf8_bounded(path, _MAX_AUDIT_READ_BYTES)
++        if content is None:
++            err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", path, f"{label} missing or unreadable", f"ensure {label} exists before recording KP2b audit")
++            return (None, err)
++        texts.append(content)
++    return ((texts[0], texts[1], texts[2]), None)
++
++
++def _load_kp2b_targets(
++    base_dir: str,
++    map_path: str,
++    unit_id: str,
++) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    loaded, err = _read_kp2b_files(base_dir, map_path, unit_id)
++    if err is not None:
++        return ((), (), err)
++    map_text, design_md, test_src = loaded
++    try:
++        _tp, _tier, _cut, surfaces, units = parse_structure_map(map_text)
++        unit_slice = slice_unit_order(units, unit_id, parse_ir_definitions(map_text), surfaces)
++    except ValueError as exc:
++        map_err = _make_finding("RECORD_AUDIT_MAP_ERROR", "BLOCKING", map_path, str(exc), "fix structure_map.md or --unit before recording KP2b audit")
++        return ((), (), map_err)
++    sources = (("structure_map.md", map_text), ("design.md", design_md), ("test_blind.py", test_src))
++    expected = (
++        ("slice_fp", unit_slice.slice_fp),
++        ("design_fp", compute_fingerprint(design_md.encode("utf-8"))),
++        ("test_fp", compute_fingerprint(test_src.encode("utf-8"))),
++    )
++    return (sources, expected, None)
++
++
++def _load_kp4_targets(
++    base_dir: str,
++    map_path: str,
++) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    map_text = _read_utf8_bounded(map_path, _MAX_AUDIT_READ_BYTES)
++    if map_text is None:
++        err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", map_path, "structure_map.md missing or unreadable", "ensure structure_map.md exists before recording KP4 audit")
++        return ((), (), err)
++    diff_path = os.path.join(base_dir, "metadata", "kp4.diff")
++    diff_text = _read_utf8_bounded(diff_path, _MAX_AUDIT_READ_BYTES)
++    if diff_text is None:
++        err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", diff_path, "metadata/kp4.diff missing or unreadable", "run export-patch before recording KP4 audit")
++        return ((), (), err)
++    sources = (("structure_map.md", map_text), ("kp4.diff", diff_text))
++    expected = (
++        ("structure_map.md", compute_fingerprint(map_text.encode("utf-8"))),
++        ("kp4.diff", compute_fingerprint(diff_text.encode("utf-8"))),
++    )
++    return (sources, expected, None)
++
++
++def _load_stage_targets(
++    stage: str,
++    base_dir: str,
++    map_path: str,
++    unit_id: str | None,
++    report: AuditReport,
++) -> tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    if stage == "kp1c":
++        sources, expected, err = _load_kp1c_targets(base_dir, map_path, report)
++        return ("map", sources, expected, err)
++    if stage == "kp4":
++        sources, expected, err = _load_kp4_targets(base_dir, map_path)
++        return ("kp4", sources, expected, err)
++    if unit_id is None:
++        err = _make_finding("RECORD_AUDIT_MISSING_UNIT", "BLOCKING", "kp2b", "--unit is required for kp2b", "pass --unit <unit_id> when recording KP2b audit")
++        return ("", (), (), err)
++    sources, expected, err = _load_kp2b_targets(base_dir, map_path, unit_id)
++    return (unit_id, sources, expected, err)
++
++
++def _verify_audit_stage(
++    stage: str,
++    report: AuditReport,
++    sources: tuple[tuple[str, str], ...],
++    expected_fps: tuple[tuple[str, str], ...],
++    builder_family: str,
++    auditor_family: str,
++) -> tuple[Finding, ...]:
++    env, _decided = verify_auditor_report(report, sources, expected_fps, builder_family, auditor_family, ())
++    findings = list(env.findings)
++    if stage == "kp2b":
++        fp_map = dict(expected_fps)
++        ok_seal, seal_msg = verify_kp3_audit_seal(fp_map.get("slice_fp", ""), fp_map.get("design_fp", ""), fp_map.get("test_fp", ""), report)
++        if not ok_seal:
++            findings.append(_make_finding("RECORD_AUDIT_SEAL_INVALID", "BLOCKING", "kp2b", seal_msg, "ensure KP2b audit receipt seals slice_fp, design_fp, and test_fp with PASS"))
++    if report.verdict.upper() != "PASS" and not _is_blocking(findings):
++        findings.append(_make_finding("RECORD_AUDIT_VERDICT_FAIL", "BLOCKING", report.scope, f"audit verdict is {report.verdict}", "fix audit findings and re-run cold audit"))
++    return tuple(findings)
++
++
++def _load_receipt_index(index_path: str) -> dict[str, object]:
++    raw = _read_utf8_bounded(index_path, _MAX_AUDIT_READ_BYTES)
++    if raw is None or not raw.strip():
++        return {}
++    try:
++        data = json.loads(raw)
++    except ValueError:
++        return {}
++    if not isinstance(data, dict):
++        return {}
++    return dict(data)
++
++
++def _build_receipt_index_entry(
++    stage: str,
++    scope_id: str,
++    receipt_file: str,
++    expected_fp: str,
++    report: AuditReport,
++    builder_family: str,
++    auditor_family: str,
++) -> dict[str, object]:
++    return {
++        "auditor_family": auditor_family,
++        "builder_family": builder_family,
++        "expected_fp": expected_fp,
++        "receipt_file": receipt_file,
++        "scope": report.scope,
++        "scope_id": scope_id,
++        "stage": stage,
++        "target_fingerprints": [[k, v] for k, v in report.target_fingerprints],
++    }
++
++
++def _write_verified_receipt(
++    base_dir: str,
++    stage: str,
++    scope_id: str,
++    raw_report: str,
++    report: AuditReport,
++    builder_family: str,
++    auditor_family: str,
++) -> tuple[str, str, str]:
++    receipts_dir = os.path.join(base_dir, "metadata", "receipts")
++    receipt_file = f"{stage}_{scope_id}.json"
++    receipt_path = os.path.join(receipts_dir, receipt_file)
++    index_path = os.path.join(receipts_dir, "index.json")
++    expected_fp = compute_fingerprint(raw_report.encode("utf-8"))
++    write_atomic_text(receipt_path, raw_report)
++    index = _load_receipt_index(index_path)
++    index[f"{stage}:{scope_id}"] = _build_receipt_index_entry(
++        stage, scope_id, receipt_file, expected_fp, report, builder_family, auditor_family
++    )
++    write_atomic_text(index_path, json.dumps(index, indent=2, sort_keys=True) + "\n")
++    return (receipt_path, index_path, expected_fp)
++
++
++def _normalize_audit_stage(stage: str, opts: tuple[tuple[str, str], ...]) -> tuple[str, Finding | None]:
++    norm = stage.strip().lower()
++    if not norm:
++        norm = _opt_str(opts, "stage").lower()
++    if norm not in _VALID_AUDIT_STAGES:
++        err = _make_finding("RECORD_AUDIT_INVALID_STAGE", "BLOCKING", norm, f"unsupported record-audit stage: {norm}", "use --stage kp1c, kp2b, or kp4")
++        return ("", err)
++    return (norm, None)
++
++
++def _load_and_parse_report(
++    norm_stage: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[str, AuditReport | None, Finding | None]:
++    report_path = _opt_str(opts, "report")
++    raw_report = _read_utf8_bounded(report_path, _MAX_AUDIT_READ_BYTES)
++    if raw_report is None:
++        err = _make_finding("RECORD_AUDIT_REPORT_MISSING", "BLOCKING", report_path, "audit report missing or unreadable", "pass a valid UTF-8 JSON file to --report")
++        return ("", None, err)
++    try:
++        report = parse_audit_report(raw_report)
++    except ValueError as exc:
++        err = _make_finding("RECORD_AUDIT_PARSE_ERROR", "BLOCKING", report_path, str(exc), "ensure --report contains a valid AuditReport JSON object")
++        return ("", None, err)
++    if report.scope != _STAGE_TO_SCOPE[norm_stage]:
++        err = _make_finding("RECORD_AUDIT_SCOPE_MISMATCH", "BLOCKING", report.scope, f"report scope {report.scope} does not match stage {norm_stage}", "align --stage and AuditReport.scope")
++        return ("", None, err)
++    return (raw_report, report, None)
++
++
++def _resolve_audit_targets(
++    norm_stage: str,
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++    report: AuditReport,
++) -> tuple[str, str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    unit_id = _opt_get(opts, "unit")
++    if unit_id is not None:
++        bad = _validate_unit_id(unit_id)
++        if bad is not None:
++            return ("", "", (), (), bad)
++    try:
++        base_dir, map_path = _resolve_audit_base_dir(legacy_root, unit_id, opts)
++    except ValueError as exc:
++        err = _make_finding("RECORD_AUDIT_LAYOUT_ERROR", "BLOCKING", legacy_root, str(exc), "verify legacy_root, --run-dir, and --unit paths are valid")
++        return ("", "", (), (), err)
++    scope_id, sources, expected_fps, err = _load_stage_targets(norm_stage, base_dir, map_path, unit_id, report)
++    return (base_dir, scope_id, sources, expected_fps, err)
++
++
++def _resolve_families(opts: tuple[tuple[str, str], ...], report: AuditReport) -> tuple[str, str]:
++    builder_family = _opt_str(opts, "builder-family")
++    auditor_family = _opt_str(opts, "auditor-family")
++    if not auditor_family:
++        auditor_family = report.auditor_family.strip()
++    return (builder_family, auditor_family)
++
++
++def run_record_audit(
++    stage: str,
++    legacy_root: str,
++    opts: tuple[tuple[str, str], ...],
++) -> tuple[FactEnvelope, str]:
++    as_json = _opt_bool(opts, "json")
++    norm_stage, stage_err = _normalize_audit_stage(stage, opts)
++    if stage_err is not None:
++        return _fail_record_audit(as_json, (stage_err,), "invalid audit stage")
++    raw_report, report, rep_err = _load_and_parse_report(norm_stage, opts)
++    if rep_err is not None:
++        return _fail_record_audit(as_json, (rep_err,), "invalid audit report")
++    base_dir, scope_id, sources, expected_fps, tgt_err = _resolve_audit_targets(norm_stage, legacy_root, opts, report)
++    if tgt_err is not None:
++        return _fail_record_audit(as_json, (tgt_err,), "audit target missing or invalid")
++    builder_fam, auditor_fam = _resolve_families(opts, report)
++    findings = _verify_audit_stage(norm_stage, report, sources, expected_fps, builder_fam, auditor_fam)
++    if _is_blocking(findings):
++        return _fail_record_audit(as_json, findings, "audit verification failed")
++    receipt_path, index_path, expected_fp = _write_verified_receipt(base_dir, norm_stage, scope_id, raw_report, report, builder_fam, auditor_fam)
++    details = (("stage", norm_stage), ("scope_id", scope_id), ("receipt_path", receipt_path), ("index_path", index_path), ("expected_fp", expected_fp), ("builder_family", builder_fam), ("auditor_family", auditor_fam))
++    env = seal_envelope("host_ops.record-audit", _TRUST_TIER, (f"record-audit:{norm_stage}:{scope_id}",), (), findings)
++    return (env, format_cli_receipt("record-audit", True, "audit receipt recorded", details, findings, as_json))
+--- a/reharn/units/local_gates.py
++++ b/reharn/units/local_gates.py
+@@ -1,16 +1,25 @@
+ from __future__ import annotations
+ 
+ import ast
++import dataclasses
+ import json
+ import os
+ import secrets
+ import shlex
+ import shutil
++import subprocess
+ import sys
+ import tempfile
+ 
+ from reharn.adapters import registry as adapter_registry
+-from reharn.core import ir_core, map_core, map_to_env_core, pipeline_core, zone_chain_core
++from reharn.core import (
++    ir_core,
++    map_core,
++    map_to_env_core,
++    pipeline_core,
++    verify_core,
++    zone_chain_core,
++)
+ from reharn.core.ir_core import (
+     BLOCKING_SEVERITIES,
+     FactEnvelope,
+@@ -18,18 +27,33 @@
+     ProbeTrace,
+     RepoCutPlan,
+     TargetPolicy,
++    TestDiscoveryPlan,
+     UncheckedItem,
+     UnitContract,
+ )
+ from reharn.units import repo_io, trust_store_io
+ 
+ _SUBPROCESS_TIMEOUT_SEC = 60
++_GIT_TIMEOUT_SEC = 15
+ _DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
+ _SKIP_COPY_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache"})
+ _ACTIVE_SCOPES = ("adapt", "reconstruct")
+ _VALID_TEST_RUNNERS = ("auto", "pytest", "unittest")
+ _SYS_RO_PREFIXES = ("/usr", "/lib", "/lib64", "/bin")
+ _FORBIDDEN_EXTRA_MOUNTS = frozenset({"/", "/home", "/Users", "/root", "/tmp"})
++_BASELINE_CORE_KEYS = (
++    "lang",
++    "py_file_count",
++    "symbols",
++    "env_signal_count",
++    "file_hashes",
++    "baseline_test_count",
++    "baseline_test_plan",
++)
++_RECEIPT_STAGE_SCOPES = {
++    "kp1c": "KP1c_map",
++    "kp2b": "KP2b_unit",
++}
+ 
+ 
+ def _blocking_finding(code: str, pointer: str, message: str, suggestion: str) -> Finding:
+@@ -89,6 +113,47 @@
+             "Use an installed language adapter such as 'python'",
+         )
+         return (None, err)
++
++
++def _safe_get_test_supply(lang_id: str) -> tuple[object | None, Finding | None]:
++    try:
++        return (adapter_registry.get_test_supply(lang_id), None)
++    except ValueError as exc:
++        err = _blocking_finding(
++            "UNKNOWN_LANG_ADAPTER",
++            lang_id,
++            str(exc),
++            "Use an installed language test supply such as 'python'",
++        )
++        return (None, err)
++
++
++def _safe_get_toolchain_supply(lang_id: str) -> tuple[object | None, Finding | None]:
++    try:
++        return (adapter_registry.get_toolchain_supply(lang_id), None)
++    except ValueError as exc:
++        err = _blocking_finding(
++            "UNKNOWN_LANG_ADAPTER",
++            lang_id,
++            str(exc),
++            "Use an installed language toolchain supply such as 'python'",
++        )
++        return (None, err)
++
++
++def _safe_get_lang_ports(
++    lang_id: str,
++) -> tuple[object | None, object | None, object | None, Finding | None]:
++    adapter, err = _safe_get_adapter(lang_id)
++    if err is not None:
++        return (None, None, None, err)
++    test_supply, err = _safe_get_test_supply(lang_id)
++    if err is not None:
++        return (None, None, None, err)
++    toolchain_supply, err = _safe_get_toolchain_supply(lang_id)
++    if err is not None:
++        return (None, None, None, err)
++    return (adapter, test_supply, toolchain_supply, None)
+ 
+ 
+ def _normalize_opt_key(key: str) -> str:
+@@ -344,6 +409,11 @@
+         return handle.read()
+ 
+ 
++def _read_bytes_file(path: str) -> bytes:
++    with open(path, "rb") as handle:
++        return handle.read()
++
++
+ def _filter_py_files(files: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+     return tuple((rel, text) for rel, text in files if rel.endswith(".py"))
+ 
+@@ -435,8 +505,7 @@
+     pairs: list[tuple[str, str]] = []
+     for rel in rel_files:
+         full_path = os.path.join(target_dir, rel)
+-        with open(full_path, "rb") as handle:
+-            pairs.append((rel, ir_core.compute_fingerprint(handle.read())))
++        pairs.append((rel, ir_core.compute_fingerprint(_read_bytes_file(full_path))))
+     return tuple(sorted(pairs))
+ 
+ 
+@@ -571,8 +640,21 @@
+     )
+ 
+ 
++def _merge_supply_mounts(
++    mounts: list[ir_core.SupplyMount],
++    seen: set[str],
++    supply_mounts: tuple[ir_core.SupplyMount, ...],
++) -> None:
++    for mount in supply_mounts:
++        real = os.path.realpath(mount.source_path)
++        if real not in seen:
++            seen.add(real)
++            mounts.append(mount)
++
++
+ def _build_sandbox_mounts(
+     driver: object,
++    toolchain_supply: object | None,
+     legacy_root: str,
+     target_venv: str | None,
+     python_exe: str,
+@@ -580,6 +662,10 @@
+ ) -> tuple[tuple[ir_core.SupplyMount, ...], Finding | None]:
+     try:
+         mounts = list(driver.resolve_runtime_mounts(legacy_root, target_venv, None))
++        seen = {os.path.realpath(m.source_path) for m in mounts}
++        if toolchain_supply is not None:
++            tc_mounts = toolchain_supply.resolve_supply_mounts(legacy_root, target_venv, None)
++            _merge_supply_mounts(mounts, seen, tc_mounts)
+     except ValueError as exc:
+         err = _blocking_finding(
+             "SANDBOX_MOUNT_ERROR",
+@@ -588,7 +674,6 @@
+             "Pass a valid --venv directory or fix runtime mounts",
+         )
+         return ((), err)
+-    seen = {m.source_path for m in mounts}
+     for cand in _collect_python_ro_prefixes(python_exe, target_venv) + extra_ro_dirs:
+         _append_extra_ro_mount(mounts, seen, cand)
+     return (tuple(mounts), None)
+@@ -633,9 +718,9 @@
+ 
+ 
+ def _prepare_zone_call(
+-    adapter: object,
++    test_supply: object,
+     work_dir: str,
+-    test_paths: tuple[str, ...],
++    test_plan: TestDiscoveryPlan,
+     spot_table: ir_core.SpotTable,
+     cut_modules: tuple[str, ...],
+     target_venv: str | None,
+@@ -643,8 +728,8 @@
+     test_runner: str,
+ ) -> tuple[str, tuple[str, ...], bytes]:
+     probe_nonce = secrets.token_hex(16)
+-    raw_argv, raw_stdin = adapter.build_zone_pytest_invocation(
+-        work_dir, test_paths, spot_table, cut_modules, probe_nonce, target_venv
++    raw_argv, raw_stdin = test_supply.build_zone_probe_invocation(
++        work_dir, test_plan, spot_table, cut_modules, probe_nonce, target_venv
+     )
+     py_argv = _replace_python_bin(raw_argv, python_exe, target_venv)
+     wrapped_argv = _wrap_env_argv(py_argv, work_dir, python_exe)
+@@ -685,7 +770,7 @@
+ 
+ def _exec_zone_manifest(
+     sandbox_ctx: dict[str, object],
+-    adapter: object,
++    test_supply: object,
+     spot_table: ir_core.SpotTable,
+     mounts: tuple[ir_core.SupplyMount, ...],
+     nonce: str,
+@@ -699,30 +784,31 @@
+     rc, _, _, fd3_b, extra_f = _run_in_sandbox_checked(
+         sandbox_ctx["driver"], dname, str(sandbox_ctx["legacy_root"]), manifest, argv, stdin_b
+     )
+-    trace = adapter.parse_fd_trace(fd3_b, nonce, rc)
++    trace = test_supply.parse_fd_trace(fd3_b, nonce, rc)
+     return (rc, trace, zone_chain_core.seal_chain_lock(spot_table, (trace,)), extra_f)
+ 
+ 
+ def _run_zone_in_sandbox(
+     sandbox_ctx: dict[str, object],
+-    adapter: object,
++    test_supply: object,
++    toolchain_supply: object | None,
+     spot_table: ir_core.SpotTable,
+     cut_modules: tuple[str, ...],
+-    test_paths: tuple[str, ...],
++    test_plan: TestDiscoveryPlan,
+     extra_ro_dirs: tuple[str, ...],
+ ) -> tuple[int, ProbeTrace, ir_core.ChainLock, tuple[Finding, ...]]:
+     mounts, mount_err = _build_sandbox_mounts(
+-        sandbox_ctx["driver"], str(sandbox_ctx["legacy_root"]),
++        sandbox_ctx["driver"], toolchain_supply, str(sandbox_ctx["legacy_root"]),
+         sandbox_ctx["target_venv"], str(sandbox_ctx["python_exe"]), extra_ro_dirs,
+     )
+     if mount_err is not None:
+-        err_trace = adapter.parse_fd_trace(b"", "", 1)
++        err_trace = test_supply.parse_fd_trace(b"", "", 1)
+         return (1, err_trace, zone_chain_core.seal_chain_lock(spot_table, ()), (mount_err,))
+     nonce, argv, stdin_b = _prepare_zone_call(
+-        adapter, str(sandbox_ctx["work_dir"]), test_paths, spot_table, cut_modules,
++        test_supply, str(sandbox_ctx["work_dir"]), test_plan, spot_table, cut_modules,
+         sandbox_ctx["target_venv"], str(sandbox_ctx["python_exe"]), str(sandbox_ctx["test_runner"]),
+     )
+-    return _exec_zone_manifest(sandbox_ctx, adapter, spot_table, mounts, nonce, argv, stdin_b)
++    return _exec_zone_manifest(sandbox_ctx, test_supply, spot_table, mounts, nonce, argv, stdin_b)
+ 
+ 
+ def _has_test_error_markers(stdout: str, stderr: str) -> bool:
+@@ -818,6 +904,7 @@
+ 
+ def _run_cmd_in_sandbox(
+     sandbox_ctx: dict[str, object],
++    toolchain_supply: object | None,
+     test_cmd: str,
+ ) -> tuple[int, tuple[Finding, ...]]:
+     python_exe = str(sandbox_ctx["python_exe"])
+@@ -826,6 +913,7 @@
+         return (1, (cmd_err,))
+     mounts, mount_err = _build_sandbox_mounts(
+         sandbox_ctx["driver"],
++        toolchain_supply,
+         str(sandbox_ctx["legacy_root"]),
+         sandbox_ctx["target_venv"],
+         python_exe,
+@@ -940,21 +1028,38 @@
+     return sorted(files)
+ 
+ 
++def _empty_baseline_test_plan(test_runner: str = "auto") -> dict[str, object]:
++    return {
++        "test_paths": [],
++        "doctest_paths": [],
++        "extra_args": [],
++        "test_runner": test_runner,
++    }
++
++
++def _recompute_baseline_fp(data: dict[str, object]) -> tuple[str | None, bool]:
++    core_obj: dict[str, object] = {}
++    for key in _BASELINE_CORE_KEYS:
++        if key not in data:
++            return (None, False)
++        core_obj[key] = data[key]
++    raw = json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
++    return (ir_core.compute_fingerprint(raw), True)
++
++
+ def _build_baseline_json(
+-    lang_id: str,
+-    py_file_count: int,
+-    symbols: tuple[str, ...],
+-    env_signal_count: int,
+-    file_hashes: tuple[tuple[str, str], ...] = (),
+-    hotspot_obj: dict[str, object] | None = None,
+-    zone_meta: dict[str, object] | None = None,
++    lang_id: str, py_file_count: int, symbols: tuple[str, ...], env_signal_count: int,
++    file_hashes: tuple[tuple[str, str], ...] = (), hotspot_obj: dict[str, object] | None = None,
++    zone_meta: dict[str, object] | None = None, baseline_test_count: int = 0,
++    baseline_test_plan: dict[str, object] | None = None,
+ ) -> str:
++    plan_obj = baseline_test_plan
++    if plan_obj is None:
++        plan_obj = _empty_baseline_test_plan()
+     core_obj: dict[str, object] = {
+-        "lang": lang_id,
+-        "py_file_count": py_file_count,
+-        "symbols": list(symbols),
+-        "env_signal_count": env_signal_count,
+-        "file_hashes": dict(sorted(file_hashes)),
++        "lang": lang_id, "py_file_count": py_file_count, "symbols": list(symbols),
++        "env_signal_count": env_signal_count, "file_hashes": dict(sorted(file_hashes)),
++        "baseline_test_count": baseline_test_count, "baseline_test_plan": plan_obj,
+     }
+     raw = json.dumps(core_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+     core_obj["baseline_fp"] = ir_core.compute_fingerprint(raw)
+@@ -963,6 +1068,344 @@
+     if zone_meta:
+         core_obj.update(zone_meta)
+     return json.dumps(core_obj, indent=2, sort_keys=True) + "\n"
++
++
++def _load_verified_baseline(
++    paths: dict[str, str],
++) -> tuple[dict[str, object] | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++    bpath = os.path.join(paths["metadata_dir"], "surface_baseline.json")
++    if not os.path.isfile(bpath):
++        item = UncheckedItem(
++            item="kp0_baseline_integrity",
++            reason="metadata/surface_baseline.json missing; cannot verify baseline_fp or KP0 legacy file_hashes",
++        )
++        return (None, (item,), ())
++    try:
++        data = json.loads(_read_text_file(bpath))
++    except (ValueError, TypeError, OSError) as exc:
++        err = _blocking_finding(
++            "BASELINE_TAMPERED", bpath, f"Invalid surface_baseline.json: {exc}", "Regenerate via reharn scan"
++        )
++        return (None, (), (err,))
++    return _validate_baseline_dict(bpath, data)
++
++
++def _validate_baseline_dict(
++    bpath: str,
++    data: object,
++) -> tuple[dict[str, object] | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++    if not isinstance(data, dict):
++        err = _blocking_finding(
++            "BASELINE_TAMPERED", bpath, "surface_baseline.json root must be a JSON object", "Regenerate via reharn scan"
++        )
++        return (None, (), (err,))
++    expected_fp, complete = _recompute_baseline_fp(data)
++    if not complete or data.get("baseline_fp") != expected_fp:
++        err = _blocking_finding(
++            "BASELINE_TAMPERED", bpath, "surface_baseline.json baseline_fp mismatch or missing core fields", "Regenerate via reharn scan"
++        )
++        return (None, (), (err,))
++    file_hashes = data.get("file_hashes")
++    if not isinstance(file_hashes, dict) or not file_hashes:
++        item = UncheckedItem(item="kp0_legacy_file_hashes", reason="surface_baseline.json missing file_hashes")
++        return (data, (item,), ())
++    return (data, (), ())
++
++
++def _check_legacy_baseline_hashes(
++    legacy_root: str,
++    baseline_data: dict[str, object] | None,
++) -> tuple[Finding, ...]:
++    if baseline_data is None:
++        return ()
++    file_hashes = baseline_data.get("file_hashes")
++    if not isinstance(file_hashes, dict) or not file_hashes:
++        return ()
++    live_hashes, snap_err = _snapshot_legacy_hashes(legacy_root)
++    if snap_err is not None:
++        return (snap_err,)
++    if dict(live_hashes) != file_hashes:
++        err = _blocking_finding(
++            "LEGACY_ROOT_MUTATED",
++            legacy_root,
++            "legacy_root file_hashes differ from KP0 surface_baseline.json",
++            "Restore legacy_root to its exact KP0 baseline state",
++        )
++        return (err,)
++    return ()
++
++
++def _check_legacy_git_dirty(legacy_root: str) -> tuple[Finding, ...]:
++    if not os.path.exists(os.path.join(legacy_root, ".git")):
++        return ()
++    cmd = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", legacy_root, "status", "--porcelain"]
++    try:
++        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_GIT_TIMEOUT_SEC, check=False)
++    except (subprocess.TimeoutExpired, OSError) as exc:
++        err = _blocking_finding(
++            "LEGACY_ROOT_DIRTY", legacy_root, f"git status check failed: {exc}", "Ensure legacy_root git repository is clean"
++        )
++        return (err,)
++    if proc.returncode != 0 or proc.stdout.strip():
++        err = _blocking_finding(
++            "LEGACY_ROOT_DIRTY", legacy_root, "legacy_root has uncommitted git changes or git error", "Clean or restore legacy_root git working tree"
++        )
++        return (err,)
++    return ()
++
++
++def _check_legacy_integrity(
++    legacy_root: str,
++    baseline_data: dict[str, object] | None,
++) -> tuple[Finding, ...]:
++    return _check_legacy_baseline_hashes(legacy_root, baseline_data) + _check_legacy_git_dirty(legacy_root)
++
++
++def _lookup_receipt_entry(
++    index_data: dict[str, object],
++    stage: str,
++    scope_id: str,
++) -> dict[str, object] | None:
++    keys = (f"{stage}_{scope_id}", f"{stage}:{scope_id}")
++    for key in keys:
++        val = index_data.get(key)
++        if isinstance(val, dict):
++            return val
++    nested = index_data.get("receipts")
++    if isinstance(nested, dict):
++        for key in keys:
++            val = nested.get(key)
++            if isinstance(val, dict):
++                return val
++    return None
++
++
++def _verify_receipt_bytes(
++    receipt_path: str,
++    entry: dict[str, object],
++) -> tuple[str | None, Finding | None]:
++    if not os.path.isfile(receipt_path):
++        err = _blocking_finding(
++            "AUDIT_RECEIPT_MISSING", receipt_path, "Audit receipt file missing", "Record audit receipt via reharn record-audit"
++        )
++        return (None, err)
++    expected_fp = entry.get("expected_fp")
++    if not isinstance(expected_fp, str) or not expected_fp:
++        err = _blocking_finding(
++            "AUDIT_RECEIPT_INVALID", receipt_path, "Receipt index entry missing expected_fp", "Re-record audit receipt via reharn record-audit"
++        )
++        return (None, err)
++    raw_bytes = _read_bytes_file(receipt_path)
++    if ir_core.compute_fingerprint(raw_bytes) != expected_fp:
++        err = _blocking_finding(
++            "AUDIT_RECEIPT_INVALID", receipt_path, "Audit receipt SHA-256 does not match index expected_fp", "Re-record audit receipt via reharn record-audit"
++        )
++        return (None, err)
++    return (raw_bytes.decode("utf-8", errors="strict"), None)
++
++
++def _find_baseline_for_receipt(paths: dict[str, str]) -> str | None:
++    meta_b = os.path.join(paths["metadata_dir"], "surface_baseline.json")
++    if os.path.isfile(meta_b):
++        return _read_text_file(meta_b)
++    base_b = os.path.join(paths["base_dir"], "surface_baseline.json")
++    if os.path.isfile(base_b):
++        return _read_text_file(base_b)
++    return None
++
++
++def _kp1c_live_targets(
++    paths: dict[str, str],
++    report: ir_core.AuditReport,
++) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    map_path = paths["map_path"]
++    if not os.path.isfile(map_path):
++        err = _blocking_finding("AUDIT_RECEIPT_INVALID", map_path, "structure_map.md missing", "Restore structure_map.md")
++        return ((), (), err)
++    map_text = _read_text_file(map_path)
++    sources: list[tuple[str, str]] = [("structure_map.md", map_text)]
++    expected: list[tuple[str, str]] = [("structure_map.md", ir_core.compute_fingerprint(map_text.encode("utf-8")))]
++    base_text = _find_baseline_for_receipt(paths)
++    if base_text is not None:
++        sources.append(("surface_baseline.json", base_text))
++        if "surface_baseline.json" in dict(report.target_fingerprints):
++            expected.append(("surface_baseline.json", ir_core.compute_fingerprint(base_text.encode("utf-8"))))
++    return (tuple(sources), tuple(expected), None)
++
++
++def _read_kp2b_live_files(
++    paths: dict[str, str],
++    unit_id: str,
++) -> tuple[tuple[str, str, str] | None, Finding | None]:
++    map_path = paths["map_path"]
++    design_path = os.path.join(paths["units_dir"], unit_id, "design.md")
++    test_path = os.path.join(paths["units_dir"], unit_id, "test_blind.py")
++    for path, label in ((map_path, "structure_map.md"), (design_path, "design.md"), (test_path, "test_blind.py")):
++        if not os.path.isfile(path):
++            err = _blocking_finding("AUDIT_RECEIPT_INVALID", path, f"{label} missing for KP2b receipt verification", f"Ensure {label} exists")
++            return (None, err)
++    return ((_read_text_file(map_path), _read_text_file(design_path), _read_text_file(test_path)), None)
++
++
++def _kp2b_live_targets(
++    paths: dict[str, str], units: tuple[UnitContract, ...],
++    surfaces: tuple[object, ...], unit_id: str,
++) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    loaded, err = _read_kp2b_live_files(paths, unit_id)
++    if err is not None:
++        return ((), (), err)
++    map_text, design_md, test_src = loaded
++    try:
++        ir_defs = map_core.parse_ir_definitions(map_text)
++        unit_slice = map_core.slice_unit_order(units, unit_id, ir_defs, surfaces)
++    except ValueError as exc:
++        err = _blocking_finding("AUDIT_RECEIPT_INVALID", unit_id, str(exc), "Ensure unit exists in structure_map.md")
++        return ((), (), err)
++    slice_json = json.dumps(dataclasses.asdict(unit_slice), sort_keys=True)
++    sources = (
++        ("structure_map.md", map_text), ("unit_slice.json", slice_json),
++        ("design.md", design_md), ("test_blind.py", test_src),
++    )
++    expected = (
++        ("slice_fp", unit_slice.slice_fp),
++        ("design_fp", ir_core.compute_fingerprint(design_md.encode("utf-8"))),
++        ("test_fp", ir_core.compute_fingerprint(test_src.encode("utf-8"))),
++    )
++    return (sources, expected, None)
++
++
++def _parse_and_check_receipt_header(
++    raw_text: str,
++    stage: str,
++    receipt_path: str,
++) -> tuple[ir_core.AuditReport | None, Finding | None]:
++    try:
++        report = verify_core.parse_audit_report(raw_text)
++    except ValueError as exc:
++        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Invalid AuditReport JSON: {exc}", "Re-record valid audit receipt")
++        return (None, err)
++    if report.scope != _RECEIPT_STAGE_SCOPES.get(stage):
++        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Receipt scope '{report.scope}' mismatches stage '{stage}'", "Record matching stage receipt")
++        return (None, err)
++    if report.verdict.upper() != "PASS":
++        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Receipt verdict is '{report.verdict}', expected PASS", "Pass cold audit and re-record receipt")
++        return (None, err)
++    return (report, None)
++
++
++def _verify_receipt_report_body(
++    stage: str,
++    receipt_path: str,
++    report: ir_core.AuditReport,
++    entry: dict[str, object],
++    sources: tuple[tuple[str, str], ...],
++    expected_fps: tuple[tuple[str, str], ...],
++) -> Finding | None:
++    builder_fam = str(entry.get("builder_family", ""))
++    auditor_fam = str(entry.get("auditor_family", "") or report.auditor_family)
++    env, _ = verify_core.verify_auditor_report(report, sources, expected_fps, builder_fam, auditor_fam, ())
++    if _has_blocking(env.findings):
++        msg = env.findings[0].message
++        return _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Audit receipt failed verification: {msg}", "Re-run cold audit and record-audit")
++    if stage == "kp2b":
++        fp_map = dict(expected_fps)
++        ok_seal, seal_msg = pipeline_core.verify_kp3_audit_seal(fp_map["slice_fp"], fp_map["design_fp"], fp_map["test_fp"], report)
++        if not ok_seal:
++            return _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"KP2b audit seal invalid: {seal_msg}", "Re-record valid KP2b receipt")
++    return None
++
++
++def _load_receipt_targets(
++    stage: str,
++    scope_id: str,
++    paths: dict[str, str],
++    units: tuple[UnitContract, ...],
++    surfaces: tuple[object, ...],
++    report: ir_core.AuditReport,
++) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
++    if stage == "kp1c":
++        return _kp1c_live_targets(paths, report)
++    return _kp2b_live_targets(paths, units, surfaces, scope_id)
++
++
++def _read_verified_receipt_text(
++    receipt_path: str,
++    entry: dict[str, object],
++) -> tuple[str | None, Finding | None]:
++    try:
++        return _verify_receipt_bytes(receipt_path, entry)
++    except (UnicodeDecodeError, OSError) as exc:
++        err = _blocking_finding("AUDIT_RECEIPT_INVALID", receipt_path, f"Unreadable audit receipt: {exc}", "Re-record audit receipt")
++        return (None, err)
++
++
++def _verify_single_receipt(
++    index_data: dict[str, object], paths: dict[str, str], units: tuple[UnitContract, ...],
++    surfaces: tuple[object, ...], stage: str, scope_id: str,
++) -> Finding | None:
++    entry = _lookup_receipt_entry(index_data, stage, scope_id)
++    if entry is None:
++        return _blocking_finding("AUDIT_RECEIPT_MISSING", f"{stage}:{scope_id}", f"Missing receipt index entry for {stage}:{scope_id}", "Run reharn record-audit")
++    receipt_path = os.path.join(paths["metadata_dir"], "receipts", f"{stage}_{scope_id}.json")
++    raw_text, byte_err = _read_verified_receipt_text(receipt_path, entry)
++    if byte_err is not None:
++        return byte_err
++    report, hdr_err = _parse_and_check_receipt_header(raw_text, stage, receipt_path)
++    if hdr_err is not None:
++        return hdr_err
++    sources, expected_fps, tgt_err = _load_receipt_targets(stage, scope_id, paths, units, surfaces, report)
++    if tgt_err is not None:
++        return tgt_err
++    return _verify_receipt_report_body(stage, receipt_path, report, entry, sources, expected_fps)
++
++
++def _load_receipt_index_strict(
++    paths: dict[str, str],
++) -> tuple[dict[str, object] | None, Finding | None]:
++    index_path = os.path.join(paths["metadata_dir"], "receipts", "index.json")
++    if not os.path.isfile(index_path):
++        err = _blocking_finding(
++            "AUDIT_RECEIPT_MISSING", index_path, "metadata/receipts/index.json missing", "Record KP1c/KP2b audit receipts via reharn record-audit"
++        )
++        return (None, err)
++    try:
++        data = json.loads(_read_text_file(index_path))
++    except (ValueError, TypeError, OSError) as exc:
++        err = _blocking_finding(
++            "AUDIT_RECEIPT_INVALID", index_path, f"Invalid receipts/index.json: {exc}", "Re-record audit receipts via reharn record-audit"
++        )
++        return (None, err)
++    if not isinstance(data, dict):
++        err = _blocking_finding(
++            "AUDIT_RECEIPT_INVALID", index_path, "receipts/index.json must be a JSON object", "Re-record audit receipts via reharn record-audit"
++        )
++        return (None, err)
++    return (data, None)
++
++
++def _verify_audit_receipts(
++    paths: dict[str, str],
++    opts: tuple[tuple[str, str], ...],
++    units: tuple[UnitContract, ...],
++    surfaces: tuple[object, ...],
++    required_units: tuple[UnitContract, ...],
++) -> tuple[tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++    if _opt_bool(opts, "allow_unverified_receipts"):
++        item = UncheckedItem(
++            item="audit_receipt_custody",
++            reason="explicitly bypassed via --allow-unverified-receipts",
++        )
++        return ((item,), ())
++    index_data, idx_err = _load_receipt_index_strict(paths)
++    if idx_err is not None:
++        return ((), (idx_err,))
++    findings: list[Finding] = []
++    required_pairs = [("kp1c", "map")] + [("kp2b", u.unit_id) for u in required_units]
++    for stage, scope_id in required_pairs:
++        err = _verify_single_receipt(index_data, paths, units, surfaces, stage, scope_id)
++        if err is not None:
++            findings.append(err)
++    return ((), tuple(findings))
+ 
+ 
+ def _write_baseline_artifact(
+@@ -1069,29 +1512,24 @@
+ 
+ 
+ def _run_repo_scan_cmd(
+-    legacy_root: str,
+-    paths: dict[str, str],
+-    opts: tuple[tuple[str, str], ...],
+-    spot_table: ir_core.SpotTable,
+-    test_cmd: str,
+-) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++    legacy_root: str, paths: dict[str, str], opts: tuple[tuple[str, str], ...],
++    toolchain_supply: object | None, spot_table: ir_core.SpotTable, test_cmd: str,
++) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...], int, dict[str, object]]:
+     zone_meta = _default_zone_meta(spot_table)
++    empty_plan = _empty_baseline_test_plan("auto")
+     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
+     if sb_err is not None:
+-        return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, (sb_err,))
++        return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, (sb_err,), 0, empty_plan)
+     with tempfile.TemporaryDirectory() as tmp_dir:
+         _copy_tree_isolated(legacy_root, tmp_dir)
+-        ctx = _make_sandbox_ctx(
+-            driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts),
+-            paths["python_exe"], "auto", "scan", None,
+-        )
+-        rc, extra_f = _run_cmd_in_sandbox(ctx, test_cmd)
++        ctx = _make_sandbox_ctx(driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts), paths["python_exe"], "auto", "scan", None)
++        rc, extra_f = _run_cmd_in_sandbox(ctx, toolchain_supply, test_cmd)
+     findings: list[Finding] = list(extra_f)
+     if rc != 0 and not _has_pre_exec_error(extra_f):
+         rc_err = _scan_rc_to_finding(rc)
+         if rc_err is not None:
+             findings.append(rc_err)
+-    return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, tuple(findings))
++    return (zone_meta, (("zone_skipped", "true"),), sb_unchecked, tuple(findings), 0, empty_plan)
+ 
+ 
+ def _build_zone_meta(spot_table: ir_core.SpotTable, chain_lock: ir_core.ChainLock) -> tuple[dict[str, object], list[str]]:
+@@ -1106,28 +1544,35 @@
+     return (meta, live_files)
+ 
+ 
++def _serialize_test_plan(plan: TestDiscoveryPlan, test_runner: str) -> dict[str, object]:
++    return {
++        "test_paths": list(plan.test_paths),
++        "doctest_paths": list(plan.doctest_paths),
++        "extra_args": list(plan.extra_args),
++        "test_runner": test_runner,
++    }
++
++
+ def _run_repo_scan_zone_paths(
+-    legacy_root: str,
+-    paths: dict[str, str],
+-    opts: tuple[tuple[str, str], ...],
+-    adapter: object,
+-    spot_table: ir_core.SpotTable,
+-    selected: tuple[str, ...],
+-    test_runner: str,
+-) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++    legacy_root: str, paths: dict[str, str], opts: tuple[tuple[str, str], ...],
++    test_supply: object, toolchain_supply: object | None, spot_table: ir_core.SpotTable,
++    selected: tuple[str, ...], test_runner: str,
++) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...], int, dict[str, object]]:
++    plan = TestDiscoveryPlan(test_paths=selected, doctest_paths=(), runner_hint=test_runner, config_files=(), extra_args=())
++    plan_dict = _serialize_test_plan(plan, test_runner)
+     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
+     if sb_err is not None:
+-        return (_default_zone_meta(spot_table), (), sb_unchecked, (sb_err,))
++        return (_default_zone_meta(spot_table), (), sb_unchecked, (sb_err,), 0, plan_dict)
+     with tempfile.TemporaryDirectory() as tmp_dir:
+         _copy_tree_isolated(legacy_root, tmp_dir)
+-        ctx = _make_sandbox_ctx(
+-            driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts),
+-            paths["python_exe"], test_runner, "scan", None,
+-        )
+-        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, adapter, spot_table, (), selected, ())
++        ctx = _make_sandbox_ctx(driver, driver_name, legacy_root, tmp_dir, _resolve_target_venv(opts), paths["python_exe"], test_runner, "scan", None)
++        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, spot_table, (), plan, ())
+     zone_meta, live_files = _build_zone_meta(spot_table, chain_lock)
+     extra_d = _zone_scan_extra_details(int(zone_meta["hit_count"]), int(zone_meta["dark_count"]), live_files)
+-    return (zone_meta, extra_d, sb_unchecked, _zone_scan_findings(rc, trace, extra_f))
++    passed_count = 0
++    if _zone_run_passed(rc, trace):
++        passed_count = trace.cases_passed
++    return (zone_meta, extra_d, sb_unchecked, _zone_scan_findings(rc, trace, extra_f), passed_count, plan_dict)
+ 
+ 
+ def _zone_scan_extra_details(
+@@ -1162,20 +1607,21 @@
+     legacy_root: str,
+     paths: dict[str, str],
+     opts: tuple[tuple[str, str], ...],
+-    adapter: object,
++    test_supply: object,
++    toolchain_supply: object | None,
+     spot_table: ir_core.SpotTable,
+     test_runner: str,
+-) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++) -> tuple[dict[str, object], tuple[tuple[str, str], ...], tuple[UncheckedItem, ...], tuple[Finding, ...], int, dict[str, object]]:
+     if _has_opt(opts, "test_cmd"):
+-        return _run_repo_scan_cmd(legacy_root, paths, opts, spot_table, _get_opt(opts, "test_cmd"))
++        return _run_repo_scan_cmd(legacy_root, paths, opts, toolchain_supply, spot_table, _get_opt(opts, "test_cmd"))
+     test_paths_raw = _get_opt(opts, "test_paths")
+     if not test_paths_raw:
+-        return (_default_zone_meta(spot_table), (), (), ())
++        return (_default_zone_meta(spot_table), (), (), (), 0, _empty_baseline_test_plan(test_runner))
+     excluded = set(_split_csv(_get_opt(opts, "exclude_tests")))
+     selected = tuple(p for p in _split_csv(test_paths_raw) if p not in excluded)
+     if not selected:
+-        return (_default_zone_meta(spot_table), (), (), ())
+-    return _run_repo_scan_zone_paths(legacy_root, paths, opts, adapter, spot_table, selected, test_runner)
++        return (_default_zone_meta(spot_table), (), (), (), 0, _empty_baseline_test_plan(test_runner))
++    return _run_repo_scan_zone_paths(legacy_root, paths, opts, test_supply, toolchain_supply, spot_table, selected, test_runner)
+ 
+ 
+ def _repo_scan_details(
+@@ -1202,9 +1648,10 @@
+ 
+ 
+ def _execute_repo_scan(
+-    legacy_root: str, lang_id: str, adapter: object, test_runner: str,
++    legacy_root: str, lang_id: str, ports: tuple[object, object, object], test_runner: str,
+     opts: tuple[tuple[str, str], ...], as_json: bool,
+ ) -> tuple[FactEnvelope, str]:
++    adapter, test_supply, toolchain_supply = ports
+     paths = _resolve_paths(legacy_root, opts)
+     snapshot, snap_err = _safe_snapshot(legacy_root)
+     if snap_err is not None:
+@@ -1214,11 +1661,12 @@
+     inv = adapter.extract_public_surface(code_files, _find_pyproject_text(snapshot.files))
+     env_signals = adapter.extract_static_env(code_files, ())
+     hotspot_obj, hotspot_details = _extract_static_hotspots(metrics, load_events, env_signals)
+-    zone_meta, extra_details, sb_unchecked, test_f = _run_repo_scan_tests(
+-        legacy_root, paths, opts, adapter, spot_table, test_runner
++    zone_meta, extra_details, sb_unchecked, test_f, base_cnt, base_plan = _run_repo_scan_tests(
++        legacy_root, paths, opts, test_supply, toolchain_supply, spot_table, test_runner
+     )
+     baseline_json = _build_baseline_json(
+-        lang_id, len(code_files), inv.exports, len(env_signals), snapshot.file_hashes, hotspot_obj, zone_meta
++        lang_id, len(code_files), inv.exports, len(env_signals),
++        snapshot.file_hashes, hotspot_obj, zone_meta, base_cnt, base_plan,
+     )
+     findings = _merge_scan_findings(paths, legacy_root, baseline_json, test_f)
+     details = _repo_scan_details(lang_id, len(code_files), len(env_signals), opts, hotspot_details, zone_meta, extra_details)
+@@ -1247,6 +1695,18 @@
+     if os.path.isfile(legacy_path):
+         return legacy_path
+     return ""
++
++
++def _gate_blind_test_ast(
++    adapter: object,
++    unit: UnitContract,
++    test_source: str,
++) -> tuple[Finding, ...]:
++    return adapter.validate_blind_test_ast(
++        test_source,
++        (_file_to_module_name(unit.file),),
++        unit.allowed_env,
++    )
+ 
+ 
+ def _unit_scan_details(
+@@ -1275,24 +1735,26 @@
+ 
+ def _run_unit_scan_in_sandbox(
+     legacy_root: str, paths: dict[str, str], opts: tuple[tuple[str, str], ...],
+-    adapter: object, unit: UnitContract, spot_table: ir_core.SpotTable,
++    ports: tuple[object, object, object], unit: UnitContract, spot_table: ir_core.SpotTable,
+     blind_path: str, test_runner: str,
+ ) -> tuple[ir_core.ChainLock | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++    adapter, test_supply, toolchain_supply = ports
++    test_source = _read_text_file(blind_path)
++    ast_f = _gate_blind_test_ast(adapter, unit, test_source)
++    if _has_blocking(ast_f):
++        return (None, (), ast_f)
+     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
+     if sb_err is not None:
+         return (None, sb_unchecked, (sb_err,))
+-    blind_dir = os.path.dirname(os.path.realpath(blind_path))
+     with tempfile.TemporaryDirectory() as merged_dir:
+         _copy_tree_isolated(legacy_root, merged_dir)
+         if os.path.isdir(paths["overlay_dir"]):
+             _copy_tree_isolated(paths["overlay_dir"], merged_dir)
+-        ctx = _make_sandbox_ctx(
+-            driver, driver_name, legacy_root, merged_dir, _resolve_target_venv(opts),
+-            paths["python_exe"], test_runner, "scan", unit.unit_id,
+-        )
+-        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(
+-            ctx, adapter, spot_table, (_file_to_module_name(unit.file),), (blind_path,), (blind_dir,)
+-        )
++        staged_path = test_supply.stage_blind_test_path(merged_dir, unit.unit_id, "test_blind.py")
++        repo_io.write_atomic_text(staged_path, test_source)
++        plan = TestDiscoveryPlan(test_paths=(staged_path,), doctest_paths=(), runner_hint=test_runner, config_files=(), extra_args=("--noconftest",))
++        ctx = _make_sandbox_ctx(driver, driver_name, legacy_root, merged_dir, _resolve_target_venv(opts), paths["python_exe"], test_runner, "scan", unit.unit_id)
++        rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, spot_table, (_file_to_module_name(unit.file),), plan, ())
+     return (chain_lock, sb_unchecked, _zone_blind_findings(unit.unit_id, rc, trace, extra_f))
+ 
+ 
+@@ -1326,12 +1788,13 @@
+ def _execute_unit_scan(
+     legacy_root: str,
+     lang_id: str,
+-    adapter: object,
++    ports: tuple[object, object, object],
+     unit_opt: str,
+     test_runner: str,
+     opts: tuple[tuple[str, str], ...],
+     as_json: bool,
+ ) -> tuple[FactEnvelope, str]:
++    adapter = ports[0]
+     paths = _resolve_paths(legacy_root, opts)
+     unit, src_path, blind_path, prep_err = _prepare_unit_scan(legacy_root, paths, unit_opt)
+     if prep_err is not None:
+@@ -1341,7 +1804,7 @@
+     env_signals = adapter.extract_static_env(code_files, ())
+     _, hotspot_details = _extract_static_hotspots(metrics, load_events, env_signals)
+     chain_lock, sb_unchecked, findings = _run_unit_scan_in_sandbox(
+-        legacy_root, paths, opts, adapter, unit, spot_table, blind_path, test_runner
++        legacy_root, paths, opts, ports, unit, spot_table, blind_path, test_runner
+     )
+     if chain_lock is None:
+         return _seal_and_format("scan", "local_gates.scan", (), obs_unchecked + sb_unchecked, findings, as_json)
+@@ -1375,12 +1838,13 @@
+     test_runner, runner_err = _resolve_test_runner(opts, default_runner)
+     if runner_err is not None:
+         return _fail_receipt("scan", "local_gates.scan", runner_err, as_json)
+-    adapter, adapter_err = _safe_get_adapter(lang_id)
+-    if adapter_err is not None:
+-        return _fail_receipt("scan", "local_gates.scan", adapter_err, as_json)
++    adapter, test_supply, toolchain_supply, port_err = _safe_get_lang_ports(lang_id)
++    if port_err is not None:
++        return _fail_receipt("scan", "local_gates.scan", port_err, as_json)
++    ports = (adapter, test_supply, toolchain_supply)
+     if unit_opt:
+-        return _execute_unit_scan(legacy_root, lang_id, adapter, unit_opt, test_runner, opts, as_json)
+-    return _execute_repo_scan(legacy_root, lang_id, adapter, test_runner, opts, as_json)
++        return _execute_unit_scan(legacy_root, lang_id, ports, unit_opt, test_runner, opts, as_json)
++    return _execute_repo_scan(legacy_root, lang_id, ports, test_runner, opts, as_json)
+ 
+ 
+ def _load_parsed_map(
+@@ -1457,26 +1921,43 @@
+     return ((), err)
+ 
+ 
++def _stage_and_build_blind_plan(
++    test_supply: object,
++    work_dir: str,
++    unit_id: str,
++    test_source: str,
++    test_runner: str,
++) -> TestDiscoveryPlan:
++    staged_path = test_supply.stage_blind_test_path(work_dir, unit_id, "test_blind.py")
++    repo_io.write_atomic_text(staged_path, test_source)
++    return TestDiscoveryPlan(
++        test_paths=(staged_path,), doctest_paths=(), runner_hint=test_runner,
++        config_files=(), extra_args=("--noconftest",),
++    )
++
++
+ def _run_blind_zone_in_dir(
+-    sandbox_cfg: dict[str, object], adapter: object, unit: UnitContract,
++    sandbox_cfg: dict[str, object], ports: tuple[object, object, object], unit: UnitContract,
+     spot_table: ir_core.SpotTable, work_dir: str, units_dir: str,
+ ) -> tuple[tuple[Finding, ...], int, int, int, int]:
++    adapter, test_supply, toolchain_supply = ports
+     blind_path = os.path.join(units_dir, unit.unit_id, "test_blind.py")
+     if not os.path.isfile(blind_path):
+-        err = _blocking_finding(
+-            "MISSING_BLIND_SUITE", unit.unit_id, "blind test suite missing", f"Create units/{unit.unit_id}/test_blind.py"
+-        )
++        err = _blocking_finding("MISSING_BLIND_SUITE", unit.unit_id, "blind test suite missing", f"Create units/{unit.unit_id}/test_blind.py")
+         return ((err,), 0, 0, 0, len(spot_table.spots))
+-    blind_dir = os.path.dirname(os.path.realpath(blind_path))
++    test_source = _read_text_file(blind_path)
++    ast_f = _gate_blind_test_ast(adapter, unit, test_source)
++    if _has_blocking(ast_f):
++        return (ast_f, 0, 1, 0, len(spot_table.spots))
++    plan = _stage_and_build_blind_plan(test_supply, work_dir, unit.unit_id, test_source, str(sandbox_cfg["test_runner"]))
+     ctx = dict(sandbox_cfg)
+     ctx["work_dir"] = work_dir
+     ctx["unit_id"] = unit.unit_id
+-    rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(
+-        ctx, adapter, spot_table, (_file_to_module_name(unit.file),), (blind_path,), (blind_dir,)
+-    )
+-    findings = _zone_blind_findings(unit.unit_id, rc, trace, extra_f)
++    rc, trace, chain_lock, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, spot_table, (_file_to_module_name(unit.file),), plan, ())
++    zone_f = zone_chain_core.verify_zero_dark_and_mocks(chain_lock, spot_table)
++    findings = _zone_blind_findings(unit.unit_id, rc, trace, extra_f) + zone_f
+     hit_count = len(_compute_hit_spots(spot_table, chain_lock))
+-    if _zone_run_passed(rc, trace):
++    if _zone_run_passed(rc, trace) and not _has_blocking(zone_f):
+         return (findings, 1, 0, hit_count, len(chain_lock.dark_spots))
+     return (findings, 0, 1, hit_count, len(chain_lock.dark_spots))
+ 
+@@ -1525,20 +2006,21 @@
+ 
+ 
+ def _run_kp3_unit_check(
+-    adapter: object,
++    ports: tuple[object, object, object],
+     unit: UnitContract,
+     policy: TargetPolicy,
+     legacy_root: str,
+     paths: dict[str, str],
+     sandbox_cfg: dict[str, object],
+ ) -> tuple[tuple[Finding, ...], int, int, int, int]:
++    adapter = ports[0]
+     static_f = _check_unit_static(adapter, unit, policy, paths["overlay_dir"])
+     spot_table = _unit_spot_table(adapter, unit.file, paths["overlay_dir"])
+     with tempfile.TemporaryDirectory() as merged_dir:
+         _copy_tree_isolated(legacy_root, merged_dir)
+         _copy_tree_isolated(paths["overlay_dir"], merged_dir)
+         blind_f, passed, failed, hits, darks = _run_blind_zone_in_dir(
+-            sandbox_cfg, adapter, unit, spot_table, merged_dir, paths["units_dir"]
++            sandbox_cfg, ports, unit, spot_table, merged_dir, paths["units_dir"]
+         )
+     return (static_f + blind_f, passed, failed, hits, darks)
+ 
+@@ -1562,35 +2044,44 @@
+     )
+ 
+ 
+-def _execute_kp3_units(
+-    legacy_root: str,
+-    policy: TargetPolicy,
+-    selected: tuple[UnitContract, ...],
++def _run_pre_gate_guards(
++    legacy_root: str,
+     paths: dict[str, str],
+     opts: tuple[tuple[str, str], ...],
+-    stripped: int,
+-    test_runner: str,
+-    as_json: bool,
++    units: tuple[UnitContract, ...],
++    surfaces: tuple[object, ...],
++    required_units: tuple[UnitContract, ...],
++) -> tuple[dict[str, object] | None, tuple[UncheckedItem, ...], tuple[Finding, ...]]:
++    baseline_data, base_unch, base_f = _load_verified_baseline(paths)
++    legacy_f = _check_legacy_integrity(legacy_root, baseline_data)
++    rcpt_unch, rcpt_f = _verify_audit_receipts(paths, opts, units, surfaces, required_units)
++    return (baseline_data, base_unch + rcpt_unch, base_f + legacy_f + rcpt_f)
++
++
++def _execute_kp3_units(
++    legacy_root: str, parsed: tuple, selected: tuple[UnitContract, ...], paths: dict[str, str],
++    opts: tuple[tuple[str, str], ...], stripped: int, test_runner: str, as_json: bool,
+ ) -> tuple[FactEnvelope, str]:
+-    adapter, adapter_err = _safe_get_adapter(policy.lang or "python")
+-    if adapter_err is not None:
+-        return _fail_receipt("gate", "local_gates.gate.kp3", adapter_err, as_json)
++    policy, _, _, surfaces, units = parsed
++    _, pre_unch, pre_f = _run_pre_gate_guards(legacy_root, paths, opts, units, surfaces, selected)
++    adapter, test_supply, toolchain_supply, port_err = _safe_get_lang_ports(policy.lang or "python")
++    if port_err is not None:
++        return _seal_and_format("gate", "local_gates.gate.kp3", _kp3_details(selected, 0, 0, stripped, 0, 0), pre_unch, pre_f + (port_err,), as_json)
+     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
+     if sb_err is not None:
+-        return _fail_receipt("gate", "local_gates.gate.kp3", sb_err, as_json)
++        return _seal_and_format("gate", "local_gates.gate.kp3", _kp3_details(selected, 0, 0, stripped, 0, 0), pre_unch + sb_unchecked, pre_f + (sb_err,), as_json)
+     sandbox_cfg = _make_sandbox_ctx(
+-        driver, driver_name, legacy_root, "", _resolve_target_venv(opts),
+-        paths["python_exe"], test_runner, "kp3", None,
+-    )
+-    findings, passed, failed, hits, darks = _collect_kp3_results(
+-        adapter, selected, policy, legacy_root, paths, sandbox_cfg
++        driver, driver_name, legacy_root, "", _resolve_target_venv(opts), paths["python_exe"], test_runner, "kp3", None
++    )
++    u_f, passed, failed, hits, darks = _collect_kp3_results(
++        (adapter, test_supply, toolchain_supply), selected, policy, legacy_root, paths, sandbox_cfg
+     )
+     details = _kp3_details(selected, passed, failed, stripped, hits, darks)
+-    return _seal_and_format("gate", "local_gates.gate.kp3", details, sb_unchecked, findings, as_json)
++    return _seal_and_format("gate", "local_gates.gate.kp3", details, pre_unch + sb_unchecked, pre_f + u_f, as_json)
+ 
+ 
+ def _collect_kp3_results(
+-    adapter: object,
++    ports: tuple[object, object, object],
+     selected: tuple[UnitContract, ...],
+     policy: TargetPolicy,
+     legacy_root: str,
+@@ -1604,7 +2095,7 @@
+     darks = 0
+     for unit in selected:
+         u_f, u_p, u_fl, u_h, u_d = _run_kp3_unit_check(
+-            adapter, unit, policy, legacy_root, paths, sandbox_cfg
++            ports, unit, policy, legacy_root, paths, sandbox_cfg
+         )
+         findings.extend(u_f)
+         passed += u_p
+@@ -1629,11 +2120,10 @@
+     test_runner, runner_err = _resolve_test_runner(opts, "auto")
+     if runner_err is not None:
+         return _fail_receipt("gate", "local_gates.gate.kp3", runner_err, as_json)
+-    policy, _, _, _, units = parsed
+-    selected, sel_err = _select_kp3_units(units, _get_opt(opts, "unit"), paths["overlay_dir"])
++    selected, sel_err = _select_kp3_units(parsed[4], _get_opt(opts, "unit"), paths["overlay_dir"])
+     if sel_err is not None:
+         return _fail_receipt("gate", "local_gates.gate.kp3", sel_err, as_json)
+-    return _execute_kp3_units(legacy_root, policy, selected, paths, opts, stripped, test_runner, as_json)
++    return _execute_kp3_units(legacy_root, parsed, selected, paths, opts, stripped, test_runner, as_json)
+ 
+ 
+ def _check_kp4_surface_snaps(
+@@ -1699,25 +2189,26 @@
+ 
+ 
+ def _run_one_kp4_unit(
+-    adapter: object,
++    ports: tuple[object, object, object],
+     unit: UnitContract,
+     policy: TargetPolicy,
+     target_root: str,
+     paths: dict[str, str],
+     sandbox_cfg: dict[str, object],
+ ) -> tuple[tuple[Finding, ...], int, int, int, int]:
++    adapter = ports[0]
+     static_f = _check_unit_static(adapter, unit, policy, target_root)
+     spot_table = _unit_spot_table(adapter, unit.file, target_root)
+     with tempfile.TemporaryDirectory() as unit_work_dir:
+         _copy_tree_isolated(target_root, unit_work_dir)
+         b_f, b_p, b_fl, b_h, b_d = _run_blind_zone_in_dir(
+-            sandbox_cfg, adapter, unit, spot_table, unit_work_dir, paths["units_dir"]
++            sandbox_cfg, ports, unit, spot_table, unit_work_dir, paths["units_dir"]
+         )
+     return (static_f + b_f, b_p, b_fl, b_h, b_d)
+ 
+ 
+ def _run_kp4_unit_checks(
+-    adapter: object,
++    ports: tuple[object, object, object],
+     units: tuple[UnitContract, ...],
+     policy: TargetPolicy,
+     target_root: str,
+@@ -1733,7 +2224,7 @@
+         if unit.cut_scope not in _ACTIVE_SCOPES:
+             continue
+         u_f, b_p, b_fl, b_h, b_d = _run_one_kp4_unit(
+-            adapter, unit, policy, target_root, paths, sandbox_cfg
++            ports, unit, policy, target_root, paths, sandbox_cfg
+         )
+         findings.extend(u_f)
+         passed += b_p
+@@ -1743,6 +2234,72 @@
+     return (tuple(findings), passed, failed, hits, darks)
+ 
+ 
++def _str_tuple_from_obj(raw: object) -> tuple[str, ...]:
++    if not isinstance(raw, (list, tuple)):
++        return ()
++    return tuple(item for item in raw if isinstance(item, str))
++
++
++def _resolve_replay_runner(plan_obj: dict[str, object], fallback_runner: str) -> str:
++    runner = plan_obj.get("test_runner")
++    if isinstance(runner, str) and runner in _VALID_TEST_RUNNERS:
++        return runner
++    return fallback_runner
++
++
++def _positive_int_or_zero(value: object) -> int:
++    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
++        return 0
++    return value
++
++
++def _extract_replay_plan(
++    baseline_data: dict[str, object] | None,
++    fallback_runner: str,
++) -> tuple[int, TestDiscoveryPlan | None, str]:
++    if baseline_data is None:
++        return (0, None, fallback_runner)
++    count = _positive_int_or_zero(baseline_data.get("baseline_test_count"))
++    plan_obj = baseline_data.get("baseline_test_plan")
++    if count <= 0 or not isinstance(plan_obj, dict):
++        return (0, None, fallback_runner)
++    t_paths = _str_tuple_from_obj(plan_obj.get("test_paths"))
++    d_paths = _str_tuple_from_obj(plan_obj.get("doctest_paths"))
++    if not t_paths and not d_paths:
++        return (0, None, fallback_runner)
++    e_args = _str_tuple_from_obj(plan_obj.get("extra_args"))
++    runner = _resolve_replay_runner(plan_obj, fallback_runner)
++    plan = TestDiscoveryPlan(test_paths=t_paths, doctest_paths=d_paths, runner_hint=runner, config_files=(), extra_args=e_args)
++    return (count, plan, runner)
++
++
++def _replay_kp4_baseline_tests(
++    target_root: str,
++    baseline_data: dict[str, object] | None,
++    sandbox_cfg: dict[str, object],
++    ports: tuple[object, object, object],
++) -> tuple[tuple[Finding, ...], tuple[UncheckedItem, ...], tuple[tuple[str, str], ...]]:
++    fallback_runner = str(sandbox_cfg["test_runner"])
++    base_cnt, plan, runner = _extract_replay_plan(baseline_data, fallback_runner)
++    if plan is None:
++        item = UncheckedItem(item="test_count_regression", reason="No structured KP0 baseline_test_count available")
++        return ((), (item,), ())
++    _, test_supply, toolchain_supply = ports
++    with tempfile.TemporaryDirectory() as replay_dir:
++        _copy_tree_isolated(target_root, replay_dir)
++        ctx = dict(sandbox_cfg)
++        ctx["work_dir"] = replay_dir
++        ctx["test_runner"] = runner
++        ctx["unit_id"] = None
++        rc, trace, _, extra_f = _run_zone_in_sandbox(ctx, test_supply, toolchain_supply, ir_core.SpotTable(spots=()), (), plan, ())
++    post_passed = 0
++    if _zone_run_passed(rc, trace):
++        post_passed = trace.cases_passed
++    reg_f = zone_chain_core.verify_test_count_preserved(base_cnt, post_passed, target_root)
++    details = (("baseline_test_count", str(base_cnt)), ("post_test_count", str(post_passed)))
++    return (extra_f + reg_f, (), details)
++
++
+ def _bool_str(flag: bool) -> str:
+     if flag:
+         return "true"
+@@ -1755,6 +2312,7 @@
+     failed: int,
+     hits: int = 0,
+     darks: int = 0,
++    extra: tuple[tuple[str, str], ...] = (),
+ ) -> tuple[tuple[str, str], ...]:
+     return (
+         ("stage", "kp4"),
+@@ -1765,57 +2323,55 @@
+         ("blind_failed", str(failed)),
+         ("zone_hit_count", str(hits)),
+         ("zone_dark_count", str(darks)),
++        *extra,
+     )
+ 
+ 
+ def _run_kp4_sandbox_units(
+     legacy_root: str,
+     target_root: str,
+-    adapter: object,
++    ports: tuple[object, object, object],
+     policy: TargetPolicy,
+     units: tuple[UnitContract, ...],
+     paths: dict[str, str],
+     opts: tuple[tuple[str, str], ...],
+     test_runner: str,
+-) -> tuple[tuple[Finding, ...], tuple[UncheckedItem, ...], int, int, int, int]:
++    baseline_data: dict[str, object] | None,
++) -> tuple[tuple[Finding, ...], tuple[UncheckedItem, ...], int, int, int, int, tuple[tuple[str, str], ...]]:
+     driver, driver_name, sb_unchecked, sb_err = _resolve_sandbox_driver(_opt_bool(opts, "allow_unsandboxed"))
+     if sb_err is not None:
+-        return ((sb_err,), sb_unchecked, 0, 0, 0, 0)
++        return ((sb_err,), sb_unchecked, 0, 0, 0, 0, ())
+     sandbox_cfg = _make_sandbox_ctx(
+         driver, driver_name, legacy_root, "", _resolve_target_venv(opts),
+         paths["python_exe"], test_runner, "kp4", None,
+     )
+     u_f, passed, failed, hits, darks = _run_kp4_unit_checks(
+-        adapter, units, policy, target_root, paths, sandbox_cfg
+-    )
+-    return (u_f, sb_unchecked, passed, failed, hits, darks)
++        ports, units, policy, target_root, paths, sandbox_cfg
++    )
++    rep_f, rep_unch, rep_details = _replay_kp4_baseline_tests(target_root, baseline_data, sandbox_cfg, ports)
++    return (u_f + rep_f, sb_unchecked + rep_unch, passed, failed, hits, darks, rep_details)
+ 
+ 
+ def _evaluate_kp4_with_snaps(
+-    legacy_root: str,
+-    target_root: str,
+-    preserve_ok: bool,
+-    leg_snap: ir_core.RepoSnapshot,
+-    tgt_snap: ir_core.RepoSnapshot,
+-    parsed: tuple,
+-    paths: dict[str, str],
+-    opts: tuple[tuple[str, str], ...],
+-    test_runner: str,
+-    base_findings: list[Finding],
+-    as_json: bool,
++    legacy_root: str, target_root: str, preserve_ok: bool, leg_snap: ir_core.RepoSnapshot,
++    tgt_snap: ir_core.RepoSnapshot, parsed: tuple, paths: dict[str, str],
++    opts: tuple[tuple[str, str], ...], test_runner: str, base_findings: list[Finding], as_json: bool,
+ ) -> tuple[FactEnvelope, str]:
+-    policy, _, _, _, units = parsed
+-    adapter, adapter_err = _safe_get_adapter(policy.lang or "python")
+-    if adapter_err is not None:
+-        base_findings.append(adapter_err)
+-        return _seal_and_format("gate", "local_gates.gate.kp4", _kp4_details(preserve_ok, 0, 0), (), tuple(base_findings), as_json)
++    policy, _, _, surfaces, units = parsed
++    active_units = tuple(u for u in units if u.cut_scope in _ACTIVE_SCOPES)
++    baseline_data, pre_unch, pre_f = _run_pre_gate_guards(legacy_root, paths, opts, units, surfaces, active_units)
++    base_findings.extend(pre_f)
++    adapter, test_supply, toolchain_supply, port_err = _safe_get_lang_ports(policy.lang or "python")
++    if port_err is not None:
++        base_findings.append(port_err)
++        return _seal_and_format("gate", "local_gates.gate.kp4", _kp4_details(preserve_ok, 0, 0), pre_unch, tuple(base_findings), as_json)
+     base_findings.extend(_check_kp4_structural(adapter, leg_snap, tgt_snap, parsed))
+-    u_f, sb_unchecked, passed, failed, hits, darks = _run_kp4_sandbox_units(
+-        legacy_root, target_root, adapter, policy, units, paths, opts, test_runner
++    u_f, sb_unch, passed, failed, hits, darks, rep_d = _run_kp4_sandbox_units(
++        legacy_root, target_root, (adapter, test_supply, toolchain_supply), policy, units, paths, opts, test_runner, baseline_data
+     )
+     base_findings.extend(u_f)
+-    details = _kp4_details(preserve_ok, passed, failed, hits, darks)
+-    return _seal_and_format("gate", "local_gates.gate.kp4", details, sb_unchecked, tuple(base_findings), as_json)
++    details = _kp4_details(preserve_ok, passed, failed, hits, darks, rep_d)
++    return _seal_and_format("gate", "local_gates.gate.kp4", details, pre_unch + sb_unch, tuple(base_findings), as_json)
+ 
+ 
+ def _evaluate_kp4_target(
+--- a/reharn/units/room_runner.py
++++ b/reharn/units/room_runner.py
+@@ -4,7 +4,7 @@
+ import json
+ import secrets
+ 
+-from reharn.adapters.registry import get_sandbox_driver
++from reharn.adapters import registry as adapter_registry
+ from reharn.core.ir_core import (
+     ChainLock,
+     DispatchContext,
+@@ -21,6 +21,7 @@
+     SystemFnCall,
+     SystemFnResult,
+     TargetPolicy,
++    TestDiscoveryPlan,
+     UnitContract,
+     seal_envelope,
+ )
+@@ -119,6 +120,16 @@
+     )
+ 
+ 
++def _resolve_probe_manifest(
++    manifest: RoomManifest, legacy_root: str, policy: TargetPolicy, probe_ctx: ProbeContext
++) -> RoomManifest:
++    driver = adapter_registry.get_sandbox_driver(manifest.driver_name)
++    toolchain = adapter_registry.get_toolchain_supply(policy.lang)
++    runtime_mounts = driver.resolve_runtime_mounts(legacy_root, probe_ctx.target_venv, None)
++    supply_mounts = toolchain.resolve_supply_mounts(legacy_root, probe_ctx.target_venv, None)
++    return _build_probe_manifest(manifest, probe_ctx, runtime_mounts + supply_mounts)
++
++
+ def _format_raw_test_summary(
+     out_bytes: bytes, err_bytes: bytes, fallback: str = "probe completed"
+ ) -> str:
+@@ -228,22 +239,22 @@
+     target_policy: TargetPolicy | None, probe_ctx: ProbeContext,
+     candidate_source: str, timeout_sec: int,
+ ) -> tuple[ProbeTrace, ChainLock, str]:
+-    test_dest = _join_path(manifest.work_dir, probe_ctx.blind_suite.test_file)
++    policy = _effective_target_policy(target_policy)
++    test_supply = adapter_registry.get_test_supply(policy.lang)
++    test_dest = test_supply.stage_blind_test_path(manifest.work_dir, probe_ctx.unit_id, probe_ctx.blind_suite.test_file)
+     write_atomic_text(test_dest, probe_ctx.blind_suite.test_source)
+-    policy = _effective_target_policy(target_policy)
+     spot_table, _, _, _ = adapter.parse_and_map(((probe_ctx.unit_file, candidate_source),), (), policy)
+     nonce = secrets.token_hex(16)
+-    argv, stdin_bytes = adapter.build_zone_pytest_invocation(
+-        probe_ctx.overlay_root, (test_dest,), spot_table, (probe_ctx.unit_module,), nonce, probe_ctx.target_venv
+-    )
+-    driver = get_sandbox_driver(manifest.driver_name)
+-    runtime_mounts = driver.resolve_runtime_mounts(legacy_root, probe_ctx.target_venv, None)
+-    probe_manifest = _build_probe_manifest(manifest, probe_ctx, runtime_mounts)
++    test_plan = TestDiscoveryPlan(test_paths=(test_dest,), doctest_paths=(), runner_hint="auto", config_files=(), extra_args=())
++    argv, stdin_bytes = test_supply.build_zone_probe_invocation(
++        probe_ctx.overlay_root, test_plan, spot_table, (probe_ctx.unit_module,), nonce, probe_ctx.target_venv
++    )
++    probe_manifest = _resolve_probe_manifest(manifest, legacy_root, policy, probe_ctx)
+     probe_timeout = timeout_sec
+     if probe_ctx.timeout_sec > 0:
+         probe_timeout = probe_ctx.timeout_sec
+     rc, out_b, err_b, fd_b = run_room_probe(probe_manifest, argv, stdin_bytes, probe_timeout)
+-    trace = adapter.parse_fd_trace(fd_b, nonce, rc)
++    trace = test_supply.parse_fd_trace(fd_b, nonce, rc)
+     lock_data = seal_chain_lock(spot_table, (trace,))
+     fb = f"exit_code={trace.exit_code} passed={trace.cases_passed} failed={trace.cases_failed}"
+     return (trace, lock_data, _format_raw_test_summary(out_b, err_b, fb))
+@@ -387,7 +398,7 @@
+     stdin_bytes: bytes,
+     timeout_sec: int,
+ ) -> tuple[int, bytes, bytes, bytes]:
+-    driver = get_sandbox_driver(manifest.driver_name)
++    driver = adapter_registry.get_sandbox_driver(manifest.driver_name)
+     return driver.run_in_room(manifest, argv, stdin_bytes, timeout_sec)
+ 
+ 
+@@ -396,7 +407,7 @@
+     steps: tuple[tuple[str, ...], ...],
+     timeout_sec: int,
+ ) -> PublishResult:
+-    driver = get_sandbox_driver(manifest.driver_name)
++    driver = adapter_registry.get_sandbox_driver(manifest.driver_name)
+     try:
+         return driver.run_publish_steps(manifest, steps, timeout_sec)
+     except ValueError as exc:
+--- a/reharn/units/stage_baseline_map.py
++++ b/reharn/units/stage_baseline_map.py
+@@ -19,9 +19,10 @@
+     SupplyMount,
+     SurfaceBaseline,
+     SystemFnResult,
++    TestDiscoveryPlan,
+     UncheckedItem,
+ )
+-from reharn.core.ports_core import LanguageAdapter
++from reharn.core.ports_core import LanguageAdapter, TestSupply, ToolchainSupply
+ from reharn.units import repo_io, room_runner, trust_store_io
+ 
+ 
+@@ -100,30 +101,38 @@
+     return ir_core.compute_fingerprint(json.dumps(pairs, sort_keys=True).encode("utf-8"))
+ 
+ 
+-def _build_surface_baseline(
+-    snapshot: RepoSnapshot, inv: PublicSurfaceInventory, test_paths: tuple[str, ...],
+-    live_files: tuple[str, ...], unchecked_scope: tuple[UncheckedItem, ...],
+-) -> tuple[SurfaceBaseline, str, str]:
+-    legacy_fp = ir_core.compute_fingerprint(
+-        json.dumps(list(snapshot.file_hashes), sort_keys=True).encode("utf-8")
+-    )
+-    surface_tests_fp = _compute_surface_tests_fp(snapshot, test_paths)
+-    inv_dict = {
++def _serialize_inventory(inv: PublicSurfaceInventory) -> dict[str, object]:
++    return {
+         "exports": list(inv.exports),
+         "signatures": [[k, v] for k, v in inv.signatures],
+         "cli_scripts": [[k, v] for k, v in inv.cli_scripts],
+         "env_keys": list(inv.env_keys),
+     }
++
++
++def _build_surface_baseline(
++    snapshot: RepoSnapshot, inv: PublicSurfaceInventory, test_paths: tuple[str, ...],
++    live_files: tuple[str, ...], unchecked_scope: tuple[UncheckedItem, ...],
++    baseline_test_count: int,
++) -> tuple[SurfaceBaseline, str, str]:
++    legacy_fp = ir_core.compute_fingerprint(
++        json.dumps(list(snapshot.file_hashes), sort_keys=True).encode("utf-8")
++    )
++    surface_tests_fp = _compute_surface_tests_fp(snapshot, test_paths)
++    inv_dict = _serialize_inventory(inv)
+     inv_json = json.dumps(inv_dict, sort_keys=True)
+     unchecked_list = [{"item": u.item, "reason": u.reason} for u in unchecked_scope]
+     base_dict: dict[str, object] = {
+         "legacy_fp": legacy_fp, "surfaces": [], "surface_tests_fp": surface_tests_fp,
+         "public_inventory": inv_dict, "live_files": list(live_files),
+-        "unchecked_scope": unchecked_list,
++        "unchecked_scope": unchecked_list, "baseline_test_count": baseline_test_count,
+     }
+     baseline_fp = ir_core.compute_fingerprint(json.dumps(base_dict, sort_keys=True).encode("utf-8"))
+     base_dict["baseline_fp"] = baseline_fp
+-    baseline = SurfaceBaseline(legacy_fp, (), surface_tests_fp, inv, live_files, baseline_fp, unchecked_scope)
++    baseline = SurfaceBaseline(
++        legacy_fp, (), surface_tests_fp, inv, live_files,
++        baseline_fp, unchecked_scope, baseline_test_count,
++    )
+     return (baseline, json.dumps(base_dict, sort_keys=True), inv_json)
+ 
+ 
+@@ -158,23 +167,42 @@
+     return legacy_root
+ 
+ 
++def _merge_mounts(
++    base: tuple[SupplyMount, ...], extra: tuple[SupplyMount, ...],
++) -> tuple[SupplyMount, ...]:
++    merged = list(base)
++    seen = set(base)
++    for mount in extra:
++        if mount not in seen:
++            merged.append(mount)
++            seen.add(mount)
++    return tuple(merged)
++
++
+ def _execute_kp0_probe(
+-    legacy_root: str, kp0_scratch: str, adapter: LanguageAdapter,
+-    config: HarnessConfig, spot_table: SpotTable, test_paths: tuple[str, ...],
++    legacy_root: str, kp0_scratch: str, test_supply: TestSupply,
++    toolchain_supply: ToolchainSupply, config: HarnessConfig,
++    spot_table: SpotTable, test_plan: TestDiscoveryPlan,
+ ) -> ProbeTrace:
+     repo_io.write_atomic_text(f"{kp0_scratch}/.keep", "")
+     driver = adapter_registry.get_sandbox_driver(config.room_driver)
+-    mounts = driver.resolve_runtime_mounts(legacy_root, config.target_venv, config.wheelhouse_dir)
++    base_mounts = driver.resolve_runtime_mounts(
++        legacy_root, config.target_venv, config.wheelhouse_dir
++    )
++    supply_mounts = toolchain_supply.resolve_supply_mounts(
++        legacy_root, config.target_venv, config.wheelhouse_dir
++    )
++    mounts = _merge_mounts(base_mounts, supply_mounts)
+     probe_root = _resolve_probe_root(legacy_root, config.room_driver, mounts)
+     nonce = secrets.token_hex(16)
+-    argv, stdin_bytes = adapter.build_zone_pytest_invocation(
+-        probe_root, test_paths, spot_table, (), nonce, config.target_venv
++    argv, stdin_bytes = test_supply.build_zone_probe_invocation(
++        probe_root, test_plan, spot_table, (), nonce, config.target_venv
+     )
+     kp0_manifest = _build_kp0_manifest(kp0_scratch, config, mounts)
+     exit_code, _out, _err, fd_bytes = room_runner.run_room_probe(
+         kp0_manifest, argv, stdin_bytes, config.http_timeout_sec
+     )
+-    return adapter.parse_fd_trace(fd_bytes, nonce, exit_code)
++    return test_supply.parse_fd_trace(fd_bytes, nonce, exit_code)
+ 
+ 
+ def _evaluate_kp0_trace(trace: ProbeTrace, test_paths: tuple[str, ...]) -> FactEnvelope:
+@@ -212,26 +240,27 @@
+ 
+ 
+ def _run_kp0_zone(
+-    legacy_root: str, kp0_scratch: str, adapter: LanguageAdapter,
++    legacy_root: str, kp0_scratch: str,
++    ports: tuple[LanguageAdapter, TestSupply, ToolchainSupply],
+     config: HarnessConfig, snapshot: RepoSnapshot,
+ ) -> tuple[FactEnvelope, tuple[str, str, str] | None]:
++    adapter, test_supply, toolchain_supply = ports
+     py_files = _filter_python_files(snapshot.files)
+     spot_table, _metrics, _loads, unchecked_items = adapter.observe_legacy(py_files)
+-    test_paths = adapter.discover_legacy_tests(tuple(p for p, _ in snapshot.files))
+-    if not test_paths:
++    plan = test_supply.discover_test_plan(tuple(p for p, _ in snapshot.files), snapshot.files)
++    all_test_paths = tuple(dict.fromkeys(plan.test_paths + plan.doctest_paths))
++    if not all_test_paths:
+         raw = _fail_envelope("zone_legacy", "KP0_NO_TESTS", legacy_root, "No legacy tests discovered")
+         return (pipeline_core.evaluate_kp_transition("KP0", (raw,)), None)
+-    source_files = _filter_non_test_python(py_files, test_paths)
+-    inv = adapter.extract_public_surface(
+-        source_files, _find_file_text(snapshot.files, "pyproject.toml")
+-    )
+-    trace = _execute_kp0_probe(legacy_root, kp0_scratch, adapter, config, spot_table, test_paths)
+-    kp0_env = _evaluate_kp0_trace(trace, test_paths)
++    source_files = _filter_non_test_python(py_files, plan.test_paths)
++    inv = adapter.extract_public_surface(source_files, _find_file_text(snapshot.files, "pyproject.toml"))
++    trace = _execute_kp0_probe(legacy_root, kp0_scratch, test_supply, toolchain_supply, config, spot_table, plan)
++    kp0_env = _evaluate_kp0_trace(trace, all_test_paths)
+     if ir_core.resolve_exit_code((kp0_env,)) != 0:
+         return (kp0_env, None)
+     live_files = _extract_live_files(spot_table, trace.hit_spots)
+     baseline, baseline_json, inv_json = _build_surface_baseline(
+-        snapshot, inv, test_paths, live_files, unchecked_items
++        snapshot, inv, all_test_paths, live_files, unchecked_items, trace.cases_passed
+     )
+     return (kp0_env, (baseline_json, inv_json, baseline.baseline_fp))
+ 
+@@ -249,28 +278,32 @@
+     return (config, None)
+ 
+ 
+-def _resolve_adapter(lang: str) -> tuple[LanguageAdapter | None, FactEnvelope | None]:
++def _resolve_ports(
++    lang: str,
++) -> tuple[tuple[LanguageAdapter, TestSupply, ToolchainSupply] | None, FactEnvelope | None]:
+     try:
+         adapter = adapter_registry.get_language_adapter(lang)
++        test_supply = adapter_registry.get_test_supply(lang)
++        toolchain_supply = adapter_registry.get_toolchain_supply(lang)
+     except (KeyError, ValueError) as exc:
+         raw = _fail_envelope("zone_legacy", "KP0_UNKNOWN_LANG", lang, str(exc))
+         return (None, pipeline_core.evaluate_kp_transition("KP0", (raw,)))
+-    return (adapter, None)
++    return ((adapter, test_supply, toolchain_supply), None)
+ 
+ 
+ def _prepare_kp0_inputs(
+     legacy_root: str, lang: str,
+-) -> tuple[tuple[HarnessConfig, LanguageAdapter] | None, FactEnvelope | None, str]:
++) -> tuple[tuple[HarnessConfig, tuple[LanguageAdapter, TestSupply, ToolchainSupply]] | None, FactEnvelope | None, str]:
+     config, cfg_err = _load_config_safe(legacy_root, "zone_legacy")
+     if cfg_err is not None:
+         return (None, pipeline_core.evaluate_kp_transition("KP0", (cfg_err,)), "KP0 config error")
+     if config is None:
+         raw = _fail_envelope("zone_legacy", "CONFIG_LOAD_ERROR", legacy_root, "Missing config")
+         return (None, pipeline_core.evaluate_kp_transition("KP0", (raw,)), "KP0 config error")
+-    adapter, ad_err = _resolve_adapter(lang)
+-    if adapter is None:
++    ports, ad_err = _resolve_ports(lang)
++    if ports is None:
+         return (None, ad_err, "KP0 unknown language")
+-    return ((config, adapter), None, "")
++    return ((config, ports), None, "")
+ 
+ 
+ def _extract_map_markdown(payload_json: str | None) -> str | None:
+@@ -524,9 +557,10 @@
+     kp0_inputs, prep_err, prep_msg = _prepare_kp0_inputs(legacy_root, lang)
+     if kp0_inputs is None:
+         return (prep_err, prep_msg)
+-    config, adapter = kp0_inputs
++    config, ports = kp0_inputs
++    adapter = ports[0]
+     snapshot = repo_io.read_repo_snapshot(legacy_root, None)
+-    kp0_env, kp0_out = _run_kp0_zone(legacy_root, layout["kp0_scratch"], adapter, config, snapshot)
++    kp0_env, kp0_out = _run_kp0_zone(legacy_root, layout["kp0_scratch"], ports, config, snapshot)
+     if kp0_out is None:
+         return (kp0_env, "KP0 failed")
+     baseline_json, inv_json, baseline_fp = kp0_out
+--- a/reharn/units/stage_unit_verify.py
++++ b/reharn/units/stage_unit_verify.py
+@@ -39,12 +39,18 @@
+     SurfaceEntry,
+     SystemFnResult,
+     TargetPolicy,
++    TestDiscoveryPlan,
+     UncheckedItem,
+     UnitContract,
+     UnitDiagnosisPackage,
+     UnitSlice,
+ )
+-from reharn.core.ports_core import LanguageAdapter, SandboxDriver
++from reharn.core.ports_core import (
++    LanguageAdapter,
++    SandboxDriver,
++    TestSupply,
++    ToolchainSupply,
++)
+ from reharn.units import repo_io, room_runner, trust_store_io
+ 
+ 
+@@ -220,6 +226,38 @@
+     return PublicSurfaceInventory(exports, sigs, clis, env_keys)
+ 
+ 
++def _parse_baseline_test_count(baseline_json: str | None) -> int:
++    data = _parse_json_obj(baseline_json)
++    if data is None:
++        return 0
++    raw = data.get("baseline_test_count", 0)
++    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
++        return 0
++    return raw
++
++
++def _collect_test_config_texts(files: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
++    names = ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
++    out: list[tuple[str, str]] = []
++    for rel_path, content in files:
++        base = rel_path.replace("\\", "/").rsplit("/", 1)[-1]
++        if base in names:
++            out.append((rel_path, content))
++    return tuple(out)
++
++
++def _merge_mounts(*groups: tuple[SupplyMount, ...]) -> tuple[SupplyMount, ...]:
++    seen: set[tuple[str, str, str, bool]] = set()
++    merged: list[SupplyMount] = []
++    for group in groups:
++        for mount in group:
++            key = (mount.kind, mount.source_path, mount.target_path, mount.read_only)
++            if key not in seen:
++                seen.add(key)
++                merged.append(mount)
++    return tuple(merged)
++
++
+ def _replace_pair(pairs: tuple[tuple[str, str], ...], key: str, value: str) -> tuple[tuple[str, str], ...]:
+     mapping = dict(pairs)
+     mapping[key] = value
+@@ -682,29 +720,43 @@
+ def _kp4_scratch_mounts(ctx: _Kp4Ctx) -> tuple[str, tuple[SupplyMount, ...]]:
+     kp4_scratch = ctx.layout["repo_dir"] + "/kp4_scratch"
+     repo_io.write_atomic_text(kp4_scratch + "/.ready", "")
+-    target_ro = SupplyMount(kind="legacy_ro", source_path=ctx.target_root, target_path=ctx.target_root, read_only=True)
+-    mounts = ctx.driver.resolve_runtime_mounts(ctx.target_root, ctx.config.target_venv, ctx.config.wheelhouse_dir) + (target_ro,)
+-    return (kp4_scratch, mounts)
++    toolchain: ToolchainSupply = adapter_registry.get_toolchain_supply(ctx.policy.lang)
++    rt_mounts = ctx.driver.resolve_runtime_mounts(ctx.target_root, ctx.config.target_venv, ctx.config.wheelhouse_dir)
++    sup_mounts = toolchain.resolve_supply_mounts(ctx.target_root, ctx.config.target_venv, ctx.config.wheelhouse_dir)
++    target_ro = (SupplyMount(kind="legacy_ro", source_path=ctx.target_root, target_path=ctx.target_root, read_only=True),)
++    return (kp4_scratch, _merge_mounts(rt_mounts, sup_mounts, target_ro))
++
++
++def _evaluate_zone_findings(
++    ctx: _Kp4Ctx, spot_table: SpotTable, lock: ChainLock, trace: ProbeTrace,
++) -> tuple[Finding, ...]:
++    findings = list(zone_chain_core.verify_zero_dark_and_mocks(lock, spot_table))
++    baseline_test_count = _parse_baseline_test_count(ctx.baseline_json)
++    findings.extend(zone_chain_core.verify_test_count_preserved(baseline_test_count, trace.cases_passed, ctx.target_root))
++    if trace.exit_code != 0 or trace.cases_failed > 0 or trace.fault_origin != "none":
++        findings.append(Finding("KP4_ZONE_TEST_FAILURE", "BLOCKING", "system", ctx.target_root, trace.fault_origin, ""))
++    return tuple(findings)
+ 
+ 
+ def _gate_zone(ctx: _Kp4Ctx, spot_table: SpotTable) -> tuple[FactEnvelope, ChainLock, ProbeTrace | None]:
+-    tests = ctx.adapter.discover_legacy_tests(tuple(p for p, _ in ctx.target_snap.files))
+-    if not tests:
++    test_supply: TestSupply = adapter_registry.get_test_supply(ctx.policy.lang)
++    plan: TestDiscoveryPlan = test_supply.discover_test_plan(
++        tuple(p for p, _ in ctx.target_snap.files), _collect_test_config_texts(ctx.target_snap.files),
++    )
++    if not plan.test_paths and not plan.doctest_paths:
+         return (_fail_envelope("zone", "KP4_NO_TESTS", ctx.target_root, "No zone tests discovered"), zone_chain_core.seal_chain_lock(spot_table, ()), None)
+     nonce = secrets.token_hex(16)
+     cut_mods = tuple(_module_from_file(u.file) for u in ctx.units)
+-    argv, stdin_b = ctx.adapter.build_zone_pytest_invocation(ctx.target_root, tests, spot_table, cut_mods, nonce, ctx.config.target_venv)
++    argv, stdin_b = test_supply.build_zone_probe_invocation(ctx.target_root, plan, spot_table, cut_mods, nonce, ctx.config.target_venv)
+     kp4_scratch, mounts = _kp4_scratch_mounts(ctx)
+     manifest, mf = room_core.build_room_manifest("KP4", "overall_auditor", None, kp4_scratch, ctx.config, (), mounts, True)
+     if manifest is None:
+         return (ir_core.seal_envelope("zone", "system", ("zone_tests",), (), mf), zone_chain_core.seal_chain_lock(spot_table, ()), None)
+     rc, _out, _err, fd_b = room_runner.run_room_probe(manifest, argv, stdin_b, ctx.config.http_timeout_sec)
+-    trace = ctx.adapter.parse_fd_trace(fd_b, nonce, rc)
++    trace = test_supply.parse_fd_trace(fd_b, nonce, rc)
+     lock = zone_chain_core.seal_chain_lock(spot_table, (trace,))
+-    findings = list(zone_chain_core.verify_zero_dark_and_mocks(lock, spot_table))
+-    if trace.exit_code != 0 or trace.cases_failed > 0 or trace.fault_origin != "none":
+-        findings.append(Finding("KP4_ZONE_TEST_FAILURE", "BLOCKING", "system", ctx.target_root, trace.fault_origin, ""))
+-    return (ir_core.seal_envelope("zone", "system", ("zone_tests", ctx.target_root), (), tuple(findings)), lock, trace)
++    findings = _evaluate_zone_findings(ctx, spot_table, lock, trace)
++    return (ir_core.seal_envelope("zone", "system", ("zone_tests", ctx.target_root), (), findings), lock, trace)
+ 
+ 
+ def _gate_public_surface(ctx: _Kp4Ctx) -> tuple[FactEnvelope, PublicSurfaceDiff | None]:
+@@ -728,14 +780,17 @@
+     return ir_core.seal_envelope("handoff", "system", ("cross_unit_handoffs",), (), findings)
+ 
+ 
++def _select_publish_tests_dir(target_snap: RepoSnapshot) -> str:
++    for path, _ in target_snap.files:
++        if path.startswith("surface_tests/"):
++            return "surface_tests"
++    return "tests"
++
++
+ def _gate_publish(ctx: _Kp4Ctx) -> tuple[FactEnvelope, PublishResult | None]:
+-    tests_dir = "tests"
+-    for path, _ in ctx.target_snap.files:
+-        if path.startswith("surface_tests/"):
+-            tests_dir = "surface_tests"
+-            break
+-    abs_tests_dir = ctx.target_root.rstrip("/") + "/" + tests_dir
+-    steps = ctx.adapter.build_publish_steps(ctx.target_root, abs_tests_dir, ctx.config.wheelhouse_dir, ctx.config.target_venv, ctx.policy)
++    abs_tests_dir = ctx.target_root.rstrip("/") + "/" + _select_publish_tests_dir(ctx.target_snap)
++    toolchain: ToolchainSupply = adapter_registry.get_toolchain_supply(ctx.policy.lang)
++    steps = toolchain.build_publish_steps(ctx.target_root, abs_tests_dir, ctx.config.wheelhouse_dir, ctx.config.target_venv, ctx.policy)
+     kp4_scratch, mounts = _kp4_scratch_mounts(ctx)
+     manifest, mf = room_core.build_room_manifest("KP4", "overall_auditor", None, kp4_scratch, ctx.config, ("PATH",), mounts, False)
+     if manifest is None:
+--- a/tests/test_e2e_open_repo.py
++++ b/tests/test_e2e_open_repo.py
+@@ -546,20 +546,25 @@
+                 server.server_close()
+ 
+     def test_b1_b2_b3_b4_b5_b6_b7_and_kp4_unchecked_negative_guards(self) -> None:
+-        from reharn.adapters.registry import get_language_adapter
++        from reharn.adapters.registry import get_test_supply
+         from reharn.units import room_runner, stage_baseline_map, stage_unit_verify
+ 
+         # B4: src/-layout module stripping for MOCK_CUT
+         self.assertEqual(stage_unit_verify._module_from_file("src/minilib/core.py"), "minilib.core")
+ 
+         # B5: unittest runner fails closed when 0 tests collected
+-        adapter = get_language_adapter("python")
++        test_supply = get_test_supply("python")
+         with tempfile.TemporaryDirectory() as tmp:
+             empty_dir = pathlib.Path(tmp) / "empty"
+             empty_dir.mkdir()
+             (empty_dir / "test_empty.py").write_text("x = 1\n", encoding="utf-8")
+-            argv, stdin_b = adapter.build_zone_pytest_invocation(
+-                str(empty_dir), ("test_empty.py",), ir_core.SpotTable(()), (), "n1", None
++            argv, stdin_b = test_supply.build_zone_probe_invocation(
++                str(empty_dir),
++                ir_core.TestDiscoveryPlan(("test_empty.py",), (), "auto", (), ()),
++                ir_core.SpotTable(()),
++                (),
++                "n1",
++                None,
+             )
+             r_fd, w_fd = os.pipe()
+             if r_fd == 3:
+@@ -589,7 +594,7 @@
+                     break
+                 fd3 += chunk
+             os.close(r_fd)
+-            trace = adapter.parse_fd_trace(fd3, "n1", proc.returncode)
++            trace = test_supply.parse_fd_trace(fd3, "n1", proc.returncode)
+             self.assertEqual(trace.fault_origin, "environment_error")
+             self.assertEqual(trace.cases_passed, 0)
+ 

@@ -14,9 +14,19 @@ LANGUAGE_ADAPTER_REQUIRED_OPS: tuple[str, ...] = (
     "validate_signatures",
     "extract_static_env",
     "validate_blind_test_ast",
-    "discover_legacy_tests",
-    "build_zone_pytest_invocation",
+)
+
+TEST_SUPPLY_REQUIRED_OPS: tuple[str, ...] = (
+    "discover_test_plan",
+    "stage_blind_test_path",
+    "build_zone_probe_invocation",
     "parse_fd_trace",
+)
+
+TOOLCHAIN_SUPPLY_REQUIRED_OPS: tuple[str, ...] = (
+    "check_toolchain",
+    "resolve_supply_mounts",
+    "build_check_steps",
     "build_publish_steps",
 )
 
@@ -39,9 +49,21 @@ class LanguageAdapter:
     validate_signatures: Callable[..., object]
     extract_static_env: Callable[..., object]
     validate_blind_test_ast: Callable[..., object]
-    discover_legacy_tests: Callable[..., object]
-    build_zone_pytest_invocation: Callable[..., object]
+
+
+@dataclass(frozen=True)
+class TestSupply:
+    discover_test_plan: Callable[..., object]
+    stage_blind_test_path: Callable[..., object]
+    build_zone_probe_invocation: Callable[..., object]
     parse_fd_trace: Callable[..., object]
+
+
+@dataclass(frozen=True)
+class ToolchainSupply:
+    check_toolchain: Callable[..., object]
+    resolve_supply_mounts: Callable[..., object]
+    build_check_steps: Callable[..., object]
     build_publish_steps: Callable[..., object]
 
 
@@ -115,6 +137,30 @@ def validate_language_adapter(
         kind="language_adapter",
         plugin_id=lang,
         required_ops=LANGUAGE_ADAPTER_REQUIRED_OPS,
+        exported_ops=exported_ops,
+    )
+
+
+def validate_test_supply(
+    lang: str,
+    exported_ops: tuple[str, ...],
+) -> tuple[Finding, ...]:
+    return _validate_port_ops(
+        kind="test_supply",
+        plugin_id=lang,
+        required_ops=TEST_SUPPLY_REQUIRED_OPS,
+        exported_ops=exported_ops,
+    )
+
+
+def validate_toolchain_supply(
+    lang: str,
+    exported_ops: tuple[str, ...],
+) -> tuple[Finding, ...]:
+    return _validate_port_ops(
+        kind="toolchain_supply",
+        plugin_id=lang,
+        required_ops=TOOLCHAIN_SUPPLY_REQUIRED_OPS,
         exported_ops=exported_ops,
     )
 

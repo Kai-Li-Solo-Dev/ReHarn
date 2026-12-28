@@ -16,14 +16,19 @@ from reharn.core.ir_core import (
 )
 
 
-def _make_finding(code: str, pointer: str, message: str) -> Finding:
+def _make_finding(
+    code: str,
+    pointer: str,
+    message: str,
+    suggestion: str = "Ensure 0 DARK spots and 0 MOCK_CUT on reconstructed backbone.",
+) -> Finding:
     return Finding(
         code=code,
         severity="BLOCKING",
         unit_id="zone_chain_core",
         pointer=pointer,
         message=message,
-        suggestion="Ensure 0 DARK spots and 0 MOCK_CUT on reconstructed backbone.",
+        suggestion=suggestion,
     )
 
 
@@ -154,6 +159,24 @@ def verify_zero_dark_and_mocks(
         findings.append(_make_finding("ZONE_DARK_SPOT", spot_id, f"Dark spot: {spot_id}"))
     findings.extend(_uncovered_spot_findings(lock_data, current_spots))
     return tuple(findings)
+
+
+def verify_test_count_preserved(
+    baseline_passed: int,
+    post_passed: int,
+    pointer: str,
+) -> tuple[Finding, ...]:
+    if baseline_passed <= 0:
+        return ()
+    if post_passed >= baseline_passed:
+        return ()
+    finding = _make_finding(
+        "TEST_COUNT_REGRESSION",
+        pointer,
+        f"Passed test count regressed from {baseline_passed} to {post_passed}.",
+        "Restore missing or failing tests so post_passed >= baseline_passed.",
+    )
+    return (finding,)
 
 
 def _is_clean_trace(trace: ProbeTrace) -> bool:

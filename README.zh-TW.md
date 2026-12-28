@@ -1,4 +1,4 @@
-# ReHarn 0.4.3
+# ReHarn 0.5.0
 
 > [English](README.md) | **繁體中文**
 
@@ -13,6 +13,10 @@ ReHarn 專為開發者修補與加固既有專案而設計：它會掃描真實�
 
 ## 已驗證成果
 
+- **ReHarn `0.5.0` Core vs. Supply 四介面重構與防偽造加固自我升級** — 以 ReHarn 重構自身（`c70e12a` → `0.5.0`，24 單元：10 個 `preserve` 單元 / 17 檔 SHA-256 完全一致，13 個 `adapt` 單元 + 1 個全新 `py_toolchain` 單元），將原本混雜的 `LanguageAdapter` 拆分為 4 個語言無關 Supply Port（`LanguageAdapter`、`TestSupply`、`ToolchainSupply`、`SandboxDriver`），導入雙行程 Parent Supervisor（父行程獨占 `nonce` + FD-3、`PR_SET_DUMPABLE=0`、防死鎖 framed pipe）、無條件 `FORBIDDEN_PROBE_TAMPER` 封鎖、排除 docstring 行數 + `--doctest-modules` 探索 + `verify_test_count_preserved` 防測試數退化、單檔 `--noconftest` 盲測隔離、純唯讀 `doctor --venv` `pip` 檢查，以及 Host-Agent 收據保管閘門（第 14 個 CLI 指令 `reharn record-audit`、`LEGACY_ROOT_MUTATED` KP0 雜湊比對、零暗點阻擋）。**`538` 項盲測 + `240` 子測試全過**、**`3/3` 真實 `bwrap` E2E 通過**、**Claude Opus KP1c & KP4 `VERDICT: PASS`**。
+  - 簽核自我升級補丁：[`benchmarks/patches/reharn_self_c70e12a_kp4.diff`](benchmarks/patches/reharn_self_c70e12a_kp4.diff)
+- **ReHarn `0.4.4` Host-Agent 沙盒保管與雙層掃描自我升級** — 以 ReHarn 重構自身（`d3bb949` → `0.4.4`，23 單元：14 個 `preserve` 單元 / 21 檔 SHA-256 完全一致，9 個 `adapt` 單元），將 Host-Agent `scan`/`gate kp3`/`gate kp4` 全數接入 OS `bwrap`/`seatbelt` + Zone FD-3（預設 fail-closed）、加入完整 Map-to-Env 熱點與 `scan --unit <id>`、原生 Anthropic `/v1/messages` 支援與 `reharn --help`。**`426` 項盲測 + `89` 子測試全過**、**`3/3` 真實 `bwrap` E2E 通過**、**Claude Opus KP1c & KP4 `VERDICT: PASS`**。
+  - 簽核自我升級補丁：[`benchmarks/patches/reharn_self_d3bb949_kp4.diff`](benchmarks/patches/reharn_self_d3bb949_kp4.diff)
 - **`lexiforest/curl_cffi`（`0.18.0b1` @ `2002eb0`，Scale 2）** — 3 單元手術式安全重構（`cookies.py`、`cache.py`、`utils.py`；將 480 行 `CC=115` 的 `set_curl_options()` 拆解至 `CC <= 6`、`lines <= 25`），**25/28 檔（89.3%）`preserve` 位元組完全一致**、`0` PublicSurface 破壞、**`129` 項盲測全過**、**`462` 項上游社群 pytest 全過**（`296` 核心測試 + `166` async/impersonate/upload，零回歸），**Claude Opus KP1c & KP4 `VERDICT: PASS`**。
   - 簽核補丁：[`benchmarks/patches/curl_cffi_2002eb0_kp4.diff`](benchmarks/patches/curl_cffi_2002eb0_kp4.diff)
 - **`jaraco/jaraco.context`（`v6.0.1` @ `088151e`，CVE-2026-23949）** — 單單元安全重構（`jaraco/context/__init__.py`），封死 Zip Slip 路徑穿越（`foo/../../pwned.txt`、`foo//etc/passwd`、`served/link -> ..` 實測從 `ALLOWED` 翻轉為 `BLOCKED`），`CC <= 5`、`nesting <= 3`、`lines <= 16`、`0` load events、**`63` 項盲測全過**，**Claude Opus KP1c & KP4 `VERDICT: PASS`**。

@@ -154,6 +154,16 @@ class SurfaceBaseline:
     live_files: tuple[str, ...]
     baseline_fp: str
     unchecked_scope: tuple[UncheckedItem, ...] = ()
+    baseline_test_count: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class TestDiscoveryPlan:
+    test_paths: tuple[str, ...]
+    doctest_paths: tuple[str, ...]
+    runner_hint: str
+    config_files: tuple[str, ...]
+    extra_args: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -495,6 +505,7 @@ IR_RECORD_TYPES: tuple[type, ...] = (
     PublicSurfaceInventory,
     PublicSurfaceDiff,
     SurfaceBaseline,
+    TestDiscoveryPlan,
     UnitContract,
     SignatureIR,
     UnitSlice,
@@ -590,6 +601,46 @@ def _check_surface_baseline_unchecked(record: SurfaceBaseline) -> tuple[str, ...
     return tuple(errors)
 
 
+def _check_surface_baseline_test_count(record: SurfaceBaseline) -> tuple[str, ...]:
+    val = record.baseline_test_count
+    if isinstance(val, bool) or not isinstance(val, int):
+        return ("invalid_field_type:SurfaceBaseline.baseline_test_count:expected_int",)
+    if val < 0:
+        return ("invalid_field_value:SurfaceBaseline.baseline_test_count:expected_non_negative",)
+    return ()
+
+
+def _check_surface_baseline(record: SurfaceBaseline) -> tuple[str, ...]:
+    errors = list(_check_surface_baseline_unchecked(record))
+    errors.extend(_check_surface_baseline_test_count(record))
+    return tuple(errors)
+
+
+def _check_str_tuple_field(field_path: str, value: object) -> tuple[str, ...]:
+    if not isinstance(value, tuple):
+        return (f"invalid_field_type:{field_path}:expected_tuple",)
+    errors: list[str] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, str):
+            errors.append(f"invalid_item_type:{field_path}[{idx}]:expected_str")
+    return tuple(errors)
+
+
+def _check_test_discovery_plan(record: TestDiscoveryPlan) -> tuple[str, ...]:
+    errors: list[str] = []
+    if not isinstance(record.runner_hint, str):
+        errors.append("invalid_field_type:TestDiscoveryPlan.runner_hint:expected_str")
+    fields = (
+        ("TestDiscoveryPlan.test_paths", record.test_paths),
+        ("TestDiscoveryPlan.doctest_paths", record.doctest_paths),
+        ("TestDiscoveryPlan.config_files", record.config_files),
+        ("TestDiscoveryPlan.extra_args", record.extra_args),
+    )
+    for field_path, value in fields:
+        errors.extend(_check_str_tuple_field(field_path, value))
+    return tuple(errors)
+
+
 def _check_tuple_items(path: str, items: tuple[object, ...]) -> tuple[str, ...]:
     errors: list[str] = []
     for idx, item in enumerate(items):
@@ -655,5 +706,7 @@ def validate_ir_record(record: object) -> tuple[str, ...]:
         return (f"unregistered_ir_type:{type(record).__name__}",)
     errors = list(_check_dataclass_fields(type(record).__name__, record))
     if isinstance(record, SurfaceBaseline):
-        errors.extend(_check_surface_baseline_unchecked(record))
+        errors.extend(_check_surface_baseline(record))
+    if isinstance(record, TestDiscoveryPlan):
+        errors.extend(_check_test_discovery_plan(record))
     return tuple(errors)

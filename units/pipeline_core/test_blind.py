@@ -84,9 +84,9 @@ def _sample_audit_report(
 
 
 class TestRegisteredCommands(unittest.TestCase):
-    def test_thirteen_commands_registered(self) -> None:
+    def test_fourteen_commands_registered(self) -> None:
         cmds = list_registered_commands()
-        self.assertEqual(len(cmds), 13)
+        self.assertEqual(len(cmds), 14)
         by_name = {name: (desc, is_porcelain) for name, desc, is_porcelain in cmds}
         expected_porcelain = {
             "scan-reconstruct": True,
@@ -104,6 +104,7 @@ class TestRegisteredCommands(unittest.TestCase):
             "report",
             "doctor",
             "init",
+            "record-audit",
         )
         for name, flag in expected_porcelain.items():
             self.assertIn(name, by_name)
@@ -337,7 +338,7 @@ class TestParseCliArgsHelpAndHardeningFlags(unittest.TestCase):
             self.assertEqual(findings_j, ())
 
     def test_subcommand_help_and_topic_variants(self) -> None:
-        for subcmd in ("scan", "gate", "verify", "doctor", "prepare-unit"):
+        for subcmd in ("scan", "gate", "verify", "doctor", "prepare-unit", "record-audit"):
             for hflag in ("--help", "-h"):
                 cmd, flags, findings = parse_cli_args((subcmd, hflag))
                 self.assertEqual(cmd, "help")
@@ -353,6 +354,11 @@ class TestParseCliArgsHelpAndHardeningFlags(unittest.TestCase):
         self.assertEqual(cmd_t, "help")
         self.assertEqual(dict(flags_t), {"--topic": "scan"})
         self.assertEqual(findings_t, ())
+
+        cmd_ra, flags_ra, findings_ra = parse_cli_args(("help", "record-audit"))
+        self.assertEqual(cmd_ra, "help")
+        self.assertEqual(dict(flags_ra), {"--topic": "record-audit"})
+        self.assertEqual(findings_ra, ())
 
     def test_unknown_command_with_help_still_rejected(self) -> None:
         cmd, flags, findings = parse_cli_args(("bogus-cmd", "--help"))
@@ -391,11 +397,94 @@ class TestParseCliArgsHelpAndHardeningFlags(unittest.TestCase):
             ("init", "--allow-unsandboxed"),
             ("report", "--legacy-repo", "/r", "--allow-unsandboxed"),
             ("export-patch", "--legacy-repo", "/r", "--allow-unsandboxed"),
+            (
+                "record-audit",
+                "--stage",
+                "kp1c",
+                "--report",
+                "/r.json",
+                "--legacy-repo",
+                "/repo",
+                "--allow-unsandboxed",
+            ),
         )
         for argv in rejected_cases:
             _, _, findings = parse_cli_args(argv)
             self.assertIn("CLI_INVALID_FLAG", [f.code for f in findings])
             self.assertIn("--allow-unsandboxed", [f.pointer for f in findings])
+
+    def test_allow_unverified_receipts_strictly_scoped_to_gate(self) -> None:
+        for stage in ("kp1", "kp3", "kp4"):
+            cmd_pos, flags_pos, f_pos = parse_cli_args(
+                ("gate", stage, "--legacy-repo", "/repo", "--allow-unverified-receipts")
+            )
+            self.assertEqual(cmd_pos, "gate")
+            self.assertEqual(f_pos, ())
+            self.assertEqual(
+                dict(flags_pos),
+                {
+                    "--allow-unverified-receipts": "true",
+                    "--legacy-repo": "/repo",
+                    "--stage": stage,
+                },
+            )
+
+            cmd_flag, flags_flag, f_flag = parse_cli_args(
+                (
+                    "gate",
+                    "--stage",
+                    stage,
+                    "--legacy-repo",
+                    "/repo",
+                    "--allow-unverified-receipts",
+                    "--allow-unsandboxed",
+                    "--json",
+                )
+            )
+            self.assertEqual(cmd_flag, "gate")
+            self.assertEqual(f_flag, ())
+            self.assertEqual(
+                dict(flags_flag),
+                {
+                    "--allow-unsandboxed": "true",
+                    "--allow-unverified-receipts": "true",
+                    "--json": "true",
+                    "--legacy-repo": "/repo",
+                    "--stage": stage,
+                },
+            )
+
+        rejected_cases = (
+            ("scan", "--legacy-repo", "/repo", "--allow-unverified-receipts"),
+            (
+                "verify",
+                "--legacy-repo",
+                "/l",
+                "--target-repo",
+                "/t",
+                "--allow-unverified-receipts",
+            ),
+            ("doctor", "--allow-unverified-receipts"),
+            ("init", "--allow-unverified-receipts"),
+            ("report", "--legacy-repo", "/r", "--allow-unverified-receipts"),
+            ("export-patch", "--legacy-repo", "/r", "--allow-unverified-receipts"),
+            ("packet", "--legacy-repo", "/r", "--role", "kp1c", "--allow-unverified-receipts"),
+            ("status", "--legacy-repo", "/r", "--allow-unverified-receipts"),
+            (
+                "record-audit",
+                "--stage",
+                "kp1c",
+                "--report",
+                "/r.json",
+                "--legacy-repo",
+                "/repo",
+                "--allow-unverified-receipts",
+            ),
+        )
+        for argv in rejected_cases:
+            _, _, findings = parse_cli_args(argv)
+            self.assertIn("CLI_INVALID_FLAG", [f.code for f in findings])
+            self.assertIn("--allow-unverified-receipts", [f.pointer for f in findings])
 
     def test_test_runner_scoped_and_validated(self) -> None:
         for runner in ("auto", "pytest", "unittest"):
@@ -433,6 +522,17 @@ class TestParseCliArgsHelpAndHardeningFlags(unittest.TestCase):
             ("verify", "--legacy-repo", "/l", "--target-repo", "/t", "--test-runner", "pytest"),
             ("doctor", "--test-runner", "auto"),
             ("report", "--legacy-repo", "/r", "--test-runner", "unittest"),
+            (
+                "record-audit",
+                "--stage",
+                "kp1c",
+                "--report",
+                "/r.json",
+                "--legacy-repo",
+                "/r",
+                "--test-runner",
+                "pytest",
+            ),
         )
         for argv in rejected_runner_cases:
             _, _, findings = parse_cli_args(argv)
@@ -440,20 +540,208 @@ class TestParseCliArgsHelpAndHardeningFlags(unittest.TestCase):
             self.assertIn("--test-runner", [f.pointer for f in findings])
 
 
+class TestParseCliArgsRecordAudit(unittest.TestCase):
+    def test_record_audit_valid_stages_and_optional_flags(self) -> None:
+        for stage in ("kp1c", "kp4"):
+            cmd, flags, findings = parse_cli_args(
+                (
+                    "record-audit",
+                    "--stage",
+                    stage,
+                    "--report",
+                    "/tmp/audit.json",
+                    "--legacy-repo",
+                    "/repo",
+                )
+            )
+            self.assertEqual(cmd, "record-audit")
+            self.assertEqual(findings, ())
+            self.assertEqual(
+                dict(flags),
+                {
+                    "--legacy-repo": "/repo",
+                    "--report": "/tmp/audit.json",
+                    "--stage": stage,
+                },
+            )
+
+        cmd_u, flags_u, f_u = parse_cli_args(
+            (
+                "record-audit",
+                "--stage",
+                "kp2b",
+                "--report",
+                "/tmp/kp2b.json",
+                "--legacy-repo",
+                "/repo",
+                "--unit",
+                "pipeline_core",
+                "--run-dir",
+                "/run",
+                "--map",
+                "/run/structure_map.md",
+                "--builder-family",
+                "anthropic",
+                "--auditor-family",
+                "openai",
+                "--json",
+            )
+        )
+        self.assertEqual(cmd_u, "record-audit")
+        self.assertEqual(f_u, ())
+        self.assertEqual(
+            dict(flags_u),
+            {
+                "--auditor-family": "openai",
+                "--builder-family": "anthropic",
+                "--json": "true",
+                "--legacy-repo": "/repo",
+                "--map": "/run/structure_map.md",
+                "--report": "/tmp/kp2b.json",
+                "--run-dir": "/run",
+                "--stage": "kp2b",
+                "--unit": "pipeline_core",
+            },
+        )
+
+    def test_record_audit_missing_required_flags(self) -> None:
+        _, _, f_none = parse_cli_args(("record-audit",))
+        self.assertEqual(
+            sorted(f.pointer for f in f_none),
+            ["--legacy-repo", "--report", "--stage"],
+        )
+        self.assertTrue(all(f.code == "CLI_MISSING_REQUIRED_FLAG" for f in f_none))
+
+        _, _, f_no_report = parse_cli_args(
+            ("record-audit", "--stage", "kp1c", "--legacy-repo", "/repo")
+        )
+        self.assertEqual([f.code for f in f_no_report], ["CLI_MISSING_REQUIRED_FLAG"])
+        self.assertEqual(f_no_report[0].pointer, "--report")
+
+        _, _, f_no_repo = parse_cli_args(
+            ("record-audit", "--stage", "kp4", "--report", "/r.json")
+        )
+        self.assertEqual([f.code for f in f_no_repo], ["CLI_MISSING_REQUIRED_FLAG"])
+        self.assertEqual(f_no_repo[0].pointer, "--legacy-repo")
+
+        _, _, f_no_stage = parse_cli_args(
+            ("record-audit", "--report", "/r.json", "--legacy-repo", "/repo")
+        )
+        self.assertEqual([f.code for f in f_no_stage], ["CLI_MISSING_REQUIRED_FLAG"])
+        self.assertEqual(f_no_stage[0].pointer, "--stage")
+
+    def test_record_audit_kp2b_requires_unit(self) -> None:
+        _, _, findings = parse_cli_args(
+            (
+                "record-audit",
+                "--stage",
+                "kp2b",
+                "--report",
+                "/tmp/kp2b.json",
+                "--legacy-repo",
+                "/repo",
+            )
+        )
+        self.assertEqual([f.code for f in findings], ["CLI_MISSING_REQUIRED_FLAG"])
+        self.assertEqual(findings[0].pointer, "--unit")
+
+    def test_record_audit_invalid_stage_and_missing_flag_values(self) -> None:
+        for bad_stage in ("kp1", "kp1a", "kp2a", "kp3", "kp9"):
+            _, _, findings = parse_cli_args(
+                (
+                    "record-audit",
+                    "--stage",
+                    bad_stage,
+                    "--report",
+                    "/r.json",
+                    "--legacy-repo",
+                    "/repo",
+                )
+            )
+            self.assertEqual([f.code for f in findings], ["CLI_INVALID_FLAG_VALUE"])
+            self.assertEqual(findings[0].pointer, "--stage")
+
+        _, _, f_missing_val = parse_cli_args(
+            (
+                "record-audit",
+                "--stage",
+                "kp1c",
+                "--report",
+                "/r.json",
+                "--legacy-repo",
+                "/repo",
+                "--auditor-family",
+            )
+        )
+        self.assertEqual([f.code for f in f_missing_val], ["CLI_MISSING_FLAG_VALUE"])
+        self.assertEqual(f_missing_val[0].pointer, "--auditor-family")
+
+    def test_record_audit_rejects_disallowed_flags_and_positional(self) -> None:
+        for bad_token in ("--mode", "--overlay", "--venv", "--nope", "kp1c"):
+            argv = (
+                "record-audit",
+                "--stage",
+                "kp1c",
+                "--report",
+                "/r.json",
+                "--legacy-repo",
+                "/repo",
+                bad_token,
+            )
+            _, _, findings = parse_cli_args(argv)
+            self.assertIn("CLI_INVALID_FLAG", [f.code for f in findings])
+            self.assertIn(bad_token, [f.pointer for f in findings])
+
+    def test_record_audit_only_flags_rejected_on_other_commands(self) -> None:
+        rejected_cases = (
+            ("gate", "kp3", "--legacy-repo", "/repo", "--report", "/r.json"),
+            ("scan", "--legacy-repo", "/repo", "--builder-family", "anthropic"),
+            ("doctor", "--auditor-family", "openai"),
+            ("verify", "--legacy-repo", "/l", "--target-repo", "/t", "--report", "/r.json"),
+        )
+        for argv in rejected_cases:
+            _, _, findings = parse_cli_args(argv)
+            self.assertIn("CLI_INVALID_FLAG", [f.code for f in findings])
+
+
 class TestWorkspaceLayoutAndTransitions(unittest.TestCase):
     def test_resolve_workspace_layout(self) -> None:
-        base = dict(resolve_workspace_layout("/trust///", "repo1", None))
-        self.assertEqual(base["repo_dir"], "/trust/repo1")
-        self.assertEqual(base["overlay_dir"], "/trust/repo1/overlay")
+        base_entries = resolve_workspace_layout("/trust///", "repo1", None)
+        base = dict(base_entries)
+        self.assertEqual(
+            base,
+            {
+                "build_manifest": "/trust/repo1/metadata/.build_manifest.json",
+                "events_log": "/trust/repo1/events.jsonl",
+                "kp0_scratch": "/trust/repo1/kp0_scratch",
+                "overlay_dir": "/trust/repo1/overlay",
+                "reconstruction_map": "/trust/repo1/reconstruction_map.md",
+                "repo_dir": "/trust/repo1",
+                "structure_map": "/trust/repo1/structure_map.md",
+            },
+        )
+        self.assertEqual(base_entries, tuple(sorted(base.items())))
         self.assertNotIn("unit_dir", base)
 
-        with_unit = dict(resolve_workspace_layout("/trust", "repo1", "pipeline_core"))
-        self.assertEqual(with_unit["unit_dir"], "/trust/repo1/units/pipeline_core")
-        self.assertEqual(with_unit["design_md"], "/trust/repo1/units/pipeline_core/design.md")
+        with_unit_entries = resolve_workspace_layout("/trust", "repo1", "pipeline_core")
+        with_unit = dict(with_unit_entries)
         self.assertEqual(
-            with_unit["test_blind_py"],
-            "/trust/repo1/units/pipeline_core/test_blind.py",
+            with_unit,
+            {
+                "build_manifest": "/trust/repo1/metadata/.build_manifest.json",
+                "design_md": "/trust/repo1/units/pipeline_core/design.md",
+                "events_log": "/trust/repo1/events.jsonl",
+                "kp0_scratch": "/trust/repo1/kp0_scratch",
+                "overlay_dir": "/trust/repo1/overlay",
+                "probe_scratch": "/trust/repo1/units/pipeline_core/probe_scratch",
+                "reconstruction_map": "/trust/repo1/reconstruction_map.md",
+                "repo_dir": "/trust/repo1",
+                "structure_map": "/trust/repo1/structure_map.md",
+                "test_blind_py": "/trust/repo1/units/pipeline_core/test_blind.py",
+                "unit_dir": "/trust/repo1/units/pipeline_core",
+            },
         )
+        self.assertEqual(with_unit_entries, tuple(sorted(with_unit.items())))
 
     def test_resolve_workspace_layout_validation(self) -> None:
         with self.assertRaises(ValueError):
