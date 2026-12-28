@@ -1,0 +1,3459 @@
+--- a/curl_cffi/requests/cache.py
++++ b/curl_cffi/requests/cache.py
+@@ -2,8 +2,10 @@
+ 
+ import base64
+ import hashlib
++import ipaddress
+ import json
+ import os
++import stat
+ import tempfile
+ import time
+ from abc import ABC, abstractmethod
+@@ -15,7 +17,7 @@
+ from typing import Any, Optional, Union
+ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+ 
+-from .cookies import Cookies
++from .cookies import Cookies, CurlMorsel
+ from .headers import Headers
+ from .models import Request, Response
+ 
+@@ -29,6 +31,16 @@
+ 
+ CacheSpec = Union["CacheBackend", int, timedelta]
+ 
++_HEX_CHARS = "0123456789abcdef"
++_SENSITIVE_HEADERS = ("authorization", "proxy-authorization", "cookie")
++_FORBIDDEN_COOKIE_CHARS = ("\t", "\r", "\n", "\x00")
++_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
++_EXPIRES_FORMATS = (
++    "%a, %d %b %Y %H:%M:%S %Z",
++    "%a, %d-%b-%Y %H:%M:%S %Z",
++    "%a %b %d %H:%M:%S %Y",
++)
++
+ 
+ def _encode_bytes(value: bytes) -> str:
+     return base64.b64encode(value).decode("ascii")
+@@ -43,7 +55,67 @@
+ 
+ 
+ def _har_headers(headers: Headers) -> list[dict[str, str]]:
+-    return [{"name": key, "value": value or ""} for key, value in headers.multi_items()]
++    return [
++        {"name": key, "value": value or ""} for key, value in headers.multi_items()
++    ]
++
++
++def _har_request_headers(headers: Headers) -> list[dict[str, str]]:
++    result: list[dict[str, str]] = []
++    for key, value in headers.multi_items():
++        if key.lower() in _SENSITIVE_HEADERS:
++            item_value = "[REDACTED]"
++        else:
++            item_value = value or ""
++        result.append({"name": key, "value": item_value})
++    return result
++
++
++def _first_authority_end(text: str) -> int:
++    end = len(text)
++    for sep in ("/", "?", "#"):
++        idx = text.find(sep)
++        if 0 <= idx < end:
++            end = idx
++    return end
++
++
++def _split_scheme_slashes(url: str) -> tuple[str, str]:
++    start = 0
++    colon = url.find(":")
++    slash = url.find("/")
++    if colon > 0 and colon + 1 == slash:
++        start = slash
++    while start < len(url) and url[start] == "/":
++        start += 1
++    return (url[:start], url[start:])
++
++
++def _strip_authority_userinfo(url: str) -> str:
++    prefix, rest = _split_scheme_slashes(url)
++    end = _first_authority_end(rest)
++    authority = rest[:end]
++    if "@" not in authority:
++        return url
++    clean_authority = authority.rsplit("@", 1)[1]
++    return prefix + clean_authority + rest[end:]
++
++
++def _strip_url_userinfo(url: str) -> str:
++    if not url:
++        return url
++    try:
++        parts = urlsplit(url)
++    except ValueError:
++        return _strip_authority_userinfo(url)
++    if not parts.netloc:
++        return _strip_authority_userinfo(url)
++    if "@" not in parts.netloc:
++        return url
++    clean_netloc = parts.netloc.rsplit("@", 1)[1]
++    return urlunsplit(
++        (parts.scheme, clean_netloc, parts.path, parts.query, parts.fragment)
++    )
+ 
+ 
+ def _har_query_string(url: str) -> list[dict[str, str]]:
+@@ -61,25 +133,432 @@
+     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+ 
+ 
+-def _response_cookies(headers: Headers) -> Cookies:
++def _is_valid_cache_key(key: str) -> bool:
++    if not isinstance(key, str) or len(key) != 64:
++        return False
++    return all(char in _HEX_CHARS for char in key)
++
++
++def _is_ip_address(host: str) -> bool:
++    try:
++        ipaddress.ip_address(host)
++        return True
++    except ValueError:
++        return False
++
++
++def _domain_matches(host: str, domain: str) -> bool:
++    if host == domain:
++        return True
++    if _is_ip_address(host) or _is_ip_address(domain):
++        return False
++    return host.endswith("." + domain)
++
++
++def _resolve_explicit_domain(
++    response_host: str,
++    raw_domain: str,
++) -> tuple[str, bool] | None:
++    norm_domain = raw_domain.lstrip(".")
++    if not norm_domain or not _domain_matches(response_host, norm_domain):
++        return None
++    if "." not in norm_domain and norm_domain != response_host:
++        return None
++    subdomains = not _is_ip_address(response_host)
++    return (norm_domain, subdomains)
++
++
++def _resolve_cookie_scope(
++    response_host: str,
++    raw_domain: str,
++) -> tuple[str, bool] | None:
++    if not response_host:
++        return None
++    if not raw_domain:
++        return (response_host, False)
++    return _resolve_explicit_domain(response_host, raw_domain)
++
++
++def _cookie_prefix_valid(
++    name: str,
++    secure: bool,
++    raw_domain: str,
++    path: str,
++) -> bool:
++    if name.startswith("__Secure-"):
++        return secure
++    if name.startswith("__Host-"):
++        return secure and raw_domain == "" and path == "/"
++    return True
++
++
++def _parse_max_age(raw_max_age: str) -> int | None:
++    try:
++        delta = int(raw_max_age)
++        if delta <= 0:
++            return 1
++        return int(time.time() + delta)
++    except (ValueError, OverflowError):
++        return None
++
++
++def _parse_expires_date(raw_expires: str) -> int | None:
++    for fmt in _EXPIRES_FORMATS:
++        try:
++            dt = datetime.strptime(raw_expires, fmt)
++            epoch = int(dt.replace(tzinfo=timezone.utc).timestamp())
++            if epoch <= 0:
++                return 1
++            return epoch
++        except (ValueError, OverflowError, OSError):
++            continue
++    return None
++
++
++def _parse_cookie_expires(morsel: Any) -> int:
++    raw_max_age = morsel["max-age"].strip()
++    if raw_max_age:
++        parsed = _parse_max_age(raw_max_age)
++        if parsed is not None:
++            return parsed
++    raw_expires = morsel["expires"].strip()
++    if raw_expires:
++        parsed = _parse_expires_date(raw_expires)
++        if parsed is not None:
++            return parsed
++    return 0
++
++
++def _has_forbidden_cookie_chars(*fields: str) -> bool:
++    for field in fields:
++        if any(char in field for char in _FORBIDDEN_COOKIE_CHARS):
++            return True
++    return False
++
++
++def _morsel_to_cookie(name: str, morsel: Any, response_host: str) -> Any:
++    path = morsel["path"] or "/"
++    secure = bool(morsel["secure"])
++    raw_domain = morsel["domain"].strip().lower()
++    if not _cookie_prefix_valid(name, secure, raw_domain, path):
++        return None
++    scope = _resolve_cookie_scope(response_host, raw_domain)
++    if scope is None:
++        return None
++    hostname, subdomains = scope
++    value = morsel.coded_value
++    if _has_forbidden_cookie_chars(hostname, path, name, value):
++        return None
++    curl_morsel = CurlMorsel(
++        name=name,
++        value=value,
++        hostname=hostname,
++        subdomains=subdomains,
++        path=path,
++        secure=secure,
++        expires=_parse_cookie_expires(morsel),
++        http_only=bool(morsel["httponly"]),
++    )
++    return curl_morsel.to_cookiejar_cookie()
++
++
++def _add_set_cookie_header(
++    cookies: Cookies,
++    set_cookie: str,
++    response_host: str,
++) -> None:
++    try:
++        parsed = SimpleCookie()
++        parsed.load(set_cookie)
++    except Exception:
++        return
++    for name, morsel in parsed.items():
++        cookie = _morsel_to_cookie(name, morsel, response_host)
++        if cookie is not None:
++            cookies.jar.set_cookie(cookie)
++
++
++def _response_cookies(headers: Headers, response_url: str = "") -> Cookies:
+     cookies = Cookies()
++    host = urlsplit(response_url).hostname
++    if not host:
++        return cookies
++    response_host = host.lower().rstrip(".")
+     for set_cookie in headers.get_list("set-cookie"):
+-        if not set_cookie:
+-            continue
+-        try:
+-            parsed = SimpleCookie()
+-            parsed.load(set_cookie)
+-            for name, morsel in parsed.items():
+-                cookies.set(
+-                    name,
+-                    morsel.value,
+-                    domain=morsel.get("domain", ""),
+-                    path=morsel.get("path", "/"),
+-                    secure=bool(morsel.get("secure")),
+-                )
+-        except Exception:
+-            continue
++        if set_cookie:
++            _add_set_cookie_header(cookies, set_cookie, response_host)
+     return cookies
++
++
++def _open_dir_nofollow(candidate: Path) -> int | None:
++    flags = (
++        os.O_RDONLY
++        | getattr(os, "O_NOFOLLOW", 0)
++        | getattr(os, "O_DIRECTORY", 0)
++    )
++    try:
++        return os.open(candidate, flags)
++    except OSError:
++        return None
++
++
++def _verify_owned_dir(candidate: Path, fd: int) -> bool:
++    st = os.fstat(fd)
++    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
++        return False
++    if stat.S_IMODE(st.st_mode) != 0o700:
++        if hasattr(os, "fchmod"):
++            os.fchmod(fd, 0o700)
++        else:
++            os.chmod(candidate, 0o700)
++    return True
++
++
++def _ensure_posix_private_dir(candidate: Path) -> bool:
++    try:
++        os.mkdir(candidate, 0o700)
++    except FileExistsError:
++        pass
++    except OSError:
++        return False
++    fd = _open_dir_nofollow(candidate)
++    if fd is None:
++        return False
++    try:
++        return _verify_owned_dir(candidate, fd)
++    except OSError:
++        return False
++    finally:
++        os.close(fd)
++
++
++def _ensure_private_dir(candidate: Path) -> bool:
++    if hasattr(os, "getuid"):
++        return _ensure_posix_private_dir(candidate)
++    try:
++        os.mkdir(candidate, 0o700)
++    except FileExistsError:
++        pass
++    except OSError:
++        return False
++    try:
++        st = os.lstat(candidate)
++    except OSError:
++        return False
++    return stat.S_ISDIR(st.st_mode)
++
++
++def _is_readable_regular_fd(fd: int, max_bytes: int) -> bool:
++    st = os.fstat(fd)
++    return stat.S_ISREG(st.st_mode) and st.st_size <= max_bytes
++
++
++def _read_regular_fd(fd: int, max_bytes: int) -> bytes | None:
++    try:
++        if not _is_readable_regular_fd(fd, max_bytes):
++            os.close(fd)
++            return None
++        with os.fdopen(fd, "rb") as handle:
++            fd = -1
++            raw = handle.read(max_bytes + 1)
++    except OSError:
++        if fd >= 0:
++            os.close(fd)
++        return None
++    if len(raw) > max_bytes:
++        return None
++    return raw
++
++
++def _write_and_replace(
++    fd: int,
++    tmp_name: str,
++    raw: bytes,
++    target: Path,
++) -> None:
++    try:
++        if hasattr(os, "fchmod"):
++            os.fchmod(fd, 0o600)
++        with os.fdopen(fd, "wb") as handle:
++            fd = -1
++            handle.write(raw)
++        os.replace(tmp_name, target)
++    except Exception:
++        if fd >= 0:
++            os.close(fd)
++        with suppress(OSError):
++            os.unlink(tmp_name)
++        raise
++
++
++def _parse_valid_har(raw: bytes) -> dict[str, Any] | None:
++    try:
++        payload = json.loads(raw.decode("utf-8"))
++        entries = payload["log"]["entries"]
++        if not entries:
++            return None
++        _parse_har_timestamp(entries[0]["startedDateTime"])
++        return payload
++    except (KeyError, TypeError, ValueError):
++        return None
++
++
++def _request_auth_hash(request: Request) -> str:
++    header_items: list[tuple[str, list[str]]] = []
++    if request.headers is not None:
++        for name in _SENSITIVE_HEADERS:
++            values = request.headers.get_list(name)
++            if values:
++                header_items.append((name, values))
++    auth_digest = getattr(request, "_cache_auth_digest", "")
++    if not isinstance(auth_digest, str):
++        auth_digest = ""
++    blob = json.dumps(
++        {"headers": header_items, "auth_digest": auth_digest},
++        separators=(",", ":"),
++        sort_keys=True,
++    )
++    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
++
++
++def _empty_har_request() -> dict[str, Any]:
++    return {
++        "method": "",
++        "url": "",
++        "httpVersion": "",
++        "cookies": [],
++        "headers": [],
++        "queryString": [],
++        "headersSize": -1,
++        "bodySize": 0,
++    }
++
++
++def _build_har_post_data(request: Request) -> dict[str, Any]:
++    mime_type = request.headers.get("Content-Type", "application/octet-stream")
++    return {
++        "mimeType": mime_type,
++        "text": _encode_bytes(request.body or b""),
++        "encoding": "base64",
++    }
++
++
++def _build_har_request(request: Optional[Request]) -> dict[str, Any]:
++    if request is None:
++        return _empty_har_request()
++    clean_url = _strip_url_userinfo(request.url)
++    body_size = 0
++    if request.body:
++        body_size = len(request.body)
++    har_req: dict[str, Any] = {
++        "method": request.method,
++        "url": clean_url,
++        "httpVersion": "",
++        "cookies": [],
++        "headers": _har_request_headers(request.headers),
++        "queryString": _har_query_string(clean_url),
++        "headersSize": -1,
++        "bodySize": body_size,
++    }
++    if request.body is not None:
++        har_req["postData"] = _build_har_post_data(request)
++    return har_req
++
++
++def _build_har_curl_extra(response: Response) -> dict[str, Any]:
++    default_encoding = response.default_encoding
++    if not isinstance(default_encoding, str):
++        default_encoding = "utf-8"
++    return {
++        "url": _strip_url_userinfo(response.url),
++        "default_encoding": default_encoding,
++        "redirect_count": response.redirect_count,
++        "primary_ip": response.primary_ip,
++        "primary_port": response.primary_port,
++        "local_ip": response.local_ip,
++        "local_port": response.local_port,
++        "download_size": response.download_size,
++        "upload_size": response.upload_size,
++        "header_size": response.header_size,
++        "request_size": response.request_size,
++        "response_size": response.response_size,
++    }
++
++
++def _build_har_response(response: Response) -> dict[str, Any]:
++    mime_type = response.headers.get("Content-Type", "application/octet-stream")
++    return {
++        "status": response.status_code,
++        "statusText": response.reason,
++        "httpVersion": str(response.http_version),
++        "cookies": [],
++        "headers": _har_headers(response.headers),
++        "content": {
++            "size": len(response.content),
++            "mimeType": mime_type,
++            "text": _encode_bytes(response.content),
++            "encoding": "base64",
++        },
++        "redirectURL": _strip_url_userinfo(response.redirect_url),
++        "headersSize": response.header_size,
++        "bodySize": response.download_size,
++        "_curl_cffi": _build_har_curl_extra(response),
++    }
++
++
++def _instantiate_response(
++    request: Request,
++    response_class: type[Response],
++) -> Response:
++    try:
++        return response_class(request=request)
++    except TypeError:
++        response = response_class()
++        response.request = request
++        return response
++
++
++def _populate_response_core(
++    response: Response,
++    request: Request,
++    har_response: dict[str, Any],
++    extra: dict[str, Any],
++) -> None:
++    header_items = [
++        [item.get("name", ""), item.get("value", "")]
++        for item in har_response["headers"]
++    ]
++    response.url = extra.get("url", request.url)
++    response.content = _decode_bytes(har_response["content"]["text"])
++    response.status_code = int(har_response["status"])
++    response.reason = har_response.get("statusText", "")
++    response.ok = 200 <= response.status_code < 400
++    response.headers = _deserialize_headers(header_items)
++    response.cookies = _response_cookies(response.headers, response.url)
++    response.default_encoding = extra.get("default_encoding", "utf-8")
++
++
++def _populate_response_metrics(
++    response: Response,
++    entry: dict[str, Any],
++    har_response: dict[str, Any],
++    extra: dict[str, Any],
++) -> None:
++    response.elapsed = timedelta(milliseconds=float(entry.get("time", 0.0)))
++    response.redirect_count = int(extra.get("redirect_count", 0))
++    response.redirect_url = har_response.get("redirectURL", "")
++    response.http_version = int(har_response.get("httpVersion", 0) or 0)
++    response.primary_ip = extra.get("primary_ip", "")
++    response.primary_port = int(extra.get("primary_port", 0))
++    response.local_ip = extra.get("local_ip", "")
++    response.local_port = int(extra.get("local_port", 0))
++    default_dl = har_response["content"].get("size", len(response.content))
++    response.download_size = int(extra.get("download_size", default_dl))
++    response.upload_size = int(extra.get("upload_size", 0))
++    response.header_size = int(extra.get("header_size", 0))
++    response.request_size = int(extra.get("request_size", 0))
++    default_resp = response.download_size + response.header_size
++    response.response_size = int(extra.get("response_size", default_resp))
+ 
+ 
+ class CacheBackend(ABC):
+@@ -147,8 +626,14 @@
+     def _cache_key(self, request: Request) -> str:
+         normalized = self._normalized_url(request.url)
+         body_hash = hashlib.sha256(request.body or b"").hexdigest()
++        auth_hash = _request_auth_hash(request)
+         raw_key = json.dumps(
+-            {"method": request.method.upper(), "url": normalized, "body": body_hash},
++            {
++                "method": request.method.upper(),
++                "url": normalized,
++                "body": body_hash,
++                "auth": auth_hash,
++            },
+             separators=(",", ":"),
+             sort_keys=True,
+         )
+@@ -172,104 +657,20 @@
+         )
+ 
+     def _payload_from_response(self, response: Response) -> dict[str, Any]:
+-        default_encoding = response.default_encoding
+-        if not isinstance(default_encoding, str):
+-            default_encoding = "utf-8"
+-
++        elapsed_ms = response.elapsed.total_seconds() * 1000
++        entry = {
++            "startedDateTime": _isoformat_now(),
++            "time": elapsed_ms,
++            "request": _build_har_request(response.request),
++            "response": _build_har_response(response),
++            "cache": {},
++            "timings": {"send": 0, "wait": elapsed_ms, "receive": 0},
++        }
+         return {
+             "log": {
+                 "version": "1.2",
+                 "creator": {"name": "curl_cffi", "version": "cache"},
+-                "entries": [
+-                    {
+-                        "startedDateTime": _isoformat_now(),
+-                        "time": response.elapsed.total_seconds() * 1000,
+-                        "request": {
+-                            "method": (
+-                                response.request.method if response.request else ""
+-                            ),
+-                            "url": response.request.url if response.request else "",
+-                            "httpVersion": "",
+-                            "cookies": [],
+-                            "headers": (
+-                                _har_headers(response.request.headers)
+-                                if response.request
+-                                else []
+-                            ),
+-                            "queryString": (
+-                                _har_query_string(response.request.url)
+-                                if response.request
+-                                else []
+-                            ),
+-                            "headersSize": -1,
+-                            "bodySize": (
+-                                len(response.request.body)
+-                                if response.request and response.request.body
+-                                else 0
+-                            ),
+-                            **(
+-                                {
+-                                    "postData": {
+-                                        "mimeType": (
+-                                            response.request.headers.get(
+-                                                "Content-Type",
+-                                                "application/octet-stream",
+-                                            )
+-                                            if response.request
+-                                            else "application/octet-stream"
+-                                        ),
+-                                        "text": _encode_bytes(response.request.body),
+-                                        "encoding": "base64",
+-                                    }
+-                                }
+-                                if (
+-                                    response.request
+-                                    and response.request.body is not None
+-                                )
+-                                else {}
+-                            ),
+-                        },
+-                        "response": {
+-                            "status": response.status_code,
+-                            "statusText": response.reason,
+-                            "httpVersion": str(response.http_version),
+-                            "cookies": [],
+-                            "headers": _har_headers(response.headers),
+-                            "content": {
+-                                "size": len(response.content),
+-                                "mimeType": response.headers.get(
+-                                    "Content-Type",
+-                                    "application/octet-stream",
+-                                ),
+-                                "text": _encode_bytes(response.content),
+-                                "encoding": "base64",
+-                            },
+-                            "redirectURL": response.redirect_url,
+-                            "headersSize": response.header_size,
+-                            "bodySize": response.download_size,
+-                            "_curl_cffi": {
+-                                "url": response.url,
+-                                "default_encoding": default_encoding,
+-                                "redirect_count": response.redirect_count,
+-                                "primary_ip": response.primary_ip,
+-                                "primary_port": response.primary_port,
+-                                "local_ip": response.local_ip,
+-                                "local_port": response.local_port,
+-                                "download_size": response.download_size,
+-                                "upload_size": response.upload_size,
+-                                "header_size": response.header_size,
+-                                "request_size": response.request_size,
+-                                "response_size": response.response_size,
+-                            },
+-                        },
+-                        "cache": {},
+-                        "timings": {
+-                            "send": 0,
+-                            "wait": response.elapsed.total_seconds() * 1000,
+-                            "receive": 0,
+-                        },
+-                    }
+-                ],
++                "entries": [entry],
+             }
+         }
+ 
+@@ -282,44 +683,9 @@
+         entry = payload["log"]["entries"][0]
+         har_response = entry["response"]
+         extra = har_response.get("_curl_cffi", {})
+-        header_items = [
+-            [item.get("name", ""), item.get("value", "")]
+-            for item in har_response["headers"]
+-        ]
+-        headers = _deserialize_headers(header_items)
+-        try:
+-            response = response_class(request=request)
+-        except TypeError:
+-            response = response_class()
+-            response.request = request
+-        response.url = extra.get("url", request.url)
+-        response.content = _decode_bytes(har_response["content"]["text"])
+-        response.status_code = int(har_response["status"])
+-        response.reason = har_response.get("statusText", "")
+-        response.ok = 200 <= response.status_code < 400
+-        response.headers = headers
+-        response.cookies = _response_cookies(response.headers)
+-        response.default_encoding = extra.get("default_encoding", "utf-8")
+-        response.elapsed = timedelta(milliseconds=float(entry.get("time", 0.0)))
+-        response.redirect_count = int(extra.get("redirect_count", 0))
+-        response.redirect_url = har_response.get("redirectURL", "")
+-        response.http_version = int(har_response.get("httpVersion", 0) or 0)
+-        response.primary_ip = extra.get("primary_ip", "")
+-        response.primary_port = int(extra.get("primary_port", 0))
+-        response.local_ip = extra.get("local_ip", "")
+-        response.local_port = int(extra.get("local_port", 0))
+-        response.download_size = int(
+-            extra.get(
+-                "download_size",
+-                har_response["content"].get("size", len(response.content)),
+-            )
+-        )
+-        response.upload_size = int(extra.get("upload_size", 0))
+-        response.header_size = int(extra.get("header_size", 0))
+-        response.request_size = int(extra.get("request_size", 0))
+-        response.response_size = int(
+-            extra.get("response_size", response.download_size + response.header_size)
+-        )
++        response = _instantiate_response(request, response_class)
++        _populate_response_core(response, request, har_response, extra)
++        _populate_response_metrics(response, entry, har_response, extra)
+         return response
+ 
+     @abstractmethod
+@@ -340,6 +706,8 @@
+ 
+ 
+ class FileCacheBackend(CacheBackend):
++    max_payload_bytes: int = _MAX_PAYLOAD_BYTES
++
+     def __init__(
+         self,
+         *,
+@@ -349,52 +717,71 @@
+         ignored: Sequence[str] | None = None,
+     ) -> None:
+         super().__init__(expires=expires, methods=methods, ignored=ignored)
+-        self.path = Path(path) if path is not None else self._default_path()
+-        self.path.mkdir(parents=True, exist_ok=True)
++        if path is not None:
++            self.path = Path(path)
++            self.path.mkdir(parents=True, exist_ok=True)
++        else:
++            self.path = self._default_path()
+ 
+     @staticmethod
+     def _default_path() -> Path:
+-        return Path(tempfile.gettempdir()) / "curl_cffi_cache"
++        tmp_root = Path(tempfile.gettempdir())
++        primary = tmp_root / "curl_cffi_cache"
++        if _ensure_private_dir(primary):
++            return primary
++        if hasattr(os, "getuid"):
++            uid_dir = tmp_root / f"curl_cffi_cache_{os.getuid()}"
++            if _ensure_private_dir(uid_dir):
++                return uid_dir
++        return Path(tempfile.mkdtemp(prefix="curl_cffi_cache_"))
+ 
+     def _file_path(self, key: str) -> Path:
++        if not _is_valid_cache_key(key):
++            raise ValueError("invalid cache key")
+         return self.path / f"{key}.json"
+ 
+     def _iter_cache_files(self) -> list[Path]:
+         return [
+             file_path
+             for file_path in self.path.glob("*.json")
+-            if len(file_path.stem) == 64
+-            and all(char in "0123456789abcdef" for char in file_path.stem)
++            if _is_valid_cache_key(file_path.stem)
+         ]
++
++    def _read_raw_checked(self, file_path: Path) -> bytes | None:
++        flags = (
++            os.O_RDONLY
++            | getattr(os, "O_NOFOLLOW", 0)
++            | getattr(os, "O_NONBLOCK", 0)
++        )
++        try:
++            fd = os.open(file_path, flags)
++        except OSError:
++            return None
++        return _read_regular_fd(fd, self.max_payload_bytes)
+ 
+     def _read_payload(self, key: str) -> dict[str, Any] | None:
+         file_path = self._file_path(key)
+-        try:
+-            with file_path.open("r", encoding="utf-8") as f:
+-                payload = json.load(f)
+-        except FileNotFoundError:
++        raw = self._read_raw_checked(file_path)
++        if raw is None:
+             return None
+-        except (OSError, ValueError, json.JSONDecodeError):
+-            with suppress(FileNotFoundError):
++        payload = _parse_valid_har(raw)
++        if payload is None:
++            with suppress(OSError):
+                 file_path.unlink()
+             return None
+-        try:
+-            entries = payload["log"]["entries"]
+-            if not entries:
+-                raise ValueError("empty HAR entries")
+-            _parse_har_timestamp(entries[0]["startedDateTime"])
+-            return payload
+-        except (KeyError, TypeError, ValueError):
+-            with suppress(FileNotFoundError):
+-                file_path.unlink()
+-            return None
++        return payload
+ 
+     def _write_payload(self, key: str, payload: dict[str, Any]) -> None:
+         file_path = self._file_path(key)
+-        tmp_path = file_path.with_suffix(".tmp")
+-        with tmp_path.open("w", encoding="utf-8") as f:
+-            json.dump(payload, f, separators=(",", ":"))
+-        os.replace(tmp_path, file_path)
++        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
++        if len(raw) > self.max_payload_bytes:
++            return
++        fd, tmp_name = tempfile.mkstemp(
++            dir=self.path,
++            prefix=".cache_",
++            suffix=".tmp",
++        )
++        _write_and_replace(fd, tmp_name, raw, file_path)
+ 
+     def _delete_payload(self, key: str) -> None:
+         with suppress(FileNotFoundError):
+--- a/curl_cffi/requests/cookies.py
++++ b/curl_cffi/requests/cookies.py
+@@ -4,21 +4,164 @@
+ 
+ __all__ = ["Cookies"]
+ 
+-import re
++import ipaddress
+ import threading
+ import time
+ import warnings
+-from contextlib import suppress
++from collections.abc import Iterator, MutableMapping
+ from dataclasses import dataclass
+ from http.cookiejar import Cookie, CookieJar
+ from typing import Optional, Union
+-from collections.abc import Iterator, MutableMapping
+ from urllib.parse import urlparse
+ 
+ from ..utils import CurlCffiWarning
+ from .errors import CookieConflict, RequestsError
+ 
+ CookieTypes = Union["Cookies", CookieJar, dict[str, str], list[tuple[str, str]]]
++
++_FORBIDDEN_CURL_CHARS = ("\t", "\r", "\n", "\x00")
++_FORBIDDEN_CURL_BYTES = (b"\r", b"\n", b"\x00")
++
++
++def _validate_curl_field(field_name: str, value: str) -> None:
++    for ch in _FORBIDDEN_CURL_CHARS:
++        if ch in value:
++            raise RequestsError(
++                f"Invalid control character in cookie {field_name}: {value!r}"
++            )
++
++
++def _split_curl_line(set_cookie_line: bytes) -> list[str]:
++    for bad in _FORBIDDEN_CURL_BYTES:
++        if bad in set_cookie_line:
++            raise ValueError(
++                f"Invalid control byte in cookie line: {set_cookie_line!r}"
++            )
++    parts = set_cookie_line.decode("utf-8").split("\t")
++    if len(parts) != 7:
++        raise ValueError(
++            f"Expected 7 tab-separated cookie fields, got {len(parts)}"
++        )
++    return parts
++
++
++def _parse_curl_hostname(raw_hostname: str) -> tuple[str, bool]:
++    if raw_hostname.startswith("#HttpOnly_"):
++        domain = raw_hostname[10:]
++        if not domain:
++            raise ValueError(f"Empty hostname in cookie line: {raw_hostname!r}")
++        return domain, True
++    if raw_hostname.startswith("#"):
++        raise ValueError(
++            f"Invalid hostname prefix in cookie line: {raw_hostname!r}"
++        )
++    if not raw_hostname:
++        raise ValueError("Empty hostname in cookie line")
++    return raw_hostname, False
++
++
++def _parse_curl_bool_strict(raw: str, field_name: str) -> bool:
++    if raw == "TRUE":
++        return True
++    if raw == "FALSE":
++        return False
++    raise ValueError(f"Invalid boolean for cookie {field_name}: {raw!r}")
++
++
++def _is_ip_address(host: str) -> bool:
++    try:
++        ipaddress.ip_address(host)
++        return True
++    except ValueError:
++        return False
++
++
++def _extract_host(request) -> str:
++    host = urlparse(request.url).hostname
++    if not host:
++        host_header = request.headers.get("Host", "")
++        if host_header:
++            host = urlparse(f"//{host_header}").hostname
++    if not host:
++        return ""
++    return host.lower()
++
++
++def _host_cookie_needs_fix(domain: str, path: str, secure: bool) -> bool:
++    return secure is False or bool(domain) or path != "/"
++
++
++def _normalize_cookie_prefix(
++    name: str, domain: str, path: str, secure: bool
++) -> tuple[str, str, bool]:
++    if name.startswith("__Secure-") and secure is False:
++        warnings.warn(
++            "`secure` changed to True for `__Secure-` prefixed cookies",
++            CurlCffiWarning,
++            stacklevel=3,
++        )
++        return domain, path, True
++    if name.startswith("__Host-") and _host_cookie_needs_fix(domain, path, secure):
++        warnings.warn(
++            "`host` changed to True, `domain` removed, `path` changed to `/` "
++            "for `__Host-` prefixed cookies",
++            CurlCffiWarning,
++            stacklevel=3,
++        )
++        return "", "/", True
++    return domain, path, secure
++
++
++def _build_cookie(
++    name: str, value: str, domain: str, path: str, secure: bool
++) -> Cookie:
++    return Cookie(
++        version=0,
++        name=name,
++        value=value,
++        port=None,
++        port_specified=False,
++        domain=domain,
++        domain_specified=bool(domain),
++        domain_initial_dot=domain.startswith("."),
++        path=path,
++        path_specified=bool(path),
++        secure=secure,
++        expires=None,
++        discard=True,
++        comment=None,
++        comment_url=None,
++        rest={"HttpOnly": None},
++        rfc2109=False,
++    )
++
++
++def _cookie_matches(
++    cookie: Cookie, name: str, domain: Optional[str], path: Optional[str]
++) -> bool:
++    if cookie.name != name:
++        return False
++    if domain is not None and cookie.domain != domain:
++        return False
++    if path is not None and cookie.path != path:
++        return False
++    return True
++
++
++def _check_cookie_conflict(
++    name: str, prev_value: Optional[str], prev_domain: str, cookie: Cookie
++) -> None:
++    if prev_value is None or prev_value == cookie.value:
++        return
++    if prev_domain.endswith(cookie.domain) or str(cookie.domain).endswith(
++        prev_domain
++    ):
++        return
++    raise CookieConflict(
++        f"Multiple cookies exist with name={name} on "
++        f"{prev_domain} and {cookie.domain}, add domain "
++        "parameter to suppress this error."
++    )
+ 
+ 
+ @dataclass
+@@ -38,42 +181,36 @@
+ 
+     @staticmethod
+     def dump_bool(s):
+-        return "TRUE" if s else "FALSE"
++        if s:
++            return "TRUE"
++        return "FALSE"
+ 
+     @classmethod
+     def from_curl_format(cls, set_cookie_line: bytes):
+-        (
+-            hostname,
+-            subdomains,
+-            path,
+-            secure,
+-            expires,
+-            name,
+-            value,
+-        ) = set_cookie_line.decode().split("\t")
+-        if hostname and hostname[0] == "#":
+-            http_only = True
+-            # e.g. #HttpOnly_postman-echo.com
+-            domain = hostname[10:]  # len("#HttpOnly_") == 10
+-        else:
+-            http_only = False
+-            domain = hostname
++        hostname, subdomains, path, secure, expires, name, value = _split_curl_line(
++            set_cookie_line
++        )
++        domain, http_only = _parse_curl_hostname(hostname)
+         return cls(
+             hostname=domain,
+-            subdomains=cls.parse_bool(subdomains),
++            subdomains=_parse_curl_bool_strict(subdomains, "subdomains"),
+             path=path,
+-            secure=cls.parse_bool(secure),
++            secure=_parse_curl_bool_strict(secure, "secure"),
+             expires=int(expires),
+             name=name,
+-            # Keep the value verbatim, including surrounding quotes, so a
+-            # server-quoted value round-trips quoted, matching requests.
+             value=value,
+             http_only=http_only,
+         )
+ 
+     def to_curl_format(self):
+         if not self.hostname:
+-            raise RequestsError(f"Domain not found for cookie {self.name}={self.value}")
++            raise RequestsError(
++                f"Domain not found for cookie {self.name}={self.value}"
++            )
++        _validate_curl_field("hostname", self.hostname)
++        _validate_curl_field("path", self.path)
++        _validate_curl_field("name", self.name)
++        _validate_curl_field("value", self.value)
+         return "\t".join(
+             [
+                 self.hostname,
+@@ -100,9 +237,9 @@
+         )
+ 
+     def to_cookiejar_cookie(self) -> Cookie:
+-        # the leading dot actually does not mean anything nowadays
+-        # https://stackoverflow.com/a/20884869/1061155
+-        # https://github.com/python/cpython/blob/d6555abfa7384b5a40435a11bdd2aa6bbf8f5cfc/Lib/http/cookiejar.py#L1535
++        expires = self.expires
++        if expires == 0:
++            expires = None
+         return Cookie(
+             version=0,
+             name=self.name,
+@@ -115,18 +252,13 @@
+             path=self.path,
+             path_specified=bool(self.path),
+             secure=self.secure,
+-            # using if explicitly to make it clear.
+-            expires=None if self.expires == 0 else self.expires,
++            expires=expires,
+             discard=self.expires == 0,
+             comment=None,
+             comment_url=None,
+-            rest=dict(http_only=f"{self.http_only}"),
++            rest={"http_only": f"{self.http_only}"},
+             rfc2109=False,
+         )
+-
+-
+-cut_port_re = re.compile(r":\d+$", re.ASCII)
+-IPV4_RE = re.compile(r"\.\d+$", re.ASCII)
+ 
+ 
+ class Cookies(MutableMapping[str, str]):
+@@ -135,21 +267,25 @@
+     """
+ 
+     def __init__(self, cookies: Optional[CookieTypes] = None) -> None:
+-        if cookies is None or isinstance(cookies, dict):
++        if cookies is None:
+             self.jar = CookieJar()
+-            if isinstance(cookies, dict):
+-                for key, value in cookies.items():
+-                    self.set(key, value)
+-        elif isinstance(cookies, list):
++            return
++        if isinstance(cookies, (dict, list, Cookies)):
+             self.jar = CookieJar()
+-            for key, value in cookies:
+-                self.set(key, value)
+-        elif isinstance(cookies, Cookies):
+-            self.jar = CookieJar()
++            self._populate_from(cookies)
++            return
++        self.jar = cookies
++
++    def _populate_from(self, cookies: CookieTypes) -> None:
++        if isinstance(cookies, Cookies):
+             for cookie in cookies.jar:
+                 self.jar.set_cookie(cookie)
+-        else:
+-            self.jar = cookies
++            return
++        pairs = cookies
++        if isinstance(cookies, dict):
++            pairs = cookies.items()
++        for key, value in pairs:
++            self.set(key, value)
+ 
+     def __getstate__(self) -> dict:
+         state = self.__dict__.copy()
+@@ -170,24 +306,12 @@
+         self.jar = jar
+ 
+     def _eff_request_host(self, request) -> str:
+-        """
+-        Almost equivalent to the eff_request_host function in:
+-            https://github.com/python/cpython/blob/3.11/Lib/http/cookiejar.py#L636
+-        """
+-        host = urlparse(request.url)[1]
+-        if host == "":
+-            host = request.headers.get("Host", "")
+-
+-        # remove port, if present
+-        host = cut_port_re.sub("", host, 1)
+-        host = host.lower()
+-        if host.find(".") == -1 and not IPV4_RE.search(host):
+-            host += ".local"
++        host = _extract_host(request)
++        if host and "." not in host and not _is_ip_address(host):
++            return f"{host}.local"
+         return host
+ 
+     def get_cookies_for_curl(self, request) -> list[CurlMorsel]:
+-        """the process is similar to ``cookiejar.add_cookie_header``, but load all
+-        cookies"""
+         self.jar._cookies_lock.acquire()  # type: ignore
+         morsels = []
+         try:
+@@ -199,14 +323,12 @@
+                 morsels.append(morsel)
+         finally:
+             self.jar._cookies_lock.release()  # type: ignore
+-
+         self.jar.clear_expired_cookies()
+         return morsels
+ 
+     def update_cookies_from_curl(self, morsels: list[CurlMorsel]):
+         for morsel in morsels:
+-            cookie = morsel.to_cookiejar_cookie()
+-            self.jar.set_cookie(cookie)
++            self.jar.set_cookie(morsel.to_cookiejar_cookie())
+         self.jar.clear_expired_cookies()
+ 
+     def _delete_curl_morsel(self, morsel: CurlMorsel) -> None:
+@@ -214,71 +336,31 @@
+         if morsel.subdomains:
+             domain = morsel.hostname.lstrip(".")
+             domains = [domain, f".{domain}"]
+-
+         for domain in domains:
+-            with suppress(KeyError):
++            try:
+                 self.jar.clear(domain, morsel.path, morsel.name)
++            except KeyError:
++                pass
++
++    def _apply_curl_change(self, change: bytes) -> None:
++        action, separator, curl_format = change.partition(b"\t")
++        if not separator or action not in (b"SET", b"DELETE"):
++            raise ValueError(f"Invalid curl cookie change: {change!r}")
++        morsel = CurlMorsel.from_curl_format(curl_format)
++        self._delete_curl_morsel(morsel)
++        if action == b"SET":
++            self.jar.set_cookie(morsel.to_cookiejar_cookie())
+ 
+     def update_cookies_from_curl_changes(self, changes: list[bytes]) -> None:
+         for change in changes:
+-            action, separator, curl_format = change.partition(b"\t")
+-            if not separator or action not in (b"SET", b"DELETE"):
+-                raise ValueError(f"Invalid curl cookie change: {change!r}")
+-
+-            morsel = CurlMorsel.from_curl_format(curl_format)
+-            if action == b"SET":
+-                self._delete_curl_morsel(morsel)
+-                self.jar.set_cookie(morsel.to_cookiejar_cookie())
+-            else:
+-                self._delete_curl_morsel(morsel)
+-
++            self._apply_curl_change(change)
+         self.jar.clear_expired_cookies()
+ 
+     def set(
+         self, name: str, value: str, domain: str = "", path: str = "/", secure=False
+     ) -> None:
+-        """
+-        Set a cookie value by name. May optionally include domain and path.
+-        """
+-        # https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie
+-        if name.startswith("__Secure-") and secure is False:
+-            warnings.warn(
+-                "`secure` changed to True for `__Secure-` prefixed cookies",
+-                CurlCffiWarning,
+-                stacklevel=2,
+-            )
+-            secure = True
+-        elif name.startswith("__Host-") and (secure is False or domain or path != "/"):
+-            warnings.warn(
+-                "`host` changed to True, `domain` removed, `path` changed to `/` "
+-                "for `__Host-` prefixed cookies",
+-                CurlCffiWarning,
+-                stacklevel=2,
+-            )
+-            secure = True
+-            domain = ""
+-            path = "/"
+-        kwargs = {
+-            "version": 0,
+-            "name": name,
+-            "value": value,
+-            "port": None,
+-            "port_specified": False,
+-            "domain": domain,
+-            "domain_specified": bool(domain),
+-            "domain_initial_dot": domain.startswith("."),
+-            "path": path,
+-            "path_specified": bool(path),
+-            "secure": secure,
+-            "expires": None,
+-            "discard": True,
+-            "comment": None,
+-            "comment_url": None,
+-            "rest": {"HttpOnly": None},
+-            "rfc2109": False,
+-        }
+-        cookie = Cookie(**kwargs)
+-        self.jar.set_cookie(cookie)
++        domain, path, secure = _normalize_cookie_prefix(name, domain, path, secure)
++        self.jar.set_cookie(_build_cookie(name, value, domain, path, secure))
+ 
+     def get(  # type: ignore
+         self,
+@@ -287,34 +369,13 @@
+         domain: Optional[str] = None,
+         path: Optional[str] = None,
+     ) -> Optional[str]:
+-        """
+-        Get a cookie by name. May optionally include domain and path
+-        in order to specify exactly which cookie to retrieve.
+-        """
+         value = None
+         matched_domain = ""
+         for cookie in self.jar:
+-            if (
+-                cookie.name == name
+-                and (domain is None or cookie.domain == domain)
+-                and (path is None or cookie.path == path)
+-            ):
+-                # if cookies on two different domains do not share a same value
+-                if (
+-                    value is not None
+-                    and not matched_domain.endswith(cookie.domain)
+-                    and not str(cookie.domain).endswith(matched_domain)
+-                    and value != cookie.value
+-                ):
+-                    message = (
+-                        f"Multiple cookies exist with name={name} on "
+-                        f"{matched_domain} and {cookie.domain}, add domain "
+-                        "parameter to suppress this error."
+-                    )
+-                    raise CookieConflict(message)
++            if _cookie_matches(cookie, name, domain, path):
++                _check_cookie_conflict(name, value, matched_domain, cookie)
+                 value = cookie.value
+                 matched_domain = cookie.domain or ""
+-
+         if value is None:
+             return default
+         return value
+@@ -322,10 +383,6 @@
+     def get_dict(
+         self, domain: Optional[str] = None, path: Optional[str] = None
+     ) -> dict:
+-        """
+-        Cookies with the same name on different domains may overwrite each other,
+-        do NOT use this function as a method of serialization.
+-        """
+         ret = {}
+         for cookie in self.jar:
+             if (domain is None or cookie.domain == domain) and (
+@@ -340,29 +397,17 @@
+         domain: Optional[str] = None,
+         path: Optional[str] = None,
+     ) -> None:
+-        """
+-        Delete a cookie by name. May optionally include domain and path
+-        in order to specify exactly which cookie to delete.
+-        """
+         if domain is not None and path is not None:
+             return self.jar.clear(domain, path, name)
+-
+         remove = [
+             cookie
+             for cookie in self.jar
+-            if cookie.name == name
+-            and (domain is None or cookie.domain == domain)
+-            and (path is None or cookie.path == path)
++            if _cookie_matches(cookie, name, domain, path)
+         ]
+-
+         for cookie in remove:
+             self.jar.clear(cookie.domain, cookie.path, cookie.name)
+ 
+     def clear(self, domain: Optional[str] = None, path: Optional[str] = None) -> None:
+-        """
+-        Delete all cookies. Optionally include a domain and path in
+-        order to only delete a subset of all the cookies.
+-        """
+         args = []
+         if domain is not None:
+             args.append(domain)
+@@ -406,5 +451,4 @@
+                 for cookie in self.jar
+             ]
+         )
+-
+         return f"<Cookies[{cookies_repr}]>"
+--- a/curl_cffi/requests/utils.py
++++ b/curl_cffi/requests/utils.py
+@@ -2,21 +2,22 @@
+ 
+ __all__ = ["HttpVersionLiteral", "set_curl_options", "NOT_SET"]
+ 
+-
++import hashlib
+ import ipaddress
+ import math
+ import warnings
+ from collections import Counter
+ from collections.abc import Callable, Iterable
++from enum import Enum
+ from io import BytesIO
+ from json import dumps
+-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, Union, cast, final
++from typing import TYPE_CHECKING, Any, Final, Literal, Optional, Union, cast
+ from urllib.parse import ParseResult, parse_qsl, quote, urlencode, urljoin, urlparse
+ 
+ from ..const import CurlFollow, CurlHttpVersion, CurlOpt, CurlSslVersion
+ from ..curl import DEFAULT_CACERT, DEFAULT_CACERT_NO_ENV, CurlMime
++from ..fingerprints import Fingerprint, FingerprintManager, NATIVE_IMPERSONATE_TARGETS
+ from ..utils import CurlCffiWarning, HttpVersionLiteral
+-from ..fingerprints import Fingerprint, FingerprintManager, NATIVE_IMPERSONATE_TARGETS
+ from .cookies import Cookies
+ from .exceptions import ImpersonateError, InvalidHeader, InvalidURL
+ from .headers import Headers
+@@ -42,79 +43,158 @@
+     "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "TRACE", "PATCH", "QUERY"
+ ]
+ 
+-
+-SAFE_CHARS = set("!#$%&'()*+,/:;=?@[]~")
+-
+-
+-# Same rules as requests: names may not start with whitespace, nor contain
+-# ':' or line breaks; values may not start with whitespace, nor contain line
+-# breaks. NUL is rejected too, since libcurl strings are NUL-terminated.
+-# Written with plain string checks instead of regexes: this runs on every
+-# header of every request.
+-def _validate_header_line(name: str, value: str) -> None:
+-    """Reject header names and values that would inject extra header lines."""
++SAFE_CHARS = {
++    "!", "#", "$", "%", "&", "'", "(", ")", "*", "+",
++    ",", "/", ":", ";", "=", "?", "@", "[", "]", "~",
++}
++
++UNRESERVED_SET = (
++    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
++)
++
++_BAD_CONTROL_CHARS = ("\r", "\n", "\0")
++
++_HTTP_VERSION_MAP: dict[str, CurlHttpVersion] = {
++    "v1": CurlHttpVersion.V1_1,
++    "v3": CurlHttpVersion.V3,
++    "v3only": CurlHttpVersion.V3ONLY,
++    "v2": CurlHttpVersion.V2_0,
++    "v2tls": CurlHttpVersion.V2TLS,
++    "v2_prior_knowledge": CurlHttpVersion.V2_PRIOR_KNOWLEDGE,
++}
++
++_TLS_VERSION_MAP: dict[str, CurlSslVersion] = {
++    "1": CurlSslVersion.TLSv1,
++    "1.0": CurlSslVersion.TLSv1_0,
++    "1.1": CurlSslVersion.TLSv1_1,
++    "1.2": CurlSslVersion.TLSv1_2,
++    "1.3": CurlSslVersion.TLSv1_3,
++    "tlsv1": CurlSslVersion.TLSv1,
++    "tlsv1_0": CurlSslVersion.TLSv1_0,
++    "tlsv1_1": CurlSslVersion.TLSv1_1,
++    "tlsv1_2": CurlSslVersion.TLSv1_2,
++    "tlsv1_3": CurlSslVersion.TLSv1_3,
++}
++
++DEPRECATED_NATIVE_TARGET_ALIASES = {
++    "safari15_3",
++    "safari15_5",
++    "safari17_0",
++    "safari17_2_ios",
++    "safari18_0",
++    "safari18_0_ios",
++    "safari18_4",
++    "safari18_4_ios",
++}
++
++NATIVE_TARGET_NAMES = (
++    {item["target_name"] for item in NATIVE_IMPERSONATE_TARGETS}
++    | DEPRECATED_NATIVE_TARGET_ALIASES
++)
++
++
++class NotSetType(Enum):
++    """Unique single initialized type distinct from ``None``."""
++
++    NOT_SET = "NOT_SET"
++
++    def __repr__(self) -> str:
++        return "NOT_SET"
++
++
++NOT_SET: Final[NotSetType] = NotSetType.NOT_SET
++
++
++def _has_control_chars(value: str) -> bool:
++    for ch in _BAD_CONTROL_CHARS:
++        if ch in value:
++            return True
++    return False
++
++
++def _has_any_whitespace(value: str) -> bool:
++    for ch in value:
++        if ch.isspace():
++            return True
++    return False
++
++
++def _validate_header_name(name: str) -> None:
+     if (
+         not name
+-        or name[0].isspace()
+         or ":" in name
+-        or "\r" in name
+-        or "\n" in name
+-        or "\0" in name
++        or _has_control_chars(name)
++        or _has_any_whitespace(name)
+     ):
+         raise InvalidHeader(
+             "Invalid leading whitespace, reserved character(s), or return "
+             f"character(s) in header name: {name!r}"
+         )
+-    if value and (
+-        value[0].isspace() or "\r" in value or "\n" in value or "\0" in value
+-    ):
++
++
++def _validate_header_value(value: str) -> None:
++    if not value:
++        return
++    if value[0].isspace() or _has_control_chars(value):
+         raise InvalidHeader(
+             "Invalid leading whitespace, reserved character(s), or return "
+             f"character(s) in header value: {value!r}"
+         )
+ 
+ 
++def _validate_header_line(name: str, value: str) -> None:
++    """Reject header names and values that would inject extra header lines."""
++    _validate_header_name(name)
++    _validate_header_value(value)
++
++
+ def _validate_no_crlf(value: str, what: str) -> None:
+     """Reject values written verbatim onto the request line or header block."""
+-    if "\r" in value or "\n" in value or "\0" in value:
++    if _has_control_chars(value):
+         raise InvalidHeader(f"Invalid return character(s) in {what}: {value!r}")
+ 
+ 
+-@final
+-class NotSetType:
+-    """
+-    Unique single initialized type distinct from ``None``.
+-    """
+-
+-    __slots__ = ()
+-
+-    def __repr__(self) -> str:
+-        return "NOT_SET"
+-
+-    def __reduce__(self) -> Literal["NOT_SET"]:
+-        return "NOT_SET"
+-
+-
+-NOT_SET: Final[NotSetType] = NotSetType()
+-
+-
+-# ruff: noqa: SIM116
++def _validate_url_no_crlf(url: str) -> None:
++    if _has_control_chars(url):
++        raise InvalidURL(f"Invalid return character(s) in URL: {url!r}")
++
++
++def _validate_proxy_mapping(proxies: Optional[ProxySpec]) -> None:
++    if not proxies:
++        return
++    for value in proxies.values():
++        if isinstance(value, str):
++            _validate_no_crlf(value, "proxy")
++
++
++def _validate_auth_pair(pair: Optional[tuple[str, str]], what: str) -> None:
++    if not pair:
++        return
++    username, password = pair
++    _validate_no_crlf(username, what)
++    _validate_no_crlf(password, what)
++
++
++def _setopt_if_not_none(curl: Curl, opt: CurlOpt, value: Any) -> None:
++    if value is not None:
++        curl.setopt(opt, value)
++
++
++def _setopt_if_truthy(curl: Curl, opt: CurlOpt, value: Any) -> None:
++    if value:
++        curl.setopt(opt, value)
++
++
++def _setopt_int_if_not_none(curl: Curl, opt: CurlOpt, value: Any) -> None:
++    if value is not None:
++        curl.setopt(opt, int(value))
++
++
+ def normalize_http_version(
+     version: Union[CurlHttpVersion, HttpVersionLiteral],
+ ) -> CurlHttpVersion:
+-    if version == "v1":
+-        return CurlHttpVersion.V1_1
+-    elif version == "v3":
+-        return CurlHttpVersion.V3
+-    elif version == "v3only":
+-        return CurlHttpVersion.V3ONLY
+-    elif version == "v2":
+-        return CurlHttpVersion.V2_0
+-    elif version == "v2tls":
+-        return CurlHttpVersion.V2TLS
+-    elif version == "v2_prior_knowledge":
+-        return CurlHttpVersion.V2_PRIOR_KNOWLEDGE
+-
++    if isinstance(version, str) and version in _HTTP_VERSION_MAP:
++        return _HTTP_VERSION_MAP[version]
+     return version  # type: ignore
+ 
+ 
+@@ -139,50 +219,51 @@
+     ).geturl()
+ 
+ 
++def _replace_query_param(
++    parsed_get_args: list[tuple[str, Any]], key: str, value: Any
++) -> list[tuple[str, Any]]:
++    updated: list[tuple[str, Any]] = []
++    for item in parsed_get_args:
++        if item[0] == key:
++            updated.append((key, value))
++        else:
++            updated.append(item)
++    return updated
++
++
++def _merge_url_param(
++    parsed_get_args: list[tuple[str, Any]],
++    key: str,
++    value: Any,
++    old_counts: Counter[str],
++    new_counts: Counter[str],
++) -> list[tuple[str, Any]]:
++    if isinstance(value, bool | dict):
++        value = dumps(value)
++    if old_counts.get(key) == 1 and new_counts.get(key) == 1:
++        return _replace_query_param(parsed_get_args, key, value)
++    parsed_get_args.append((key, value))
++    return parsed_get_args
++
++
+ def update_url_params(url: str, params: Union[dict, list, tuple]) -> str:
+-    """Add URL query params to provided URL being aware of existing.
+-
+-    Args:
+-        url: string of target URL
+-        params: dict containing requested params to be added
+-
+-    Returns:
+-        string with updated URL
+-
+-    >> url = 'http://stackoverflow.com/test?answers=true'
+-    >> new_params = {'answers': False, 'data': ['some','values']}
+-    >> update_url_params(url, new_params)
+-    'http://stackoverflow.com/test?data=some&data=values&answers=false'
+-    """
+-    # No need to unquote, since requote_uri will be called later.
++    """Add URL query params to provided URL being aware of existing."""
+     parsed_url = urlparse(url)
+-
+-    # Extracting URL arguments from parsed URL, NOTE the result is a list, not dict
+-    parsed_get_args = parse_qsl(parsed_url.query, keep_blank_values=True)
+-
+-    # Merging URL arguments dict with new params
+-    old_args_counter = Counter(x[0] for x in parsed_get_args)
++    parsed_get_args: list[tuple[str, Any]] = parse_qsl(
++        parsed_url.query, keep_blank_values=True
++    )
++    old_counts = Counter(x[0] for x in parsed_get_args)
+     if isinstance(params, dict):
+-        params = list(params.items())
+-    new_args_counter = Counter(x[0] for x in params)
+-    for key, value in params:
+-        # Bool and Dict values should be converted to json-friendly values
+-        if isinstance(value, bool | dict):
+-            value = dumps(value)
+-        # 1 to 1 mapping, we have to search and update it.
+-        if old_args_counter.get(key) == 1 and new_args_counter.get(key) == 1:
+-            parsed_get_args = [
+-                (x if x[0] != key else (key, value)) for x in parsed_get_args
+-            ]
+-        else:
+-            parsed_get_args.append((key, value))
+-
+-    # Converting URL argument to proper query string
++        param_items = list(params.items())
++    else:
++        param_items = list(params)
++    new_counts = Counter(x[0] for x in param_items)
++    for key, value in param_items:
++        parsed_get_args = _merge_url_param(
++            parsed_get_args, key, value, old_counts, new_counts
++        )
+     encoded_get_args = urlencode(parsed_get_args, doseq=True)
+-
+-    # Creating new parsed result object based on provided with new
+-    # URL arguments. Same thing happens inside of urlparse.
+-    new_url = ParseResult(
++    return ParseResult(
+         parsed_url.scheme,
+         parsed_url.netloc,
+         parsed_url.path,
+@@ -191,16 +272,18 @@
+         parsed_url.fragment,
+     ).geturl()
+ 
+-    return new_url
+-
+-
+-# Adapted from: https://github.com/psf/requests/blob/1ae6fc3137a11e11565ed22436aa1e77277ac98c/src%2Frequests%2Futils.py#L633-L682
+-# License: Apache 2.0
+-
+-# The unreserved URI characters (RFC 3986)
+-UNRESERVED_SET = frozenset(
+-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" + "0123456789-._~"
+-)
++
++def _decode_percent_part(part: str) -> str:
++    hex_pair = part[0:2]
++    if len(hex_pair) != 2 or not hex_pair.isalnum():
++        return f"%{part}"
++    try:
++        char = chr(int(hex_pair, 16))
++    except ValueError as exc:
++        raise InvalidURL(f"Invalid percent-escape sequence: '{hex_pair}'") from exc
++    if char in UNRESERVED_SET:
++        return char + part[2:]
++    return f"%{part}"
+ 
+ 
+ def unquote_unreserved(uri: str) -> str:
+@@ -208,57 +291,32 @@
+     characters. This leaves all reserved, illegal and non-ASCII bytes encoded.
+     """
+     parts = uri.split("%")
+-    for i in range(1, len(parts)):
+-        h = parts[i][0:2]
+-        if len(h) == 2 and h.isalnum():
+-            try:
+-                c = chr(int(h, 16))
+-            except ValueError as e:
+-                raise InvalidURL(f"Invalid percent-escape sequence: '{h}'") from e
+-
+-            if c in UNRESERVED_SET:
+-                parts[i] = c + parts[i][2:]
+-            else:
+-                parts[i] = f"%{parts[i]}"
+-        else:
+-            parts[i] = f"%{parts[i]}"
++    for idx in range(1, len(parts)):
++        parts[idx] = _decode_percent_part(parts[idx])
+     return "".join(parts)
+ 
+ 
+ def requote_uri(uri: str) -> str:
+-    """Re-quote the given URI.
+-
+-    This function passes the given URI through an unquote/quote cycle to
+-    ensure that it is fully and consistently quoted.
+-    """
++    """Re-quote the given URI."""
+     safe_with_percent = "!#$%&'()*+,/:;=?@[]~|"
+     safe_without_percent = "!#$&'()*+,/:;=?@[]~|"
+     try:
+-        # Unquote only the unreserved characters
+-        # Then quote only illegal characters (do not quote reserved,
+-        # unreserved, or '%')
+         return quote(unquote_unreserved(uri), safe=safe_with_percent)
+     except InvalidURL:
+-        # We couldn't unquote the given URI, so let's try quoting it, but
+-        # there may be unquoted '%'s in the URI. We need to make sure they're
+-        # properly quoted so they do not cause issues elsewhere.
+         return quote(uri, safe=safe_without_percent)
+ 
+ 
+-# TODO: should we move this function to headers.py?
+ def update_header_line(
+     header_lines: list[str], key: str, value: str, replace: bool = False
+ ):
+     """Update header line list by key value pair."""
+-    found = False
++    prefix = key.lower() + ":"
+     for idx, line in enumerate(header_lines):
+-        if line.lower().startswith(key.lower() + ":"):
+-            found = True
++        if line.lower().startswith(prefix):
+             if replace:
+                 header_lines[idx] = f"{key}: {value}"
+-            break
+-    if not found:
+-        header_lines.append(f"{key}: {value}")
++            return
++    header_lines.append(f"{key}: {value}")
+ 
+ 
+ def _header_line_key(header_line: str) -> str:
+@@ -271,26 +329,18 @@
+     return header_line[: min(indexes)].strip().lower()
+ 
+ 
+-def set_ja3_options(curl: Curl, ja3: str, permute: bool = False):
+-    """
+-    Detailed explanation: https://engineering.salesforce.com/tls-fingerprinting-with-ja3-and-ja3s-247362855967/
+-    """
+-    tls_version, ciphers, extensions, curves, curve_formats = ja3.split(",")
+-
+-    curl_tls_version = TLS_VERSION_MAP[int(tls_version)]
+-    curl.setopt(CurlOpt.SSLVERSION, curl_tls_version | CurlSslVersion.MAX_DEFAULT)
+-    assert curl_tls_version == CurlSslVersion.TLSv1_2, "Only TLS v1.2 works for now."
+-
+-    cipher_names = []
++def _resolve_ja3_ciphers(ciphers: str) -> str:
++    cipher_names: list[str] = []
+     for cipher in ciphers.split("-"):
+         cipher_id = int(cipher)
+         cipher_name = TLS_CIPHER_NAME_MAP.get(cipher_id)
+         if not cipher_name:
+             raise ImpersonateError(f"Cipher {hex(cipher_id)} is not found")
+         cipher_names.append(cipher_name)
+-
+-    curl.setopt(CurlOpt.SSL_CIPHER_LIST, ":".join(cipher_names))
+-
++    return ":".join(cipher_names)
++
++
++def _apply_ja3_extensions(curl: Curl, extensions: str, permute: bool) -> None:
+     if extensions.endswith("-21"):
+         extensions = extensions[:-3]
+         warnings.warn(
+@@ -298,53 +348,45 @@
+             "be managed by the SSL engine. The TLS client hello packet may contain "
+             "or not contain this extension, any of which should be correct.",
+             CurlCffiWarning,
+-            stacklevel=1,
++            stacklevel=2,
+         )
+     if not permute:
+         curl.setopt(CurlOpt.TLS_EXTENSION_ORDER, extensions)
+ 
+-    curve_names = []
+-    for curve in curves.split("-"):
+-        curve_id = int(curve)
+-        curve_name = TLS_EC_CURVES_MAP[curve_id]
+-        curve_names.append(curve_name)
+-
+-    curl.setopt(CurlOpt.SSL_EC_CURVES, ":".join(curve_names))
+-
++
++def _resolve_ja3_curves(curves: str) -> str:
++    curve_names = [TLS_EC_CURVES_MAP[int(curve)] for curve in curves.split("-")]
++    return ":".join(curve_names)
++
++
++def set_ja3_options(curl: Curl, ja3: str, permute: bool = False):
++    """Apply JA3 TLS fingerprint string options to curl handle."""
++    tls_version, ciphers, extensions, curves, curve_formats = ja3.split(",")
++    curl_tls_version = TLS_VERSION_MAP[int(tls_version)]
++    curl.setopt(CurlOpt.SSLVERSION, curl_tls_version | CurlSslVersion.MAX_DEFAULT)
++    assert curl_tls_version == CurlSslVersion.TLSv1_2, "Only TLS v1.2 works for now."
++    curl.setopt(CurlOpt.SSL_CIPHER_LIST, _resolve_ja3_ciphers(ciphers))
++    _apply_ja3_extensions(curl, extensions, permute)
++    curl.setopt(CurlOpt.SSL_EC_CURVES, _resolve_ja3_curves(curves))
+     assert int(curve_formats) == 0, "Only curve_formats == 0 is supported."
+ 
+ 
+ def set_akamai_options(curl: Curl, akamai: str):
+-    """
+-    Detailed explanation: https://www.blackhat.com/docs/eu-17/materials/eu-17-Shuster-Passive-Fingerprinting-Of-HTTP2-Clients-wp.pdf
+-    """
++    """Apply Akamai HTTP/2 fingerprint options to curl handle."""
+     settings, window_update, streams, header_order = akamai.split("|")
+-
+-    # For compatibility with tls.peet.ws
+     settings = settings.replace(",", ";")
+-
+     curl.setopt(CurlOpt.HTTP_VERSION, CurlHttpVersion.V2_0)
+-
+     curl.setopt(CurlOpt.HTTP2_SETTINGS, settings)
+     curl.setopt(CurlOpt.HTTP2_WINDOW_UPDATE, int(window_update))
+-
+     if streams != "0":
+         curl.setopt(CurlOpt.HTTP2_STREAMS, streams)
+-
+-    # m,a,s,p -> masp
+-    # curl-impersonate only accepts masp format, without commas.
+     curl.setopt(CurlOpt.HTTP2_PSEUDO_HEADERS_ORDER, header_order.replace(",", ""))
+ 
+ 
+ def set_perk_options(curl: Curl, perk: str):
+     settings, header_order, quic_transport_parameters = perk.split("|")
+-
+     curl.setopt(CurlOpt.HTTP3_SETTINGS, settings)
+-
+-    # m,a,s,p -> masp
+-    # curl-impersonate only accepts masp format, without commas.
+     curl.setopt(CurlOpt.HTTP3_PSEUDO_HEADERS_ORDER, header_order.replace(",", ""))
+-
+     curl.setopt(CurlOpt.QUIC_TRANSPORT_PARAMETERS, quic_transport_parameters)
+ 
+ 
+@@ -354,38 +396,36 @@
+     curl.setopt(CurlOpt.HTTP3_SIG_HASH_ALGS, ":".join(hashes))
+ 
+ 
+-def set_extra_fp(curl: Curl, fp: ExtraFingerprints):
++def _apply_extra_fp_tls(curl: Curl, fp: ExtraFingerprints) -> None:
+     if fp.tls_signature_algorithms:
+         curl.setopt(CurlOpt.SSL_SIG_HASH_ALGS, ",".join(fp.tls_signature_algorithms))
+-
+     if fp.tls_min_version is not None:
+         curl.setopt(CurlOpt.SSLVERSION, fp.tls_min_version | CurlSslVersion.MAX_DEFAULT)
+-    if fp.tls_grease is not None:
+-        curl.setopt(CurlOpt.TLS_GREASE, int(fp.tls_grease))
+-    if fp.tls_grease_sigalgs is not None:
+-        curl.setopt(CurlOpt.TLS_GREASE_SIGALGS, int(fp.tls_grease_sigalgs))
+-    if fp.tls_permute_extensions is not None:
+-        curl.setopt(CurlOpt.SSL_PERMUTE_EXTENSIONS, int(fp.tls_permute_extensions))
+-    if fp.tls_cert_compression is not None:
+-        curl.setopt(CurlOpt.SSL_CERT_COMPRESSION, fp.tls_cert_compression)
+-    if fp.http2_stream_weight is not None:
+-        curl.setopt(CurlOpt.STREAM_WEIGHT, fp.http2_stream_weight)
+-    if fp.http2_stream_exclusive is not None:
+-        curl.setopt(CurlOpt.STREAM_EXCLUSIVE, fp.http2_stream_exclusive)
+-    if fp.tls_delegated_credential:
+-        curl.setopt(CurlOpt.TLS_DELEGATED_CREDENTIALS, fp.tls_delegated_credential)
+-    if fp.tls_record_size_limit:
+-        curl.setopt(CurlOpt.TLS_RECORD_SIZE_LIMIT, fp.tls_record_size_limit)
+-    if fp.http2_no_priority:
+-        curl.setopt(CurlOpt.HTTP2_NO_PRIORITY, fp.http2_no_priority)
+-    if fp.header_order:
+-        curl.setopt(CurlOpt.HTTPHEADER_ORDER, fp.header_order)
+-    if fp.redirect_header_order:
+-        curl.setopt(CurlOpt.HTTPHEADER_ORDER_REDIRECTED, fp.redirect_header_order)
+-    if fp.form_boundary is not None:
+-        curl.setopt(CurlOpt.FORM_BOUNDARY, fp.form_boundary)
+-    if fp.split_cookies is not None:
+-        curl.setopt(CurlOpt.SPLIT_COOKIES, fp.split_cookies)
++    _setopt_int_if_not_none(curl, CurlOpt.TLS_GREASE, fp.tls_grease)
++    _setopt_int_if_not_none(curl, CurlOpt.TLS_GREASE_SIGALGS, fp.tls_grease_sigalgs)
++    _setopt_int_if_not_none(
++        curl, CurlOpt.SSL_PERMUTE_EXTENSIONS, fp.tls_permute_extensions
++    )
++    _setopt_if_not_none(curl, CurlOpt.SSL_CERT_COMPRESSION, fp.tls_cert_compression)
++    _setopt_if_truthy(
++        curl, CurlOpt.TLS_DELEGATED_CREDENTIALS, fp.tls_delegated_credential
++    )
++    _setopt_if_truthy(curl, CurlOpt.TLS_RECORD_SIZE_LIMIT, fp.tls_record_size_limit)
++
++
++def _apply_extra_fp_http2(curl: Curl, fp: ExtraFingerprints) -> None:
++    _setopt_if_not_none(curl, CurlOpt.STREAM_WEIGHT, fp.http2_stream_weight)
++    _setopt_if_not_none(curl, CurlOpt.STREAM_EXCLUSIVE, fp.http2_stream_exclusive)
++    _setopt_if_truthy(curl, CurlOpt.HTTP2_NO_PRIORITY, fp.http2_no_priority)
++    _setopt_if_truthy(curl, CurlOpt.HTTPHEADER_ORDER, fp.header_order)
++    _setopt_if_truthy(
++        curl, CurlOpt.HTTPHEADER_ORDER_REDIRECTED, fp.redirect_header_order
++    )
++    _setopt_if_not_none(curl, CurlOpt.FORM_BOUNDARY, fp.form_boundary)
++    _setopt_if_not_none(curl, CurlOpt.SPLIT_COOKIES, fp.split_cookies)
++
++
++def _apply_extra_fp_http3(curl: Curl, fp: ExtraFingerprints) -> None:
+     if fp.http3_sig_hash_algs is not None:
+         if fp.http3_tls_signature_hashes is not None:
+             raise TypeError(
+@@ -395,49 +435,30 @@
+             "http3_sig_hash_algs is deprecated. Use http3_tls_signature_hashes "
+             "with a list of algorithm names instead.",
+             DeprecationWarning,
+-            stacklevel=2,
++            stacklevel=3,
+         )
+         curl.setopt(CurlOpt.HTTP3_SIG_HASH_ALGS, fp.http3_sig_hash_algs)
+     elif fp.http3_tls_signature_hashes:
+         _set_http3_tls_signature_hashes(curl, fp.http3_tls_signature_hashes)
+-    if fp.http3_tls_extension_order is not None:
+-        curl.setopt(CurlOpt.HTTP3_TLS_EXTENSION_ORDER, fp.http3_tls_extension_order)
+-    if fp.quic_initial_packet_number is not None:
+-        curl.setopt(CurlOpt.QUIC_INITIAL_PACKET_NUMBER, fp.quic_initial_packet_number)
++    _setopt_if_not_none(
++        curl, CurlOpt.HTTP3_TLS_EXTENSION_ORDER, fp.http3_tls_extension_order
++    )
++    _setopt_if_not_none(
++        curl, CurlOpt.QUIC_INITIAL_PACKET_NUMBER, fp.quic_initial_packet_number
++    )
++
++
++def set_extra_fp(curl: Curl, fp: ExtraFingerprints):
++    _apply_extra_fp_tls(curl, fp)
++    _apply_extra_fp_http2(curl, fp)
++    _apply_extra_fp_http3(curl, fp)
+ 
+ 
+ def _normalize_tls_version(version: str) -> CurlSslVersion:
+-    lookup = {
+-        "1": CurlSslVersion.TLSv1,
+-        "1.0": CurlSslVersion.TLSv1_0,
+-        "1.1": CurlSslVersion.TLSv1_1,
+-        "1.2": CurlSslVersion.TLSv1_2,
+-        "1.3": CurlSslVersion.TLSv1_3,
+-        "tlsv1": CurlSslVersion.TLSv1,
+-        "tlsv1_0": CurlSslVersion.TLSv1_0,
+-        "tlsv1_1": CurlSslVersion.TLSv1_1,
+-        "tlsv1_2": CurlSslVersion.TLSv1_2,
+-        "tlsv1_3": CurlSslVersion.TLSv1_3,
+-    }
+     key = version.strip().lower()
+-    if key not in lookup:
++    if key not in _TLS_VERSION_MAP:
+         raise ImpersonateError(f"Unsupported TLS version: {version}")
+-    return lookup[key]
+-
+-
+-NATIVE_TARGET_NAMES = {item["target_name"] for item in NATIVE_IMPERSONATE_TARGETS}
+-DEPRECATED_NATIVE_TARGET_ALIASES = {
+-    "safari15_3",
+-    "safari15_5",
+-    "safari17_0",
+-    "safari17_2_ios",
+-    "safari18_0",
+-    "safari18_0_ios",
+-    "safari18_4",
+-    "safari18_4_ios",
+-}
+-# Keep accepting deprecated aliases
+-NATIVE_TARGET_NAMES.update(DEPRECATED_NATIVE_TARGET_ALIASES)
++    return _TLS_VERSION_MAP[key]
+ 
+ 
+ def _load_named_fingerprint(target: str) -> Optional[Fingerprint]:
+@@ -460,83 +481,69 @@
+     return group
+ 
+ 
+-def _apply_fingerprint(
+-    curl: Curl,
+-    fingerprint: Fingerprint,
+-    existing_header_names: set[str],
+-    default_headers: bool,
+-) -> None:
++def _apply_fp_tls_core(curl: Curl, fingerprint: Fingerprint) -> None:
+     if fingerprint.tls_version:
+         tls_version = _normalize_tls_version(fingerprint.tls_version)
+         curl.setopt(CurlOpt.SSLVERSION, tls_version | CurlSslVersion.MAX_DEFAULT)
+-
+     if fingerprint.tls_ciphers:
+         curl.setopt(CurlOpt.SSL_CIPHER_LIST, ":".join(fingerprint.tls_ciphers))
+-
+-    if fingerprint.tls_extension_order:
+-        tls_extension_order = _strip_padding_extension(fingerprint.tls_extension_order)
+-        if not fingerprint.tls_permute_extensions:
+-            curl.setopt(CurlOpt.TLS_EXTENSION_ORDER, tls_extension_order)
+-
++    if fingerprint.tls_extension_order and not fingerprint.tls_permute_extensions:
++        order = _strip_padding_extension(fingerprint.tls_extension_order)
++        curl.setopt(CurlOpt.TLS_EXTENSION_ORDER, order)
+     curl.setopt(CurlOpt.SSL_ENABLE_ALPN, int(fingerprint.tls_alpn))
+     curl.setopt(CurlOpt.SSL_ENABLE_ALPS, int(fingerprint.tls_alps))
+     curl.setopt(CurlOpt.SSL_ENABLE_TICKET, int(fingerprint.tls_session_ticket))
+     curl.setopt(CurlOpt.TLS_GREASE, int(fingerprint.tls_grease))
+-    if fingerprint.tls_grease_sigalgs is not None:
+-        curl.setopt(CurlOpt.TLS_GREASE_SIGALGS, int(fingerprint.tls_grease_sigalgs))
++    _setopt_int_if_not_none(
++        curl, CurlOpt.TLS_GREASE_SIGALGS, fingerprint.tls_grease_sigalgs
++    )
++
++
++def _apply_fp_tls_extensions(curl: Curl, fingerprint: Fingerprint) -> None:
+     if fingerprint.tls_use_new_alps_codepoint:
+         curl.setopt(CurlOpt.SSL_ENABLE_ALPS, 1)
+         curl.setopt(
+             CurlOpt.TLS_USE_NEW_ALPS_CODEPOINT,
+             int(fingerprint.tls_use_new_alps_codepoint),
+         )
+-    # Explicit extension orders are also allowlists in our BoringSSL fork, so
+-    # enable browser capabilities here and let the selected order suppress them.
+     curl.setopt(CurlOpt.TLS_STATUS_REQUEST, 1)
+     curl.setopt(
+         CurlOpt.TLS_SIGNED_CERT_TIMESTAMPS, int(fingerprint.tls_signed_cert_timestamps)
+     )
+     curl.setopt(CurlOpt.TLS_KEY_SHARES_LIMIT, fingerprint.tls_key_shares_limit)
+-
++    cert_comp = ""
+     if fingerprint.tls_cert_compression:
+-        curl.setopt(
+-            CurlOpt.SSL_CERT_COMPRESSION, ",".join(fingerprint.tls_cert_compression)
+-        )
+-    else:
+-        curl.setopt(CurlOpt.SSL_CERT_COMPRESSION, "")
+-
++        cert_comp = ",".join(fingerprint.tls_cert_compression)
++    curl.setopt(CurlOpt.SSL_CERT_COMPRESSION, cert_comp)
++    _apply_fp_tls_extra(curl, fingerprint)
++
++
++def _apply_fp_tls_extra(curl: Curl, fingerprint: Fingerprint) -> None:
+     if fingerprint.tls_signature_hashes:
+         curl.setopt(
+             CurlOpt.SSL_SIG_HASH_ALGS, ",".join(fingerprint.tls_signature_hashes)
+         )
+-
+     if fingerprint.tls_supported_groups:
+-        normalized_groups = [
+-            _normalize_supported_group(group)
+-            for group in fingerprint.tls_supported_groups
++        groups = [
++            _normalize_supported_group(g) for g in fingerprint.tls_supported_groups
+         ]
+-        curl.setopt(CurlOpt.SSL_EC_CURVES, ":".join(normalized_groups))
+-
++        curl.setopt(CurlOpt.SSL_EC_CURVES, ":".join(groups))
+     if fingerprint.tls_delegated_credentials:
+         curl.setopt(
+             CurlOpt.TLS_DELEGATED_CREDENTIALS,
+             ":".join(fingerprint.tls_delegated_credentials),
+         )
+-
+     curl.setopt(CurlOpt.SSL_PERMUTE_EXTENSIONS, int(fingerprint.tls_permute_extensions))
+-
+-    if fingerprint.tls_record_size_limit is not None:
+-        curl.setopt(CurlOpt.TLS_RECORD_SIZE_LIMIT, fingerprint.tls_record_size_limit)
+-
+-    if fingerprint.tls_ech is not None:
+-        curl.setopt(CurlOpt.ECH, fingerprint.tls_ech)
+-
++    _setopt_if_not_none(
++        curl, CurlOpt.TLS_RECORD_SIZE_LIMIT, fingerprint.tls_record_size_limit
++    )
++    _setopt_if_not_none(curl, CurlOpt.ECH, fingerprint.tls_ech)
+     if fingerprint.tls_trust_anchors is not None:
+         curl.setopt(CurlOpt.TLS_TRUST_ANCHORS, ",".join(fingerprint.tls_trust_anchors))
+ 
+-    # http2 settings
+-    if fingerprint.http2_settings:
+-        curl.setopt(CurlOpt.HTTP2_SETTINGS, fingerprint.http2_settings)
++
++def _apply_fp_http2(curl: Curl, fingerprint: Fingerprint) -> None:
++    _setopt_if_truthy(curl, CurlOpt.HTTP2_SETTINGS, fingerprint.http2_settings)
+     if fingerprint.http2_window_update:
+         curl.setopt(CurlOpt.HTTP2_WINDOW_UPDATE, int(fingerprint.http2_window_update))
+     if fingerprint.http2_pseudo_headers_order:
+@@ -544,26 +551,22 @@
+             CurlOpt.HTTP2_PSEUDO_HEADERS_ORDER,
+             fingerprint.http2_pseudo_headers_order.replace(",", ""),
+         )
+-    if fingerprint.http2_stream_weight is not None:
+-        curl.setopt(CurlOpt.STREAM_WEIGHT, fingerprint.http2_stream_weight)
+-    if fingerprint.http2_stream_exclusive is not None:
+-        curl.setopt(CurlOpt.STREAM_EXCLUSIVE, fingerprint.http2_stream_exclusive)
++    _setopt_if_not_none(curl, CurlOpt.STREAM_WEIGHT, fingerprint.http2_stream_weight)
++    _setopt_if_not_none(
++        curl, CurlOpt.STREAM_EXCLUSIVE, fingerprint.http2_stream_exclusive
++    )
+     if fingerprint.http2_no_priority:
+         curl.setopt(CurlOpt.HTTP2_NO_PRIORITY, int(fingerprint.http2_no_priority))
+-
+-    if fingerprint.header_order:
+-        curl.setopt(CurlOpt.HTTPHEADER_ORDER, fingerprint.header_order)
+-    if fingerprint.redirect_header_order:
+-        curl.setopt(
+-            CurlOpt.HTTPHEADER_ORDER_REDIRECTED, fingerprint.redirect_header_order
+-        )
++    _setopt_if_truthy(curl, CurlOpt.HTTPHEADER_ORDER, fingerprint.header_order)
++    _setopt_if_truthy(
++        curl, CurlOpt.HTTPHEADER_ORDER_REDIRECTED, fingerprint.redirect_header_order
++    )
+     curl.setopt(CurlOpt.SPLIT_COOKIES, int(fingerprint.split_cookies))
+-    if fingerprint.form_boundary:
+-        curl.setopt(CurlOpt.FORM_BOUNDARY, fingerprint.form_boundary)
+-
+-    # http3 settings
+-    if fingerprint.http3_settings:
+-        curl.setopt(CurlOpt.HTTP3_SETTINGS, fingerprint.http3_settings)
++    _setopt_if_truthy(curl, CurlOpt.FORM_BOUNDARY, fingerprint.form_boundary)
++
++
++def _apply_fp_http3(curl: Curl, fingerprint: Fingerprint) -> None:
++    _setopt_if_truthy(curl, CurlOpt.HTTP3_SETTINGS, fingerprint.http3_settings)
+     if fingerprint.http3_pseudo_headers_order:
+         curl.setopt(
+             CurlOpt.HTTP3_PSEUDO_HEADERS_ORDER,
+@@ -571,32 +574,35 @@
+         )
+     if fingerprint.http3_tls_signature_hashes:
+         _set_http3_tls_signature_hashes(curl, fingerprint.http3_tls_signature_hashes)
+-    if fingerprint.http3_tls_extension_order:
+-        curl.setopt(
+-            CurlOpt.HTTP3_TLS_EXTENSION_ORDER, fingerprint.http3_tls_extension_order
+-        )
+-    if fingerprint.http3_header_order:
+-        curl.setopt(CurlOpt.HTTP3_HTTPHEADER_ORDER, fingerprint.http3_header_order)
++    _setopt_if_truthy(
++        curl, CurlOpt.HTTP3_TLS_EXTENSION_ORDER, fingerprint.http3_tls_extension_order
++    )
++    _setopt_if_truthy(
++        curl, CurlOpt.HTTP3_HTTPHEADER_ORDER, fingerprint.http3_header_order
++    )
+     if fingerprint.http3_tls_supported_groups:
+-        normalized_groups = [
+-            _normalize_supported_group(group)
+-            for group in fingerprint.http3_tls_supported_groups
++        groups = [
++            _normalize_supported_group(g)
++            for g in fingerprint.http3_tls_supported_groups
+         ]
+-        curl.setopt(CurlOpt.HTTP3_SSL_EC_CURVES, ":".join(normalized_groups))
+-    if fingerprint.quic_transport_parameters:
+-        curl.setopt(
+-            CurlOpt.QUIC_TRANSPORT_PARAMETERS, fingerprint.quic_transport_parameters
+-        )
+-    if fingerprint.quic_cid_length is not None:
+-        curl.setopt(CurlOpt.QUIC_CID_LENGTH, fingerprint.quic_cid_length)
+-    if fingerprint.quic_initial_packet_number is not None:
+-        curl.setopt(
+-            CurlOpt.QUIC_INITIAL_PACKET_NUMBER, fingerprint.quic_initial_packet_number
+-        )
+-
+-    # websocket settings
+-    if fingerprint.ws_header_order:
+-        curl.setopt(CurlOpt.WS_HTTPHEADER_ORDER, fingerprint.ws_header_order)
++        curl.setopt(CurlOpt.HTTP3_SSL_EC_CURVES, ":".join(groups))
++    _apply_fp_quic(curl, fingerprint)
++
++
++def _apply_fp_quic(curl: Curl, fingerprint: Fingerprint) -> None:
++    _setopt_if_truthy(
++        curl, CurlOpt.QUIC_TRANSPORT_PARAMETERS, fingerprint.quic_transport_parameters
++    )
++    _setopt_if_not_none(curl, CurlOpt.QUIC_CID_LENGTH, fingerprint.quic_cid_length)
++    _setopt_if_not_none(
++        curl,
++        CurlOpt.QUIC_INITIAL_PACKET_NUMBER,
++        fingerprint.quic_initial_packet_number,
++    )
++
++
++def _apply_fp_websocket(curl: Curl, fingerprint: Fingerprint) -> None:
++    _setopt_if_truthy(curl, CurlOpt.WS_HTTPHEADER_ORDER, fingerprint.ws_header_order)
+     if fingerprint.ws_disable_session_ticket:
+         curl.setopt(CurlOpt.WS_SSL_DISABLE_TICKET, 1)
+     if fingerprint.ws_tls_cert_compression is not None:
+@@ -605,524 +611,802 @@
+             ",".join(fingerprint.ws_tls_cert_compression),
+         )
+ 
+-    # default headers will not override user-defined headers
+-    if default_headers and fingerprint.headers:
+-        header_lines = []
+-        for key, value in fingerprint.headers.items():
+-            normalized = key.lower()
+-            if normalized in existing_header_names:
+-                continue
+-            if normalized == "host" and value == "":
+-                # Empty Host in fingerprints means "use the request host"; adding
+-                # a custom empty Host line suppresses libcurl's generated Host.
+-                continue
+-            existing_header_names.add(normalized)
+-            header_lines.append(f"{key}: {value}")
+-        if header_lines:
+-            curl.setopt(CurlOpt.HTTPHEADER, [h.encode() for h in header_lines])
+-
+-    if default_headers and fingerprint.http3_headers:
++
++def _should_skip_fp_header(
++    normalized: str, value: str, existing_header_names: set[str]
++) -> bool:
++    if normalized in existing_header_names:
++        return True
++    if normalized == "host" and value == "":
++        return True
++    return False
++
++
++def _apply_fp_default_headers(
++    curl: Curl, fingerprint: Fingerprint, existing_header_names: set[str]
++) -> None:
++    if not fingerprint.headers:
++        return
++    encoded_lines: list[bytes] = []
++    for key, value in fingerprint.headers.items():
++        _validate_header_line(key, value)
++        normalized = key.lower()
++        if _should_skip_fp_header(normalized, value, existing_header_names):
++            continue
++        existing_header_names.add(normalized)
++        encoded_lines.append(f"{key}: {value}".encode())
++    if encoded_lines:
++        curl.setopt(CurlOpt.HTTPHEADER, encoded_lines)
++
++
++def _encode_validated_headers(headers: dict[str, str]) -> list[bytes]:
++    encoded: list[bytes] = []
++    for key, value in headers.items():
++        _validate_header_line(key, value)
++        encoded.append(f"{key}: {value}".encode())
++    return encoded
++
++
++def _apply_fp_extra_headers(curl: Curl, fingerprint: Fingerprint) -> None:
++    if fingerprint.http3_headers:
+         curl.setopt(
+             CurlOpt.HTTP3_HTTPHEADER,
+-            [
+-                f"{key}: {value}".encode()
+-                for key, value in fingerprint.http3_headers.items()
+-            ],
+-        )
+-
+-    if default_headers and fingerprint.ws_headers:
++            _encode_validated_headers(fingerprint.http3_headers),
++        )
++    if fingerprint.ws_headers:
+         curl.setopt(
+             CurlOpt.WS_HTTPHEADER,
+-            [
+-                f"{key}: {value}".encode()
+-                for key, value in fingerprint.ws_headers.items()
+-            ],
+-        )
+-
+-
+-def set_curl_options(
++            _encode_validated_headers(fingerprint.ws_headers),
++        )
++
++
++def _apply_fingerprint(
+     curl: Curl,
+-    method: HttpMethod,
+-    url: str,
+-    *,
+-    params_list: list[
+-        Union[dict[str, object], list[object], tuple[object, ...], None]
+-    ] = [],  # noqa: B006
+-    base_url: Optional[str] = None,
+-    data: Optional[RequestData] = None,
+-    content: Optional[RequestContent] = None,
+-    json: Optional[dict[object, object] | list[object]] = None,
+-    headers_list: list[Optional[HeaderTypes]] = [],  # noqa: B006
+-    cookies_list: list[Optional[CookieTypes]] = [],  # noqa: B006
+-    files: Optional[dict[object, object]] = None,
+-    auth: Optional[tuple[str, str]] = None,
+-    timeout: Optional[Union[float, tuple[float, float], object]] = NOT_SET,
+-    allow_redirects: Optional[Union[bool, CurlFollow, str]] = True,
+-    max_redirects: Optional[int] = 30,
+-    proxies_list: list[Optional[ProxySpec]] = [],  # noqa: B006
+-    proxy: Optional[str] = None,
+-    proxy_auth: Optional[tuple[str, str]] = None,
+-    trust_env: bool = True,
+-    verify_list: list[Union[bool, str, None]] = [],  # noqa: B006
+-    proxy_verify_list: list[Union[bool, str, None]] = [],  # noqa: B006
+-    referer: Optional[str] = None,
+-    accept_encoding: Optional[str] = "gzip, deflate, br, zstd",
+-    content_callback: Optional[Callable[..., object]] = None,
+-    impersonate: Optional[Union[BrowserTypeLiteral, str, Fingerprint]] = None,
+-    ja3: Optional[str] = None,
+-    akamai: Optional[str] = None,
+-    perk: Optional[str] = None,
+-    extra_fp: Optional[Union[ExtraFingerprints, ExtraFpDict]] = None,
+-    default_headers: bool = True,
+-    quote: Union[str, Literal[False]] = "",
+-    http_version: Optional[Union[CurlHttpVersion, HttpVersionLiteral]] = None,
+-    interface: Optional[str] = None,
+-    dns: Optional[Union[str, list[str]]] = None,
+-    doh_url: Optional[str] = None,
+-    cert: Optional[Union[str, tuple[str, str]]] = None,
+-    stream: Optional[bool] = None,
+-    max_recv_speed: int = 0,
+-    multipart: Optional[CurlMime] = None,
+-    stream_writer: Optional[Callable[[bytes], int]] = None,
+-    curl_options: Optional[dict[CurlOpt, Any]] = None,
+-):
+-    c = curl
+-
+-    method = method.upper()  # type: ignore
+-    _validate_no_crlf(method, "method")
+-
+-    # content/data/body/json
+-    body_data = content if content is not None else data
++    fingerprint: Fingerprint,
++    existing_header_names: set[str],
++    default_headers: bool,
++) -> None:
++    _apply_fp_tls_core(curl, fingerprint)
++    _apply_fp_tls_extensions(curl, fingerprint)
++    _apply_fp_http2(curl, fingerprint)
++    _apply_fp_http3(curl, fingerprint)
++    _apply_fp_websocket(curl, fingerprint)
++    if default_headers:
++        _apply_fp_default_headers(curl, fingerprint, existing_header_names)
++        _apply_fp_extra_headers(curl, fingerprint)
++
++
++def _encode_content(content: RequestContent) -> tuple[bytes, object | None]:
++    if isinstance(content, str):
++        return content.encode(), None
++    if isinstance(content, (bytes, bytearray)):
++        return bytes(content), None
++    if hasattr(content, "read"):
++        return b"", _FileReader(content)
++    return b"", _IterableReader(cast(Iterable[bytes], content))
++
++
++def _encode_data(data: Optional[RequestData]) -> bytes:
++    if isinstance(data, dict | list | tuple):
++        return urlencode(data).encode()
++    if isinstance(data, str):
++        return data.encode()
++    if isinstance(data, BytesIO):
++        return data.read()
++    if isinstance(data, bytes):
++        return data
++    if data is None:
++        return b""
++    raise TypeError("data must be dict/list/tuple, str, BytesIO or bytes")
++
++
++def _has_request_payload(opts: dict[str, Any]) -> bool:
++    if opts["content"] is not None:
++        return True
++    if opts["data"] is not None:
++        return True
++    return opts["json"] is not None
++
++
++def _should_store_request_body(
++    opts: dict[str, Any], stream_reader: object | None
++) -> bool:
++    if opts["multipart"] is not None or stream_reader is not None:
++        return False
++    return _has_request_payload(opts)
++
++
++def _prepare_body(
++    opts: dict[str, Any],
++) -> tuple[Any, bytes, object | None, Optional[bytes]]:
++    content = opts["content"]
++    body_data = content
++    if content is None:
++        body_data = opts["data"]
+     stream_reader: object | None = None
+     if content is not None:
+-        if isinstance(content, str):
+-            body = content.encode()
+-        elif isinstance(content, (bytes, bytearray)):
+-            body = bytes(content)
+-        elif hasattr(content, "read"):
+-            stream_reader = _FileReader(content)
+-            body = b""
+-        else:
+-            stream_reader = _IterableReader(cast(Iterable[bytes], content))
+-            body = b""
+-    elif isinstance(data, dict | list | tuple):
+-        body = urlencode(data).encode()
+-    elif isinstance(data, str):
+-        body = data.encode()
+-    elif isinstance(data, BytesIO):
+-        body = data.read()
+-    elif isinstance(data, bytes):
+-        body = data
+-    elif data is None:
+-        body = b""
++        body, stream_reader = _encode_content(content)
+     else:
+-        raise TypeError("data must be dict/list/tuple, str, BytesIO or bytes")
+-
+-    if json is not None:
+-        body = dumps(json, separators=(",", ":")).encode()
+-
+-    if (
+-        (content is not None or data is not None or json is not None)
+-        and multipart is None
+-        and stream_reader is None
+-    ):
++        body = _encode_data(opts["data"])
++    if opts["json"] is not None:
++        body = dumps(opts["json"], separators=(",", ":")).encode()
++    request_body: Optional[bytes] = None
++    if _should_store_request_body(opts, stream_reader):
+         request_body = body
+-    else:
+-        request_body = None
+-
+-    # method
++    return body_data, body, stream_reader, request_body
++
++
++def _apply_method(curl: Curl, method: str, stream_reader: object | None) -> None:
+     if method == "POST" and stream_reader is None:
+-        c.setopt(CurlOpt.POST, 1)
++        curl.setopt(CurlOpt.POST, 1)
+     elif method != "GET":
+-        c.setopt(CurlOpt.CUSTOMREQUEST, method.encode())
++        curl.setopt(CurlOpt.CUSTOMREQUEST, method.encode())
+     if method == "HEAD":
+-        c.setopt(CurlOpt.NOBODY, 1)
+-
+-    # url
+-    base_params, params = params_list
++        curl.setopt(CurlOpt.NOBODY, 1)
++
++
++def _build_and_set_url(curl: Curl, opts: dict[str, Any]) -> str:
++    url = opts["url"]
++    base_params, params = opts["params_list"]
+     if base_params:
+         url = update_url_params(url, base_params)
+     if params:
+         url = update_url_params(url, params)
+-    if base_url:
+-        url = urljoin(base_url, url)
+-    if quote:
+-        url = quote_path_and_params(url, quote_str=quote)
+-    if quote is not False:
++    if opts["base_url"]:
++        url = urljoin(opts["base_url"], url)
++    quote_opt = opts["quote"]
++    if quote_opt:
++        url = quote_path_and_params(url, quote_str=quote_opt)
++    if quote_opt is not False:
+         url = requote_uri(url)
+-    c.setopt(CurlOpt.URL, url.encode())
+-
+-    # Tell libcurl to be aware of bodies and related headers when,
+-    # 1. POST/PUT/PATCH, even if the body is empty, it's up to curl to decide what to do
+-    # 2. GET/DELETE with body, although it's against the RFC, some applications.
+-    #   e.g. Elasticsearch, use this.
++    _validate_url_no_crlf(url)
++    curl.setopt(CurlOpt.URL, url.encode())
++    return url
++
++
++def _apply_stream_body_options(
++    curl: Curl, method: str, stream_reader: object
++) -> None:
++    curl.setopt(CurlOpt.UPLOAD, 1)
++    curl.setopt(CurlOpt.READDATA, stream_reader)
++    if isinstance(stream_reader, _FileReader) and stream_reader.rewindable:
++        curl.setopt(CurlOpt.SEEKDATA, stream_reader)
++    curl.setopt(CurlOpt.CUSTOMREQUEST, method.encode())
++
++
++def _apply_body_options(
++    curl: Curl, method: str, body: bytes, stream_reader: object | None
++) -> None:
+     if stream_reader is not None:
+-        c.setopt(CurlOpt.UPLOAD, 1)
+-        c.setopt(CurlOpt.READDATA, stream_reader)
+-        if isinstance(stream_reader, _FileReader) and stream_reader.rewindable:
+-            c.setopt(CurlOpt.SEEKDATA, stream_reader)
+-        c.setopt(CurlOpt.CUSTOMREQUEST, method.encode())
+-    elif body or method in ("POST", "PUT", "PATCH"):
+-        c.setopt(CurlOpt.POSTFIELDS, body)
+-        # necessary if body contains '\0'
+-        c.setopt(CurlOpt.POSTFIELDSIZE, len(body))
++        _apply_stream_body_options(curl, method, stream_reader)
++        return
++    if body or method in ("POST", "PUT", "PATCH"):
++        curl.setopt(CurlOpt.POSTFIELDS, body)
++        curl.setopt(CurlOpt.POSTFIELDSIZE, len(body))
+         if method == "GET":
+-            c.setopt(CurlOpt.CUSTOMREQUEST, method)
+-
+-    # headers
++            curl.setopt(CurlOpt.CUSTOMREQUEST, method)
++
++
++def _apply_stream_content_length(
++    curl: Curl, headers_obj: Headers, stream_reader: object | None
++) -> None:
++    if stream_reader is None:
++        return
++    if isinstance(stream_reader, _FileReader) and stream_reader.length is not None:
++        content_length: Optional[str] = str(stream_reader.length)
++        headers_obj["Content-Length"] = content_length
++    else:
++        content_length = headers_obj.get("content-length")
++    if content_length is not None:
++        curl.setopt(CurlOpt.INFILESIZE_LARGE, int(content_length))
++
++
++def _build_header_lines(headers_obj: Headers) -> list[str]:
++    header_lines: list[str] = []
++    for k, v in headers_obj.multi_items():
++        if v is None:
++            header_lines.append(f"{k}:")
++        elif v == "":
++            header_lines.append(f"{k};")
++        else:
++            header_lines.append(f"{k}: {v}")
++    return header_lines
++
++
++def _is_non_post_form_dict(opts: dict[str, Any], method: str) -> bool:
++    if opts["content"] is not None:
++        return False
++    return isinstance(opts["data"], dict) and method != "POST"
++
++
++def _apply_default_content_type(
++    header_lines: list[str],
++    opts: dict[str, Any],
++    method: str,
++    body_data: Any,
++) -> None:
++    if opts["json"] is not None:
++        update_header_line(header_lines, "Content-Type", "application/json")
++    if _is_non_post_form_dict(opts, method):
++        update_header_line(
++            header_lines, "Content-Type", "application/x-www-form-urlencoded"
++        )
++    if isinstance(body_data, (str, bytes, bytearray)) and body_data:
++        update_header_line(header_lines, "Content-Type", "application/octet-stream")
++
++
++def _build_validated_headers(
++    headers_list: list[Optional[HeaderTypes]],
++) -> Headers:
+     base_headers, headers = headers_list
+-
+-    # let headers encoding take precedence over base headers encoding
+-    encoding = headers.encoding if isinstance(headers, Headers) else None
++    encoding = None
++    if isinstance(headers, Headers):
++        encoding = headers.encoding
+     h = Headers(base_headers, encoding=encoding)
+     h.update(headers)
+     for name, value in h.multi_items():
+-        # None means "drop this header", which writes no value at all
+         _validate_header_line(name, value or "")
+-
+-    # set the uploading size if it's known
+-    if stream_reader is not None:
+-        if isinstance(stream_reader, _FileReader) and stream_reader.length is not None:
+-            content_length = str(stream_reader.length)
+-            h["Content-Length"] = content_length
+-        else:
+-            content_length = h.get("content-length")
+-        if content_length is not None:
+-            c.setopt(CurlOpt.INFILESIZE_LARGE, int(content_length))
+-
+-    # Previously we removed Host for https://github.com/lexiforest/curl_cffi/issues/119
+-    # Since curl-impersonate 1.5.0, curl always use Host parsed from url as cookiehost
+-
+-    # Make curl always include empty headers.
+-    # See: https://stackoverflow.com/a/32911474/1061155
+-    header_lines = []
+-    for k, v in h.multi_items():
+-        if v is None:
+-            header_lines.append(f"{k}:")  # Explictly disable this header
+-        elif v == "":
+-            header_lines.append(f"{k};")  # Add an empty valued header
+-        else:
+-            header_lines.append(f"{k}: {v}")
+-
+-    # Add content-type if missing
+-    if json is not None:
+-        update_header_line(header_lines, "Content-Type", "application/json")
+-    if content is None and isinstance(data, dict) and method != "POST":
+-        update_header_line(
+-            header_lines, "Content-Type", "application/x-www-form-urlencoded"
+-        )
+-    if isinstance(body_data, (str, bytes, bytearray)) and body_data:
+-        update_header_line(header_lines, "Content-Type", "application/octet-stream")
+-
+-    # Never send `Expect` header.
++    return h
++
++
++def _build_and_set_headers(
++    curl: Curl,
++    opts: dict[str, Any],
++    method: str,
++    body_data: Any,
++    stream_reader: object | None,
++) -> tuple[Headers, set[str]]:
++    h = _build_validated_headers(opts["headers_list"])
++    _apply_stream_content_length(curl, h, stream_reader)
++    header_lines = _build_header_lines(h)
++    _apply_default_content_type(header_lines, opts, method, body_data)
+     update_header_line(header_lines, "Expect", "", replace=True)
+-
+-    c.setopt(CurlOpt.HTTPHEADER, [h.encode() for h in header_lines])
+-
+-    # Collect user defined headers if default_headers are to be used.
+-    if default_headers:
+-        existing_header_names = {_header_line_key(line) for line in header_lines}
+-    else:
+-        existing_header_names = set()
+-
+-    req = Request(url, h, method, request_body)
+-
+-    # cookies
+-    c.setopt(CurlOpt.COOKIEFILE, b"")  # always enable the curl cookie engine first
+-    c.setopt(CurlOpt.COOKIELIST, "ALL")  # remove all the old cookies first.
+-
+-    base_cookies, cookies = cookies_list
+-
++    curl.setopt(CurlOpt.HTTPHEADER, [line.encode() for line in header_lines])
++    existing_names: set[str] = set()
++    if opts["default_headers"]:
++        existing_names = {_header_line_key(line) for line in header_lines}
++    return h, existing_names
++
++
++def _extract_cookie_entries(
++    per_req_jar: Optional[Cookies],
++) -> list[tuple[str, str, str, str]]:
++    if per_req_jar is None:
++        return []
++    return sorted(
++        (c.domain, c.path, c.name, c.value or "") for c in per_req_jar.jar
++    )
++
++
++def _compute_cache_auth_digest(
++    auth: Optional[tuple[str, str]], per_req_jar: Optional[Cookies]
++) -> str:
++    cookie_entries = _extract_cookie_entries(per_req_jar)
++    if not auth and not cookie_entries:
++        return ""
++    auth_value: Optional[list[str]] = None
++    if auth:
++        auth_value = [auth[0], auth[1]]
++    payload = {"auth": auth_value, "cookies": cookie_entries}
++    raw = dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
++    return hashlib.sha256(raw).hexdigest()
++
++
++def _apply_cookies_and_digest(
++    curl: Curl,
++    req: Request,
++    auth: Optional[tuple[str, str]],
++    cookies_list: list[Optional[CookieTypes]],
++) -> None:
++    base_cookies, per_req_cookies = cookies_list
++    per_req_jar: Optional[Cookies] = None
++    if per_req_cookies:
++        per_req_jar = Cookies(per_req_cookies)
++    req._cache_auth_digest = _compute_cache_auth_digest(auth, per_req_jar)  # type: ignore[attr-defined]
++    curl.setopt(CurlOpt.COOKIEFILE, b"")
++    curl.setopt(CurlOpt.COOKIELIST, "ALL")
+     if base_cookies:
+         for morsel in base_cookies.get_cookies_for_curl(req):  # type: ignore
+             curl.setopt(CurlOpt.COOKIELIST, morsel.to_curl_format())
+-    if cookies:
+-        temp_cookies = Cookies(cookies)
+-        for morsel in temp_cookies.get_cookies_for_curl(req):
++    if per_req_jar is not None:
++        for morsel in per_req_jar.get_cookies_for_curl(req):
+             curl.setopt(CurlOpt.COOKIELIST, morsel.to_curl_format())
+ 
+-    # files
++
++def _apply_files_and_multipart(
++    curl: Curl,
++    files: Optional[dict[object, object]],
++    multipart: Optional[CurlMime],
++    data: Optional[RequestData],
++) -> None:
+     if files:
+         raise NotImplementedError(
+             "files is not supported, use `multipart`. See examples here: "
+             "https://github.com/lexiforest/curl_cffi/blob/main/examples/upload.py"
+         )
+-
+-    # multipart
+-    if multipart:
+-        # multipart will overrides postfields
+-        for k, v in cast(dict, data or {}).items():
+-            multipart.addpart(name=k, data=v.encode() if isinstance(v, str) else v)
+-        c.setopt(CurlOpt.MIMEPOST, multipart._form)
+-
+-    # auth
+-    if auth:
+-        username, password = auth
+-        c.setopt(CurlOpt.USERNAME, username.encode())  # pyright: ignore [reportPossiblyUnboundVariable=none]
+-        c.setopt(CurlOpt.PASSWORD, password.encode())  # pyright: ignore [reportPossiblyUnboundVariable=none]
+-
+-    # timeout
++    if not multipart:
++        return
++    for k, v in cast(dict, data or {}).items():
++        part_data = v
++        if isinstance(v, str):
++            part_data = v.encode()
++        multipart.addpart(name=k, data=part_data)
++    curl.setopt(CurlOpt.MIMEPOST, multipart._form)
++
++
++def _apply_auth(curl: Curl, auth: Optional[tuple[str, str]]) -> None:
++    if not auth:
++        return
++    _validate_auth_pair(auth, "auth")
++    username, password = auth
++    curl.setopt(CurlOpt.USERNAME, username.encode())
++    curl.setopt(CurlOpt.PASSWORD, password.encode())
++
++
++def _apply_tuple_timeout(
++    curl: Curl, timeout: tuple[float, float], stream: Optional[bool]
++) -> None:
++    connect_timeout, read_timeout = timeout
++    all_timeout = connect_timeout + read_timeout
++    curl.setopt(CurlOpt.CONNECTTIMEOUT_MS, int(connect_timeout * 1000))
++    if not stream:
++        curl.setopt(CurlOpt.TIMEOUT_MS, int(all_timeout * 1000))
++        return
++    curl.setopt(CurlOpt.LOW_SPEED_LIMIT, 1)
++    curl.setopt(CurlOpt.LOW_SPEED_TIME, math.ceil(all_timeout))
++
++
++def _apply_scalar_timeout(
++    curl: Curl, timeout: float, stream: Optional[bool]
++) -> None:
++    if not stream:
++        curl.setopt(CurlOpt.TIMEOUT_MS, int(timeout * 1000))
++        return
++    curl.setopt(CurlOpt.CONNECTTIMEOUT_MS, int(timeout * 1000))
++    curl.setopt(CurlOpt.LOW_SPEED_LIMIT, 1)
++    curl.setopt(CurlOpt.LOW_SPEED_TIME, math.ceil(timeout))
++
++
++def _apply_timeout(
++    curl: Curl,
++    timeout: Optional[Union[float, tuple[float, float], object]],
++    stream: Optional[bool],
++) -> None:
+     if timeout is None:
+-        timeout = 0  # indefinitely
+-
++        timeout = 0
+     if isinstance(timeout, tuple):
+-        connect_timeout, read_timeout = timeout
+-        all_timeout = connect_timeout + read_timeout
+-        c.setopt(CurlOpt.CONNECTTIMEOUT_MS, int(connect_timeout * 1000))
+-        if not stream:
+-            c.setopt(CurlOpt.TIMEOUT_MS, int(all_timeout * 1000))
+-        else:
+-            # trick from: https://github.com/lexiforest/curl_cffi/issues/156
+-            c.setopt(CurlOpt.LOW_SPEED_LIMIT, 1)
+-            c.setopt(CurlOpt.LOW_SPEED_TIME, math.ceil(all_timeout))
+-
+-    elif isinstance(timeout, int | float):
+-        if not stream:
+-            c.setopt(CurlOpt.TIMEOUT_MS, int(timeout * 1000))
+-        else:
+-            c.setopt(CurlOpt.CONNECTTIMEOUT_MS, int(timeout * 1000))
+-            c.setopt(CurlOpt.LOW_SPEED_LIMIT, 1)
+-            c.setopt(CurlOpt.LOW_SPEED_TIME, math.ceil(timeout))
+-
+-    # allow_redirects
++        _apply_tuple_timeout(curl, timeout, stream)
++        return
++    if isinstance(timeout, int | float):
++        _apply_scalar_timeout(curl, timeout, stream)
++
++
++def _apply_redirects(
++    curl: Curl,
++    allow_redirects: Optional[Union[bool, CurlFollow, str]],
++    max_redirects: Optional[int],
++) -> None:
+     if isinstance(allow_redirects, CurlFollow):
+-        c.setopt(CurlOpt.FOLLOWLOCATION, int(allow_redirects))
++        follow = int(allow_redirects)
+     elif allow_redirects == "safe":
+-        c.setopt(CurlOpt.FOLLOWLOCATION, int(CurlFollow.SAFE))
++        follow = int(CurlFollow.SAFE)
+     else:
+-        c.setopt(CurlOpt.FOLLOWLOCATION, int(allow_redirects))  # type: ignore
+-
+-    # max_redirects
+-    c.setopt(CurlOpt.MAXREDIRS, max_redirects)
+-
+-    # proxies
+-    base_proxies, proxies = proxies_list
++        follow = int(allow_redirects)  # type: ignore
++    curl.setopt(CurlOpt.FOLLOWLOCATION, follow)
++    curl.setopt(CurlOpt.MAXREDIRS, max_redirects)
++
++
++def _apply_protocol_allowlists(
++    curl: Curl, curl_options: Optional[dict[CurlOpt, Any]]
++) -> None:
++    if curl_options is None:
++        curl.setopt(CurlOpt.PROTOCOLS_STR, "http,https,ws,wss")
++        curl.setopt(CurlOpt.REDIR_PROTOCOLS_STR, "http,https")
++        return
++    if CurlOpt.PROTOCOLS_STR not in curl_options:
++        curl.setopt(CurlOpt.PROTOCOLS_STR, "http,https,ws,wss")
++    if CurlOpt.REDIR_PROTOCOLS_STR not in curl_options:
++        curl.setopt(CurlOpt.REDIR_PROTOCOLS_STR, "http,https")
++
++
++def _select_proxy_for_url(
++    url: str, proxies: ProxySpec
++) -> tuple[ParseResult, Optional[str]]:
++    parts = urlparse(url)
++    selected = cast(Optional[str], proxies.get(parts.scheme, proxies.get("all")))
++    if parts.hostname:
++        host_proxy = proxies.get(
++            f"{parts.scheme}://{parts.hostname}",
++            proxies.get(f"all://{parts.hostname}"),
++        )
++        if host_proxy:
++            selected = cast(str, host_proxy)
++    return parts, selected
++
++
++def _configure_selected_proxy(
++    curl: Curl,
++    parts: ParseResult,
++    selected_proxy: str,
++    proxy_auth: Optional[tuple[str, str]],
++) -> None:
++    curl.setopt(CurlOpt.PROXY, selected_proxy)
++    if parts.scheme == "https":
++        if selected_proxy.startswith("https://"):
++            warnings.warn(
++                "Make sure you are using https over https proxy, otherwise, "
++                "the proxy prefix should be 'http://' not 'https://', "
++                "see: https://github.com/lexiforest/curl_cffi/issues/6",
++                CurlCffiWarning,
++                stacklevel=6,
++            )
++        if not selected_proxy.startswith("socks"):
++            curl.setopt(CurlOpt.HTTPPROXYTUNNEL, 1)
++    if proxy_auth:
++        username, password = proxy_auth
++        curl.setopt(CurlOpt.PROXYUSERNAME, username.encode())
++        curl.setopt(CurlOpt.PROXYPASSWORD, password.encode())
++
++
++def _resolve_active_proxies(opts: dict[str, Any]) -> Optional[ProxySpec]:
++    base_proxies, proxies = opts["proxies_list"]
++    proxy = opts["proxy"]
++    _validate_proxy_mapping(base_proxies)
++    _validate_proxy_mapping(proxies)
++    if proxy:
++        _validate_no_crlf(proxy, "proxy")
+     if proxy and proxies:
+         raise TypeError("Cannot specify both 'proxy' and 'proxies'")
+     if proxy:
+-        proxies = {"all": proxy}
++        return {"all": proxy}
+     if proxies is None:
+-        proxies = base_proxies
+-
++        return base_proxies
++    return proxies
++
++
++def _apply_proxies(curl: Curl, url: str, opts: dict[str, Any]) -> None:
++    proxy_auth = opts["proxy_auth"]
++    _validate_auth_pair(proxy_auth, "proxy_auth")
++    proxies = _resolve_active_proxies(opts)
+     proxy_set = False
+     if proxies:
+-        # Turn on proxy_credential_no_reuse, which has the following benefits:
+-        # 1. New connection will be made when proxy username changed
+-        # 2. New TLS session will be created based on proxy address, i.e. when accessing
+-        #    the same site with different proxies, TLS session won't leak previous IP.
+-        c.setopt(CurlOpt.PROXY_CREDENTIAL_NO_REUSE, 1)
+-
+-        parts = urlparse(url)
+-        proxy = cast(Optional[str], proxies.get(parts.scheme, proxies.get("all")))
+-        if parts.hostname:
+-            proxy = (
+-                proxies.get(  # type: ignore
+-                    f"{parts.scheme}://{parts.hostname}",
+-                    proxies.get(f"all://{parts.hostname}"),
+-                )
+-                or proxy
+-            )
+-
+-        if proxy is not None:
+-            c.setopt(CurlOpt.PROXY, proxy)
++        curl.setopt(CurlOpt.PROXY_CREDENTIAL_NO_REUSE, 1)
++        parts, selected = _select_proxy_for_url(url, proxies)
++        if selected is not None:
++            _configure_selected_proxy(curl, parts, selected, proxy_auth)
+             proxy_set = True
+-
+-            if parts.scheme == "https":
+-                if proxy.startswith("https://"):
+-                    warnings.warn(
+-                        "Make sure you are using https over https proxy, otherwise, "
+-                        "the proxy prefix should be 'http://' not 'https://', "
+-                        "see: https://github.com/lexiforest/curl_cffi/issues/6",
+-                        CurlCffiWarning,
+-                        stacklevel=2,
+-                    )
+-                # For https site with http tunnel proxy, tell curl to enable tunneling
+-                if not proxy.startswith("socks"):
+-                    c.setopt(CurlOpt.HTTPPROXYTUNNEL, 1)
+-
+-            # proxy_auth
+-            if proxy_auth:
+-                username, password = proxy_auth
+-                c.setopt(CurlOpt.PROXYUSERNAME, username.encode())
+-                c.setopt(CurlOpt.PROXYPASSWORD, password.encode())
+-
+-    # libcurl reads http_proxy, https_proxy, all_proxy and no_proxy on its own.
+-    # An empty PROXY turns off the environment proxy, and an empty NOPROXY stops
+-    # no_proxy from bypassing a proxy that was passed in explicitly.
+-    if not trust_env:
++    if not opts["trust_env"]:
+         if not proxy_set:
+-            c.setopt(CurlOpt.PROXY, "")
+-        c.setopt(CurlOpt.NOPROXY, "")
+-
+-    # The handle's default CA may come from the environment. Keep a custom
+-    # handle CA, and use the fallback independently for each TLS connection.
+-    fallback_ca = None
+-    if not trust_env:
+-        fallback_ca = c._cacert
+-        if fallback_ca == DEFAULT_CACERT:
+-            fallback_ca = DEFAULT_CACERT_NO_ENV
+-
+-    # verify
++            curl.setopt(CurlOpt.PROXY, "")
++        curl.setopt(CurlOpt.NOPROXY, "")
++
++
++def _resolve_fallback_ca(curl: Curl, trust_env: bool) -> Optional[str]:
++    if trust_env:
++        return None
++    fallback_ca = curl._cacert
++    if fallback_ca == DEFAULT_CACERT:
++        return DEFAULT_CACERT_NO_ENV
++    return fallback_ca
++
++
++def _is_verify_disabled(
++    base_verify: Union[bool, str, None], verify: Union[bool, str, None]
++) -> bool:
++    if verify is False:
++        return True
++    if verify is None and not base_verify:
++        return True
++    return False
++
++
++def _use_base_ca(
++    verify: Union[bool, str, None], base_verify: Union[bool, str, None]
++) -> bool:
++    return verify in (None, True) and isinstance(base_verify, str)
++
++
++def _apply_dest_verify(
++    curl: Curl,
++    verify_list: list[Union[bool, str, None]],
++    fallback_ca: Optional[str],
++) -> None:
+     base_verify, verify = verify_list
+-    disable_verify = verify is False or not base_verify and verify is None
+-    c._skip_cacert = disable_verify  # type: ignore
++    disable_verify = _is_verify_disabled(base_verify, verify)
++    curl._skip_cacert = disable_verify  # type: ignore
+     if disable_verify:
+-        c.setopt(CurlOpt.SSL_VERIFYPEER, 0)
+-        c.setopt(CurlOpt.SSL_VERIFYHOST, 0)
+-
+-    # cert for this single request
++        curl.setopt(CurlOpt.SSL_VERIFYPEER, 0)
++        curl.setopt(CurlOpt.SSL_VERIFYHOST, 0)
+     if isinstance(verify, str):
+-        c.setopt(CurlOpt.CAINFO, verify)
+-
+-    # cert for the session
+-    elif verify in (None, True) and isinstance(base_verify, str):
+-        c.setopt(CurlOpt.CAINFO, base_verify)
+-    elif not disable_verify and fallback_ca is not None:
+-        c.setopt(CurlOpt.CAINFO, fallback_ca)
+-
+-    # proxy verify, kept separate from the destination trust above: a CA that is
+-    # trusted to authenticate the proxy must not be able to authenticate the
+-    # destination, or a compromised HTTPS proxy could forge any destination.
++        curl.setopt(CurlOpt.CAINFO, verify)
++        return
++    if _use_base_ca(verify, base_verify):
++        curl.setopt(CurlOpt.CAINFO, base_verify)
++        return
++    if not disable_verify and fallback_ca is not None:
++        curl.setopt(CurlOpt.CAINFO, fallback_ca)
++
++
++def _is_proxy_verify_disabled(
++    base_proxy_verify: Union[bool, str, None],
++    proxy_verify: Union[bool, str, None],
++) -> bool:
++    if proxy_verify is False:
++        return True
++    if proxy_verify is None and base_proxy_verify is False:
++        return True
++    return False
++
++
++def _apply_proxy_verify(
++    curl: Curl,
++    proxy_verify_list: list[Union[bool, str, None]],
++    fallback_ca: Optional[str],
++) -> None:
+     base_proxy_verify, proxy_verify = proxy_verify_list or (None, None)
+-    if proxy_verify is False or (proxy_verify is None and base_proxy_verify is False):
+-        c.setopt(CurlOpt.PROXY_SSL_VERIFYPEER, 0)
+-        c.setopt(CurlOpt.PROXY_SSL_VERIFYHOST, 0)
+-    elif isinstance(proxy_verify, str):
+-        c.setopt(CurlOpt.PROXY_CAINFO, proxy_verify)
+-    elif proxy_verify in (None, True) and isinstance(base_proxy_verify, str):
+-        c.setopt(CurlOpt.PROXY_CAINFO, base_proxy_verify)
+-    elif fallback_ca is not None:
+-        c.setopt(CurlOpt.PROXY_CAINFO, fallback_ca)
+-
+-    # referer
++    if _is_proxy_verify_disabled(base_proxy_verify, proxy_verify):
++        curl.setopt(CurlOpt.PROXY_SSL_VERIFYPEER, 0)
++        curl.setopt(CurlOpt.PROXY_SSL_VERIFYHOST, 0)
++        return
++    if isinstance(proxy_verify, str):
++        curl.setopt(CurlOpt.PROXY_CAINFO, proxy_verify)
++        return
++    if _use_base_ca(proxy_verify, base_proxy_verify):
++        curl.setopt(CurlOpt.PROXY_CAINFO, base_proxy_verify)
++        return
++    if fallback_ca is not None:
++        curl.setopt(CurlOpt.PROXY_CAINFO, fallback_ca)
++
++
++def _apply_verify(
++    curl: Curl,
++    verify_list: list[Union[bool, str, None]],
++    proxy_verify_list: list[Union[bool, str, None]],
++    trust_env: bool,
++) -> None:
++    fallback_ca = _resolve_fallback_ca(curl, trust_env)
++    _apply_dest_verify(curl, verify_list, fallback_ca)
++    _apply_proxy_verify(curl, proxy_verify_list, fallback_ca)
++
++
++def _apply_misc_options(curl: Curl, opts: dict[str, Any]) -> None:
++    referer = opts["referer"]
+     if referer:
+         _validate_no_crlf(referer, "referer")
+-        c.setopt(CurlOpt.REFERER, referer.encode())
+-
+-    # accept_encoding
++        curl.setopt(CurlOpt.REFERER, referer.encode())
++    accept_encoding = opts["accept_encoding"]
+     if accept_encoding is not None:
+-        c.setopt(CurlOpt.ACCEPT_ENCODING, accept_encoding.encode())
+-
+-    # cert
++        _validate_no_crlf(accept_encoding, "accept_encoding")
++        curl.setopt(CurlOpt.ACCEPT_ENCODING, accept_encoding.encode())
++    cert = opts["cert"]
+     if cert:
+         if isinstance(cert, str):
+-            c.setopt(CurlOpt.SSLCERT, cert)
++            curl.setopt(CurlOpt.SSLCERT, cert)
+         else:
+-            cert, key = cert
+-            c.setopt(CurlOpt.SSLCERT, cert)
+-            c.setopt(CurlOpt.SSLKEY, key)
+-
+-    # http_version, before impersonation, which relies on checking if user wants http/3
++            cert_path, key_path = cert
++            curl.setopt(CurlOpt.SSLCERT, cert_path)
++            curl.setopt(CurlOpt.SSLKEY, key_path)
++    http_version = opts["http_version"]
+     if http_version:
+-        http_version = normalize_http_version(http_version)
+-        c.setopt(CurlOpt.HTTP_VERSION, http_version)
+-
+-    # impersonate
+-    if impersonate:
+-        if isinstance(impersonate, Fingerprint):
+-            _apply_fingerprint(c, impersonate, existing_header_names, default_headers)
+-        else:
+-            if _is_native_impersonate_target(impersonate):
+-                normalized = resolve_latest_browser_type(impersonate)
+-                ret = c.impersonate(normalized, default_headers=default_headers)  # type: ignore
+-                if ret != 0:
+-                    raise ImpersonateError(
+-                        f"Impersonating {normalized} is not supported"
+-                    )
+-            else:
+-                fingerprint = _load_named_fingerprint(impersonate)
+-                if fingerprint is None:
+-                    raise ImpersonateError(
+-                        f"Impersonating {impersonate} is not supported"
+-                    )
+-                _apply_fingerprint(
+-                    c, fingerprint, existing_header_names, default_headers
+-                )
+-
+-    # ja3 string
++        curl.setopt(CurlOpt.HTTP_VERSION, normalize_http_version(http_version))
++
++
++def _apply_impersonate_target(
++    curl: Curl,
++    impersonate: Union[BrowserTypeLiteral, str, Fingerprint],
++    existing_header_names: set[str],
++    default_headers: bool,
++) -> None:
++    if isinstance(impersonate, Fingerprint):
++        _apply_fingerprint(curl, impersonate, existing_header_names, default_headers)
++        return
++    if _is_native_impersonate_target(impersonate):
++        normalized = resolve_latest_browser_type(impersonate)
++        ret = curl.impersonate(normalized, default_headers=default_headers)  # type: ignore
++        if ret != 0:
++            raise ImpersonateError(f"Impersonating {normalized} is not supported")
++        return
++    fingerprint = _load_named_fingerprint(impersonate)
++    if fingerprint is None:
++        raise ImpersonateError(f"Impersonating {impersonate} is not supported")
++    _apply_fingerprint(curl, fingerprint, existing_header_names, default_headers)
++
++
++def _should_permute_extensions(
++    extra_fp: Optional[Union[ExtraFingerprints, ExtraFpDict]],
++) -> bool:
++    if isinstance(extra_fp, ExtraFingerprints) and extra_fp.tls_permute_extensions:
++        return True
++    if isinstance(extra_fp, dict) and extra_fp.get("tls_permute_extensions"):
++        return True
++    return False
++
++
++def _apply_ja3_and_extra_fp(
++    curl: Curl,
++    impersonate: Any,
++    ja3: Optional[str],
++    extra_fp: Optional[Union[ExtraFingerprints, ExtraFpDict]],
++) -> None:
+     if ja3:
+         if impersonate is not None:
+             warnings.warn(
+                 "JA3 fingerprint was altered after impersonated version was set.",
+                 CurlCffiWarning,
+-                stacklevel=1,
++                stacklevel=5,
+             )
+-        permute = False
+-        if isinstance(extra_fp, ExtraFingerprints) and extra_fp.tls_permute_extensions:
+-            permute = True
+-        if isinstance(extra_fp, dict) and extra_fp.get("tls_permute_extensions"):
+-            permute = True
+-        set_ja3_options(c, ja3, permute=permute)
+-
+-    # extra_fp options
++        set_ja3_options(curl, ja3, permute=_should_permute_extensions(extra_fp))
+     if extra_fp:
+-        if isinstance(extra_fp, dict):
+-            extra_fp = ExtraFingerprints(**extra_fp)
++        fp_obj = extra_fp
++        if isinstance(fp_obj, dict):
++            fp_obj = ExtraFingerprints(**fp_obj)
+         if impersonate is not None:
+             warnings.warn(
+                 "Extra fingerprints were altered after impersonated version was set.",
+                 CurlCffiWarning,
+-                stacklevel=1,
++                stacklevel=5,
+             )
+-        set_extra_fp(c, extra_fp)
+-
+-    # akamai string
++        set_extra_fp(curl, fp_obj)
++
++
++def _apply_akamai_and_perk(
++    curl: Curl,
++    impersonate: Any,
++    akamai: Optional[str],
++    perk: Optional[str],
++) -> None:
+     if akamai:
+         if impersonate is not None:
+             warnings.warn(
+                 "Akamai fingerprint was altered after impersonated version was set.",
+                 CurlCffiWarning,
+-                stacklevel=1,
++                stacklevel=5,
+             )
+-        set_akamai_options(c, akamai)
+-
+-    # perk string
++        set_akamai_options(curl, akamai)
+     if perk:
+         if impersonate is not None:
+             warnings.warn(
+                 "Perk fingerprint was altered after impersonated version was set.",
+                 CurlCffiWarning,
+-                stacklevel=1,
++                stacklevel=5,
+             )
+-        set_perk_options(c, perk)
+-
+-    buffer = None
++        set_perk_options(curl, perk)
++
++
++def _apply_impersonation_and_fp(
++    curl: Curl, opts: dict[str, Any], existing_header_names: set[str]
++) -> None:
++    impersonate = opts["impersonate"]
++    if impersonate:
++        _apply_impersonate_target(
++            curl, impersonate, existing_header_names, opts["default_headers"]
++        )
++    _apply_ja3_and_extra_fp(curl, impersonate, opts["ja3"], opts["extra_fp"])
++    _apply_akamai_and_perk(curl, impersonate, opts["akamai"], opts["perk"])
++
++
++def _apply_output_buffers(
++    curl: Curl,
++    stream_writer: Optional[Callable[[bytes], int]],
++    content_callback: Optional[Callable[..., object]],
++) -> tuple[Optional[BytesIO], BytesIO]:
++    buffer: Optional[BytesIO] = None
+     if stream_writer is not None:
+-        c.setopt(CurlOpt.WRITEFUNCTION, stream_writer)
++        curl.setopt(CurlOpt.WRITEFUNCTION, stream_writer)
+     elif content_callback is not None:
+-        c.setopt(CurlOpt.WRITEFUNCTION, content_callback)
++        curl.setopt(CurlOpt.WRITEFUNCTION, content_callback)
+     else:
+         buffer = BytesIO()
+-        c.setopt(CurlOpt.WRITEDATA, buffer)
++        curl.setopt(CurlOpt.WRITEDATA, buffer)
+     header_buffer = BytesIO()
+-    c.setopt(CurlOpt.HEADERDATA, header_buffer)
+-
+-    # interface
++    curl.setopt(CurlOpt.HEADERDATA, header_buffer)
++    return buffer, header_buffer
++
++
++def _format_interface_value(interface: str) -> str:
++    if "!" in interface:
++        return interface
++    try:
++        ipaddress.ip_address(interface)
++    except ValueError:
++        return interface
++    return f"host!{interface}"
++
++
++def _apply_network_options(curl: Curl, opts: dict[str, Any]) -> None:
++    interface = opts["interface"]
+     if interface:
+-        value = interface
+-        if "!" not in interface:
+-            try:
+-                ipaddress.ip_address(interface)
+-            except ValueError:
+-                pass
+-            else:
+-                value = f"host!{interface}"
+-        c.setopt(CurlOpt.INTERFACE, value.encode())
+-
++        _validate_no_crlf(interface, "interface")
++        curl.setopt(CurlOpt.INTERFACE, _format_interface_value(interface).encode())
++    dns = opts["dns"]
+     if dns:
+-        servers = dns if isinstance(dns, str) else ",".join(dns)
+-        c.setopt(CurlOpt.DNS_SERVERS, servers.encode())
+-
++        if isinstance(dns, str):
++            servers = dns
++        else:
++            servers = ",".join(dns)
++        _validate_no_crlf(servers, "dns")
++        curl.setopt(CurlOpt.DNS_SERVERS, servers.encode())
++    doh_url = opts["doh_url"]
+     if doh_url:
+-        c.setopt(CurlOpt.DOH_URL, doh_url.encode())
+-
+-    # max_recv_speed
+-    # do not check, since 0 is a valid value to disable it
+-    c.setopt(CurlOpt.MAX_RECV_SPEED_LARGE, max_recv_speed)
+-
+-    # set extra options, after all others, because it will alter some options
+-    if curl_options:
+-        for option, setting in curl_options.items():
+-            c.setopt(option, setting)
+-
++        _validate_no_crlf(doh_url, "doh_url")
++        curl.setopt(CurlOpt.DOH_URL, doh_url.encode())
++    curl.setopt(CurlOpt.MAX_RECV_SPEED_LARGE, opts["max_recv_speed"])
++
++
++def _apply_extra_curl_options(
++    curl: Curl, curl_options: Optional[dict[CurlOpt, Any]]
++) -> None:
++    if not curl_options:
++        return
++    for option, setting in curl_options.items():
++        curl.setopt(option, setting)
++
++
++def _execute_set_curl_options_tail(
++    curl: Curl,
++    req: Request,
++    url: str,
++    opts: dict[str, Any],
++    existing_header_names: set[str],
++):
++    _apply_files_and_multipart(curl, opts["files"], opts["multipart"], opts["data"])
++    _apply_auth(curl, opts["auth"])
++    _apply_timeout(curl, opts["timeout"], opts["stream"])
++    _apply_redirects(curl, opts["allow_redirects"], opts["max_redirects"])
++    _apply_protocol_allowlists(curl, opts["curl_options"])
++    _apply_proxies(curl, url, opts)
++    _apply_verify(
++        curl, opts["verify_list"], opts["proxy_verify_list"], opts["trust_env"]
++    )
++    _apply_misc_options(curl, opts)
++    _apply_impersonation_and_fp(curl, opts, existing_header_names)
++    buffer, header_buffer = _apply_output_buffers(
++        curl, opts["stream_writer"], opts["content_callback"]
++    )
++    _apply_network_options(curl, opts)
++    _apply_extra_curl_options(curl, opts["curl_options"])
+     return req, buffer, header_buffer
++
++
++def _execute_set_curl_options(opts: dict[str, Any]):
++    curl = opts["curl"]
++    method = opts["method"].upper()
++    _validate_no_crlf(method, "method")
++    body_data, body, stream_reader, request_body = _prepare_body(opts)
++    _apply_method(curl, method, stream_reader)
++    url = _build_and_set_url(curl, opts)
++    _apply_body_options(curl, method, body, stream_reader)
++    h, existing_header_names = _build_and_set_headers(
++        curl, opts, method, body_data, stream_reader
++    )
++    req = Request(url, h, method, request_body)
++    _apply_cookies_and_digest(curl, req, opts["auth"], opts["cookies_list"])
++    return _execute_set_curl_options_tail(
++        curl, req, url, opts, existing_header_names
++    )
++
++
++def set_curl_options(
++    curl: Curl, method: HttpMethod, url: str, *,
++    params_list: list[Union[dict[str, object], list[object], tuple[object, ...], None]] = [],  # noqa: B006
++    base_url: Optional[str] = None, data: Optional[RequestData] = None,
++    content: Optional[RequestContent] = None, json: Optional[dict[object, object] | list[object]] = None,
++    headers_list: list[Optional[HeaderTypes]] = [], cookies_list: list[Optional[CookieTypes]] = [],  # noqa: B006
++    files: Optional[dict[object, object]] = None, auth: Optional[tuple[str, str]] = None,
++    timeout: Optional[Union[float, tuple[float, float], object]] = NOT_SET,
++    allow_redirects: Optional[Union[bool, CurlFollow, str]] = True, max_redirects: Optional[int] = 30,
++    proxies_list: list[Optional[ProxySpec]] = [], proxy: Optional[str] = None,  # noqa: B006
++    proxy_auth: Optional[tuple[str, str]] = None, trust_env: bool = True,
++    verify_list: list[Union[bool, str, None]] = [], proxy_verify_list: list[Union[bool, str, None]] = [],  # noqa: B006
++    referer: Optional[str] = None, accept_encoding: Optional[str] = "gzip, deflate, br, zstd",
++    content_callback: Optional[Callable[..., object]] = None,
++    impersonate: Optional[Union[BrowserTypeLiteral, str, Fingerprint]] = None,
++    ja3: Optional[str] = None, akamai: Optional[str] = None, perk: Optional[str] = None,
++    extra_fp: Optional[Union[ExtraFingerprints, ExtraFpDict]] = None, default_headers: bool = True,
++    quote: Union[str, Literal[False]] = "", http_version: Optional[Union[CurlHttpVersion, HttpVersionLiteral]] = None,
++    interface: Optional[str] = None, dns: Optional[Union[str, list[str]]] = None,
++    doh_url: Optional[str] = None, cert: Optional[Union[str, tuple[str, str]]] = None,
++    stream: Optional[bool] = None, max_recv_speed: int = 0, multipart: Optional[CurlMime] = None,
++    stream_writer: Optional[Callable[[bytes], int]] = None, curl_options: Optional[dict[CurlOpt, Any]] = None,
++):
++    return _execute_set_curl_options(locals())

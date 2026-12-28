@@ -38,7 +38,7 @@ This ledger tracks open-source Python repositories (installed on this host and e
 | 17 | `platformdirs` | 4.13.5 | 3,649 | 12 | 8 | 41 | 0 | 8 / 6 | 3 | CLI / Env | `pending` | Cross-platform config/cache path & env boundary |
 | 18 | `packaging` | 26.3 | 12,715 | 22 | 48 | 25 | 4 | 0 / 0 | 29 | Supply Chain | `pending` | Version/marker/tag parser core |
 | 19 | `poetry-core` | 2.5.0 | 12,110 | 77 | 36 | 435 | 0 | 2 / 0 | 26 | Supply Chain | `pending` | PEP 517 sdist/wheel build backend |
-| 20 | `curl_cffi` | 0.16.3 | 11,462 | 28 | 115 | 49 | 10 | 8 / 1 | 17 | HTTP Transport | `pending` | HTTP client (`max_cc=115`, CFFI heavy) |
+| 20 | `curl_cffi` | 0.16.3 (`0.18.0b1@2002eb0`) | 13,653 | 28 | 115 | 49 | 10 | 8 / 1 | 17 | HTTP Transport | `kp4_pass` | Scale 2 surgical 3-unit reconstruction (`requests_cookies`, `requests_cache`, `requests_utils`; 25/28 = 89.3% preserve identical, `CC=115` -> `<= 6`); 129 blind PASS, 462 upstream pytest PASS (`296` core + `166` async/impersonate/upload), Claude Opus KP1c & KP4 `VERDICT: PASS` |
 | 21 | `eventlet` | 0.41.2 | 19,495 | 93 | 54 | 359 | 29 | 4 / 1 | 138 | Concurrency | `pending` | Heavy monkey-patching & load side effects (lower priority) |
 
 ---
@@ -54,6 +54,24 @@ This ledger tracks open-source Python repositories (installed on this host and e
 ---
 
 ## Run Records
+
+### Record #7 — `lexiforest/curl_cffi` (`main` `0.18.0b1` @ `2002eb0`, Scale 2 — `kp4_pass`)
+- **Date**: 2026-12-28
+- **Target**: `https://github.com/lexiforest/curl_cffi` (`0.18.0b1` @ `2002eb0`, read-only `legacy_root` `git status` clean; `28` `.py` files under `curl_cffi/`, `13,653` LOC, `max_cc=115` in `set_curl_options()`, `38` env signals; upstream core baseline `296 passed, 2 skipped in 5.29s`).
+- **Live Upstream Finding**:
+  - `CVE-2026-144579` (`0.0.0.0` and `[::ffff:127.0.0.1]` bypass of `allow_redirects="safe"`) reproduced live on host `0.16.3` (`ALLOWED`), and verified already patched in `0.18.0b1`'s bundled `libcurl-impersonate` (`BLOCKED`).
+  - Zero-history KP1a Scanner uncovered **3 unfixed pure-Python High/Critical vulnerabilities** on `0.18.0b1` (`main` @ `2002eb0`): `FileCacheBackend` shared `/tmp` + symlink `.tmp` overwrite + plaintext `Authorization`/`Cookie`/userinfo HAR dump + cross-user `_cache_key()` collision; cross-domain host-only/`__Host-` cookie leakage on cache hits; Netscape `COOKIELIST` `\t/\r/\n/\0` injection & `_eff_request_host()` userinfo/IPv6 bug; missing `PROTOCOLS_STR`/`REDIR_PROTOCOLS_STR` allowlist and header/URL/option CRLF+whitespace gaps.
+- **H1/H2 Cut Plan & Community Ability-Zone Boundary**:
+  - **H1 Option A**: `25/28` files (`89.3%`) `preserve` byte-for-byte (`session.py`, `curl.py`, `aio.py`, `websockets.py`, `fingerprints.py`, `cli/` untouched) / `3` pure-Python `reconstruct` units (`requests_cookies`, `requests_cache`, `requests_utils`, `1,956` LOC).
+  - **H2 Option 1**: `_cache_key()` hashes `Authorization`, `Proxy-Authorization`, `Cookie` headers + `req._cache_auth_digest` (`auth=` and per-request `cookies=`); `Session._cookies` jar excluded to preserve `test_cache.py:18-27` and single-user `Session(cache=...)` workflows.
+  - **Community Ability-Zone**: `allow_redirects=True/False` keeps localhost/LAN working; `PROTOCOLS_STR="http,https,ws,wss"` keeps WebSockets working even under `allow_redirects="safe"` with `curl_options` escape hatch; default cache dir prefers `<tmp>/curl_cffi_cache` (`0o700` + owner/non-symlink check) with uid-scoped + `mkdtemp` fail-closed fallbacks.
+- **Artifacts**: `benchmarks/curl_cffi_reconstruction_map.md` (KP1a Neon), `benchmarks/curl_cffi_structure_map.md` (KP1b + Claude Opus KP1c `VERDICT: PASS` after closing B1–B5 and N1), `benchmarks/patches/curl_cffi_2002eb0_kp4.diff`.
+- **KP2a/KP2b (Neon -> Claude Sonnet Cold Audit)**: All 3 units (`requests_cookies`, `requests_cache`, `requests_utils`) passed **1st-try `VERDICT: PASS` (3/3)**.
+- **KP3 (Blind Neon) + KP4 Deterministic Gates**:
+  - All 3 units: `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0` `ast.IfExp`, `0` load events, `0` parse/env findings (`set_curl_options()` reduced from `CC=115`, 480 lines to `CC <= 6`, `lines <= 25`).
+  - `preserve_verified=True` (`25/28` identical), `PublicSurface` exact match (`0` breaks), `legacy_root` `git status` clean.
+  - **Tests**: 3 blind suites **`129 passed`** (`0.29s`, `--import-mode=importlib`); upstream community suites **`296 passed, 2 skipped`** (`5.15s`, core 7 suites) + **`166 passed, 16 skipped`** (`test_async_session`, `test_impersonate`, `test_upload`) = **`462 passed`** (`0` regressions).
+- **KP4 Overall Audit (Claude Opus read-only diff audit)**: Caught 1 real blocker **B-1** (schemeless/extra-slash URLs like `user:pass@example.com/x` bypassing `urlsplit().netloc` in `_strip_url_userinfo()`); bounced to `requests_cache` Architect & Builder (also fixed Note 2 forbidden cookie chars), re-verified all gates, and signed off **`VERDICT: PASS`**.
 
 ### Record #6 — `jaraco/jaraco.context` (tag `v6.0.1` @ `088151e`, Scale 1 — `kp4_pass`, CVE-2026-23949)
 - **Date**: 2026-12-28
