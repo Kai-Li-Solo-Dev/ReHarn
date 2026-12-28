@@ -13,7 +13,6 @@ license-files = ["LICENSE"]
 authors = [{ name = "Kai" }]
 keywords = ["ai", "coding-agent", "harness", "security", "reconstruction", "clean-room", "sandbox"]
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
