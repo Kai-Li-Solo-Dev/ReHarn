@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
+import stat
 import sys
 import tempfile
 
@@ -150,6 +152,89 @@ def _empty_state(repo_id: str) -> PipelineState:
     )
 
 
+def _resolve_key_path(key_path: str | None) -> str | None:
+    if key_path is not None:
+        stripped = key_path.strip()
+        if not stripped:
+            return None
+        return stripped
+    env_path = os.environ.get("REHARN_AUDIT_KEY_FILE")
+    if not env_path:
+        return None
+    stripped = env_path.strip()
+    if not stripped:
+        return None
+    return stripped
+
+
+def _is_inside_forbidden_roots(
+    resolved_path: str,
+    forbidden_roots: tuple[str, ...],
+) -> bool:
+    for root in forbidden_roots:
+        if not root:
+            continue
+        try:
+            root_real = os.path.realpath(root)
+            common = os.path.commonpath([root_real, resolved_path])
+        except ValueError:
+            continue
+        if common == root_real:
+            return True
+    return False
+
+
+def _open_key_fd(raw_path: str) -> tuple[int | None, str]:
+    if "\x00" in raw_path:
+        return (None, "audit_key_unreadable")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(raw_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return (None, "audit_key_symlink_forbidden")
+        return (None, "audit_key_unreadable")
+    return (fd, "ok")
+
+
+def _validate_key_stat(st: os.stat_result) -> str | None:
+    if not stat.S_ISREG(st.st_mode):
+        return "audit_key_not_regular_file"
+    if st.st_uid != os.geteuid():
+        return "audit_key_wrong_owner"
+    if (st.st_mode & 0o077) != 0:
+        return "audit_key_insecure_permissions"
+    return None
+
+
+def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = max_bytes
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_validated_key(fd: int) -> tuple[bytes | None, str]:
+    try:
+        stat_err = _validate_key_stat(os.fstat(fd))
+        if stat_err is not None:
+            return (None, stat_err)
+        raw_bytes = _read_fd_bounded(fd, 4096)
+    except OSError:
+        return (None, "audit_key_unreadable")
+    finally:
+        os.close(fd)
+    key_bytes = raw_bytes.rstrip(b"\r\n")
+    if len(key_bytes) < 32:
+        return (None, "audit_key_too_short")
+    return (key_bytes, "ok")
+
+
 def resolve_trust_root(legacy_root: str) -> tuple[str, str]:
     legacy_real = os.path.realpath(legacy_root)
     repo_id = compute_fingerprint(legacy_real.encode("utf-8"))[:16]
@@ -271,3 +356,21 @@ def read_trust_file(trust_root_dir: str, rel_path: str) -> str:
         raise ValueError("trust path escape")
     with open(candidate, "r", encoding="utf-8") as handle:
         return handle.read()
+
+
+def load_audit_signing_key(
+    key_path: str | None,
+    forbidden_roots: tuple[str, ...],
+) -> tuple[bytes | None, str]:
+    raw_path = _resolve_key_path(key_path)
+    if raw_path is None:
+        return (None, "audit_key_missing")
+    if "\x00" in raw_path:
+        return (None, "audit_key_unreadable")
+    resolved = os.path.realpath(raw_path)
+    if _is_inside_forbidden_roots(resolved, forbidden_roots):
+        return (None, "audit_key_inside_forbidden_root")
+    fd, open_reason = _open_key_fd(raw_path)
+    if fd is None:
+        return (None, open_reason)
+    return _read_validated_key(fd)

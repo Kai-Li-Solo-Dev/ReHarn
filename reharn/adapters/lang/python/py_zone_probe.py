@@ -44,6 +44,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import struct
 import sys
 import threading
@@ -51,6 +52,21 @@ import traceback
 import types
 import unittest
 import unittest.mock
+
+_MAX_FRAME_BYTES = 4 * 1024 * 1024
+_SANDBOX_ENV_PATTERNS = (
+    "could not determine home directory",
+    "can't determine home directory",
+    "cannot determine home directory",
+    "home directory is not set",
+    "read-only file system",
+    "errno 30",
+    "sandbox permission",
+    "permission denied: '/home",
+    "permission denied: '/root",
+    "permission denied: '/etc",
+    "permission denied: '/usr",
+)
 
 
 def _norm_rel(path):
@@ -64,6 +80,16 @@ def _strip_src(rel):
     if rel.startswith("src/"):
         return rel[4:]
     return rel
+
+
+def _is_sandbox_env_error(text):
+    if not text:
+        return False
+    low = str(text).lower()
+    for pat in _SANDBOX_ENV_PATTERNS:
+        if pat in low:
+            return True
+    return False
 
 
 def _is_cut(target, cut_modules):
@@ -85,8 +111,7 @@ def _obj_module(obj):
     return getattr(cls, "__module__", "")
 
 
-def _write_framed(pipe_fd, payload):
-    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+def _write_framed_raw(pipe_fd, raw):
     frame = struct.pack(">I", len(raw)) + raw
     sent = 0
     while sent < len(frame):
@@ -131,9 +156,12 @@ def _append_test_dirs(resolved_paths, abs_root):
 
 
 def _build_spot_index(spots, abs_root):
-    index = {}
-    for entry in spots:
-        sid, fpath, _line, sym = entry[0], entry[1], entry[2], entry[3]
+    parsed = []
+    counts = {}
+    for spot_idx, entry in enumerate(spots):
+        if not isinstance(entry, list) or len(entry) < 4:
+            continue
+        sid, fpath, line, sym = entry[0], entry[1], entry[2], entry[3]
         if not isinstance(fpath, str) or not isinstance(sym, str):
             continue
         if os.path.isabs(fpath):
@@ -143,11 +171,27 @@ def _build_spot_index(spots, abs_root):
                 rel = _norm_rel(fpath)
         else:
             rel = _norm_rel(fpath)
-        index[(rel, sym)] = sid
         stripped = _strip_src(rel)
-        if stripped != rel:
-            index[(stripped, sym)] = sid
-    return index
+        key = (rel, sym)
+        counts[key] = counts.get(key, 0) + 1
+        parsed.append((spot_idx, sid, rel, stripped, line, sym))
+    unique_index = {}
+    line_index = {}
+    for spot_idx, sid, rel, stripped, line, sym in parsed:
+        valid_line = isinstance(line, int) and not isinstance(line, bool)
+        has_line_tag = (
+            isinstance(sid, str) and valid_line and sid.endswith(f":L{line}")
+        )
+        is_disambig = counts.get((rel, sym), 0) > 1 or has_line_tag
+        if is_disambig and valid_line:
+            line_index[(rel, sym, line)] = spot_idx
+            if stripped != rel:
+                line_index[(stripped, sym, line)] = spot_idx
+        elif not is_disambig:
+            unique_index[(rel, sym)] = spot_idx
+            if stripped != rel:
+                unique_index[(stripped, sym)] = spot_idx
+    return unique_index, line_index
 
 
 def _install_mock_guard(cut_modules, mock_flag):
@@ -172,13 +216,37 @@ def _install_mock_guard(cut_modules, mock_flag):
     return orig_patch, orig_obj
 
 
-def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_map, chain_order, trace_lock):
-    sep_root = abs_root if abs_root.endswith(os.sep) else abs_root + os.sep
+def _make_tracer(
+    unique_index,
+    line_index,
+    abs_root,
+    trace_mode,
+    current_ep,
+    hit_spots,
+    hit_seen,
+    chain_map,
+    chain_seen,
+    chain_order,
+    trace_lock,
+):
+    sep_root = abs_root
+    if not sep_root.endswith(os.sep):
+        sep_root = sep_root + os.sep
+    compact = trace_mode == "compact_hits"
+    seen_codes = set()
 
     def _trace(frame, event, _arg):
         if event != "call":
             return None
-        filename = frame.f_code.co_filename
+        code = frame.f_code
+        qual = getattr(code, "co_qualname", None) or code.co_name
+        lineno = code.co_firstlineno
+        filename = code.co_filename
+        if compact:
+            code_key = (filename, qual, lineno)
+            if code_key in seen_codes:
+                return None
+            seen_codes.add(code_key)
         if not filename or filename.startswith("<"):
             return None
         if not os.path.isabs(filename):
@@ -186,23 +254,30 @@ def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_ma
         if not filename.startswith(sep_root):
             return None
         rel = filename[len(sep_root):].replace("\\\\", "/")
-        fn = frame.f_code.co_name
-        sid = spot_index.get((rel, fn))
-        if sid is None and rel.startswith("src/"):
-            sid = spot_index.get((rel[4:], fn))
-        if sid is None:
+        spot_idx = line_index.get((rel, qual, lineno))
+        if spot_idx is None and rel.startswith("src/"):
+            spot_idx = line_index.get((rel[4:], qual, lineno))
+        if spot_idx is None:
+            spot_idx = unique_index.get((rel, qual))
+        if spot_idx is None and rel.startswith("src/"):
+            spot_idx = unique_index.get((rel[4:], qual))
+        if spot_idx is None:
             return None
         with trace_lock:
-            if sid not in hit_seen:
-                hit_seen.add(sid)
-                hit_spots.append(sid)
-            ep = current_ep[0]
-            if ep not in chain_map:
-                chain_map[ep] = []
-                chain_order.append(ep)
-            ep_spots = chain_map[ep]
-            if not ep_spots or ep_spots[-1] != sid:
-                ep_spots.append(sid)
+            if spot_idx not in hit_seen:
+                hit_seen.add(spot_idx)
+                hit_spots.append(spot_idx)
+            if not compact:
+                ep = current_ep[0]
+                ep_seen = chain_seen.get(ep)
+                if ep_seen is None:
+                    ep_seen = set()
+                    chain_seen[ep] = ep_seen
+                    chain_map[ep] = []
+                    chain_order.append(ep)
+                if spot_idx not in ep_seen:
+                    ep_seen.add(spot_idx)
+                    chain_map[ep].append(spot_idx)
         return None
 
     return _trace
@@ -215,11 +290,20 @@ def _run_with_pytest(pytest_mod, combined_targets, extra_args, current_ep, use_i
             self.failed = 0
             self.errors = 0
             self.collect_errors = 0
+            self.sandbox_env_error = False
             self.cats = []
 
         def _add_cat(self, cat):
             if cat not in self.cats:
                 self.cats.append(cat)
+
+        def _check_sandbox_err(self, report):
+            text = getattr(report, "longreprtext", None)
+            if not text:
+                text = getattr(report, "longrepr", None)
+            if _is_sandbox_env_error(text):
+                self.sandbox_env_error = True
+                self._add_cat("sandbox_env_error")
 
         def pytest_runtest_logstart(self, nodeid, location):
             current_ep[0] = str(nodeid)
@@ -231,14 +315,17 @@ def _run_with_pytest(pytest_mod, combined_targets, extra_args, current_ep, use_i
                 elif report.failed:
                     self.failed += 1
                     self._add_cat("assertion_failure")
+                    self._check_sandbox_err(report)
             elif report.when in ("setup", "teardown") and report.failed:
                 self.errors += 1
                 self._add_cat(f"{report.when}_error")
+                self._check_sandbox_err(report)
 
         def pytest_collectreport(self, report):
             if report.failed:
                 self.collect_errors += 1
                 self._add_cat("collection_error")
+                self._check_sandbox_err(report)
 
     plugin = _ReharnPlugin()
     args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]
@@ -254,6 +341,10 @@ def _run_with_pytest(pytest_mod, combined_targets, extra_args, current_ep, use_i
     cats = list(plugin.cats)
     if rc == 0 and failed == 0:
         origin = "none"
+    elif plugin.sandbox_env_error:
+        origin = "environment_error"
+        if "sandbox_env_error" not in cats:
+            cats.append("sandbox_env_error")
     elif rc in (3, 4):
         origin = "environment_error"
         if "pytest_internal_error" not in cats:
@@ -343,6 +434,7 @@ def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_r
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     load_errors = 0
+    sandbox_env_error = False
     cats = []
     for idx, path in enumerate(resolved_paths):
         if not os.path.exists(path):
@@ -357,8 +449,11 @@ def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_r
             except unittest.SkipTest as exc:
                 sys.stderr.write(f"SKIPPED: {path}: {exc}\\n")
             except Exception:
+                tb = traceback.format_exc()
+                if _is_sandbox_env_error(tb):
+                    sandbox_env_error = True
                 load_errors += 1
-                sys.stderr.write(f"ERROR: failed to discover {path}\\n{traceback.format_exc()}\\n")
+                sys.stderr.write(f"ERROR: failed to discover {path}\\n{tb}\\n")
                 if "collection_error" not in cats:
                     cats.append("collection_error")
             continue
@@ -383,8 +478,11 @@ def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_r
             sys.stderr.write(f"SKIPPED: {path}: {exc}\\n")
         except Exception:
             sys.modules.pop(mod_name, None)
+            tb = traceback.format_exc()
+            if _is_sandbox_env_error(tb):
+                sandbox_env_error = True
             load_errors += 1
-            sys.stderr.write(f"ERROR: failed to load {path}\\n{traceback.format_exc()}\\n")
+            sys.stderr.write(f"ERROR: failed to load {path}\\n{tb}\\n")
             if "collection_error" not in cats:
                 cats.append("collection_error")
     if "--doctest-modules" in extra_args and resolved_doctest_paths:
@@ -396,8 +494,12 @@ def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_r
         if "_FailedTest" in test.__class__.__name__:
             has_failed_test = True
     for test, tb in result.failures:
+        if _is_sandbox_env_error(tb):
+            sandbox_env_error = True
         sys.stderr.write(f"FAIL: {test.id()}\\n{tb}\\n")
     for test, tb in result.errors:
+        if _is_sandbox_env_error(tb):
+            sandbox_env_error = True
         sys.stderr.write(f"ERROR: {test.id()}\\n{tb}\\n")
     for test in result.unexpectedSuccesses:
         sys.stderr.write(f"UNEXPECTED SUCCESS: {test.id()}\\n")
@@ -409,6 +511,8 @@ def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_r
         cats.append("unexpected_success")
     if has_failed_test and "collection_error" not in cats:
         cats.append("collection_error")
+    if sandbox_env_error and "sandbox_env_error" not in cats:
+        cats.append("sandbox_env_error")
     failed = (
         len(result.failures)
         + len(result.errors)
@@ -431,6 +535,9 @@ def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_r
     elif failed == 0 and result.wasSuccessful():
         origin = "none"
         rc = 0
+    elif sandbox_env_error:
+        origin = "environment_error"
+        rc = 1
     elif load_errors > 0 or has_failed_test:
         origin = "blind_test_bug"
         rc = 1
@@ -455,21 +562,69 @@ def _child_main():
     hit_spots = []
     hit_seen = set()
     chain_map = {}
+    chain_seen = {}
     chain_order = []
     current_ep = ["<suite>"]
     trace_lock = threading.Lock()
+    flushed = [False]
+    owner_pid = os.getpid()
     orig_patch = None
     orig_obj = None
     pipe_fd = None
+    trace_mode = "full_chains"
     exit_code = 1
+
+    def _on_sigterm(_signum, _frame):
+        if os.getpid() != owner_pid:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except OSError:
+                pass
+            os._exit(143)
+        if flushed[0]:
+            return
+        flushed[0] = True
+        partial_hits = list(hit_spots)
+        partial_chains = []
+        if partial_hits:
+            partial_chains = [{
+                "chain_id": "c0",
+                "entrypoint": "<timeout_partial>",
+                "ordered_spots": partial_hits,
+            }]
+        timeout_payload = {
+            "exit_code": 124,
+            "cases_passed": 0,
+            "cases_failed": 0,
+            "failure_categories": ["timeout"],
+            "fault_origin": "environment_error",
+            "chains": partial_chains,
+            "hit_spots": partial_hits,
+            "internal_mock": mock_flag[0],
+        }
+        try:
+            raw = json.dumps(timeout_payload, sort_keys=True).encode("utf-8")
+            _write_framed_raw(pipe_fd, raw)
+        except Exception:
+            pass
+        try:
+            os.close(pipe_fd)
+        except OSError:
+            pass
+        os._exit(124)
+
     try:
         cfg = json.loads(sys.stdin.read())
         pipe_fd = int(cfg["pipe_fd"])
+        owner_pid = os.getpid()
+        signal.signal(signal.SIGTERM, _on_sigterm)
         test_runner = cfg.get("test_runner", "auto")
+        trace_mode = cfg.get("trace_mode", "full_chains")
         abs_root = os.path.abspath(cfg["repo_root"])
         _setup_sys_path(abs_root)
         cut_modules = tuple(cfg.get("cut_modules", ()))
-        spot_index = _build_spot_index(cfg.get("spots", ()), abs_root)
+        unique_index, line_index = _build_spot_index(cfg.get("spots", ()), abs_root)
         orig_patch, orig_obj = _install_mock_guard(cut_modules, mock_flag)
         resolved_test_paths = []
         for tp in cfg.get("test_paths", ()):
@@ -515,12 +670,15 @@ def _child_main():
                 )
             else:
                 tracer = _make_tracer(
-                    spot_index,
+                    unique_index,
+                    line_index,
                     abs_root,
+                    trace_mode,
                     current_ep,
                     hit_spots,
                     hit_seen,
                     chain_map,
+                    chain_seen,
                     chain_order,
                     trace_lock,
                 )
@@ -561,20 +719,46 @@ def _child_main():
         if orig_patch is not None:
             orig_patch.object = orig_obj
             unittest.mock.patch = orig_patch
-        chains = []
-        for ep in chain_order:
-            if chain_map[ep]:
-                chains.append({
-                    "chain_id": f"c{len(chains)}",
-                    "entrypoint": ep,
-                    "ordered_spots": chain_map[ep],
-                })
-        payload["chains"] = chains
-        payload["hit_spots"] = hit_spots
-        payload["internal_mock"] = mock_flag[0]
-        if pipe_fd is not None:
+        if pipe_fd is not None and os.getpid() == owner_pid and not flushed[0]:
+            flushed[0] = True
+            if trace_mode == "compact_hits":
+                if hit_spots:
+                    chains = [{
+                        "chain_id": "c0",
+                        "entrypoint": "<compact_hits>",
+                        "ordered_spots": hit_spots,
+                    }]
+                else:
+                    chains = []
+            else:
+                chains = []
+                for ep in chain_order:
+                    if chain_map[ep]:
+                        chains.append({
+                            "chain_id": f"c{len(chains)}",
+                            "entrypoint": ep,
+                            "ordered_spots": chain_map[ep],
+                        })
+            payload["chains"] = chains
+            payload["hit_spots"] = hit_spots
+            payload["internal_mock"] = mock_flag[0]
+            raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+            if len(raw) > _MAX_FRAME_BYTES:
+                if hit_spots:
+                    payload["chains"] = [{
+                        "chain_id": "c0",
+                        "entrypoint": "<truncated_summary>",
+                        "ordered_spots": hit_spots,
+                    }]
+                else:
+                    payload["chains"] = []
+                cats = list(payload.get("failure_categories", []))
+                if "chains_truncated" not in cats:
+                    cats.append("chains_truncated")
+                payload["failure_categories"] = cats
+                raw = json.dumps(payload, sort_keys=True).encode("utf-8")
             try:
-                _write_framed(pipe_fd, payload)
+                _write_framed_raw(pipe_fd, raw)
             except OSError:
                 exit_code = 1
             finally:
@@ -591,10 +775,12 @@ _child_main()
 _ZONE_SUPERVISOR_SCRIPT = """
 import json
 import os
+import select
 import struct
 import subprocess
 import sys
 import threading
+import time
 
 _MAX_FRAME_BYTES = 4 * 1024 * 1024
 _MAX_READ_BYTES = _MAX_FRAME_BYTES + 5
@@ -646,7 +832,42 @@ def _feed_stdin(stream, data):
             pass
 
 
-def _read_child_frame(r_fd, proc):
+def _drain_until(r_fd, proc, buf, state, end_time):
+    while len(buf) < _MAX_READ_BYTES:
+        complete = (
+            state[0]
+            and state[1] <= _MAX_FRAME_BYTES
+            and len(buf) >= 4 + state[1]
+        )
+        if complete and proc.poll() is not None:
+            break
+        remaining = end_time - time.monotonic()
+        if remaining <= 0:
+            break
+        wait_slice = remaining
+        if complete and wait_slice > 0.05:
+            wait_slice = 0.05
+        ready, _, _ = select.select([r_fd], [], [], wait_slice)
+        if not ready:
+            continue
+        to_read = min(65536, _MAX_READ_BYTES - len(buf))
+        chunk = os.read(r_fd, to_read)
+        if not chunk:
+            state[3] = True
+            break
+        buf.extend(chunk)
+        if not state[0] and len(buf) >= 4:
+            state[0] = True
+            state[1] = struct.unpack(">I", bytes(buf[:4]))[0]
+            if state[1] > _MAX_FRAME_BYTES:
+                state[2] = True
+                break
+        if len(buf) > _MAX_FRAME_BYTES + 4:
+            state[2] = True
+            break
+
+
+def _read_child_frame_blocking(r_fd, proc):
     buf = bytearray()
     oversized = False
     header_checked = False
@@ -679,6 +900,77 @@ def _read_child_frame(r_fd, proc):
     return bytes(buf), child_rc, None
 
 
+def _read_child_frame(r_fd, proc, deadline_sec, grace_sec):
+    if deadline_sec <= 0:
+        return _read_child_frame_blocking(r_fd, proc)
+    buf = bytearray()
+    state = [False, 0, False, False]
+    deadline = time.monotonic() + deadline_sec
+    _drain_until(r_fd, proc, buf, state, deadline)
+    if state[2]:
+        os.close(r_fd)
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+        return None, None, "oversized_child_trace"
+    complete = state[0] and state[1] <= _MAX_FRAME_BYTES and len(buf) >= 4 + state[1]
+    if complete and proc.poll() is not None:
+        os.close(r_fd)
+        return bytes(buf), proc.returncode, None
+    if state[3]:
+        os.close(r_fd)
+        rem_wait = max(0.05, deadline - time.monotonic())
+        try:
+            child_rc = proc.wait(timeout=rem_wait)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                child_rc = proc.wait(timeout=float(grace_sec))
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                child_rc = proc.wait()
+        return bytes(buf), child_rc, None
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    grace_deadline = time.monotonic() + float(grace_sec)
+    _drain_until(r_fd, proc, buf, state, grace_deadline)
+    os.close(r_fd)
+    if state[2]:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+        return None, None, "oversized_child_trace"
+    rem_grace = max(0.0, grace_deadline - time.monotonic())
+    try:
+        child_rc = proc.wait(timeout=rem_grace)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        child_rc = proc.wait()
+    complete_after = (
+        state[0]
+        and state[1] <= _MAX_FRAME_BYTES
+        and len(buf) >= 4 + state[1]
+    )
+    if complete_after and child_rc is not None:
+        return bytes(buf), child_rc, None
+    return None, 124, "timeout"
+
+
 def _parse_child_frame(raw_buf):
     if len(raw_buf) == 0:
         return None, "missing_child_trace"
@@ -704,6 +996,14 @@ def _parse_child_frame(raw_buf):
 
 def _is_non_bool_int(val):
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_valid_grace_sec(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    if val != val or val <= 0 or val > 3600.0:
+        return False
+    return True
 
 
 def _validate_child_trace(data, child_rc):
@@ -736,6 +1036,41 @@ def _validate_child_trace(data, child_rc):
     return None
 
 
+def _decode_spot_indices(data, spots_cfg):
+    spot_ids = []
+    for entry in spots_cfg:
+        if isinstance(entry, list) and len(entry) >= 1 and isinstance(entry[0], str):
+            spot_ids.append(entry[0])
+        else:
+            spot_ids.append("")
+    n_spots = len(spot_ids)
+    decoded_hits = []
+    for idx in data["hit_spots"]:
+        if not _is_non_bool_int(idx) or idx < 0 or idx >= n_spots:
+            return None, None, "malformed_child_trace"
+        decoded_hits.append(spot_ids[idx])
+    decoded_chains = []
+    for item in data["chains"]:
+        if not isinstance(item, dict):
+            return None, None, "malformed_child_trace"
+        cid = item.get("chain_id")
+        ep = item.get("entrypoint")
+        ordered = item.get("ordered_spots")
+        if not isinstance(cid, str) or not isinstance(ep, str) or not isinstance(ordered, list):
+            return None, None, "malformed_child_trace"
+        decoded_ordered = []
+        for idx in ordered:
+            if not _is_non_bool_int(idx) or idx < 0 or idx >= n_spots:
+                return None, None, "malformed_child_trace"
+            decoded_ordered.append(spot_ids[idx])
+        decoded_chains.append({
+            "chain_id": cid,
+            "entrypoint": ep,
+            "ordered_spots": decoded_ordered,
+        })
+    return decoded_hits, decoded_chains, None
+
+
 def _make_error_payload(nonce, exit_code, category):
     return {
         "nonce": nonce,
@@ -750,6 +1085,22 @@ def _make_error_payload(nonce, exit_code, category):
     }
 
 
+def _validate_supervisor_cfg(cfg):
+    test_runner = cfg.get("test_runner", "auto")
+    if not isinstance(test_runner, str) or test_runner not in ("auto", "pytest", "unittest"):
+        return "invalid_test_runner", f"invalid test_runner: {test_runner!r}\\n"
+    trace_mode = cfg.get("trace_mode", "full_chains")
+    if not isinstance(trace_mode, str) or trace_mode not in ("full_chains", "compact_hits"):
+        return "invalid_trace_mode", f"invalid trace_mode: {trace_mode!r}\\n"
+    deadline_sec = cfg.get("deadline_sec", 0)
+    if not _is_non_bool_int(deadline_sec) or deadline_sec < 0:
+        return "invalid_deadline_sec", f"invalid deadline_sec: {deadline_sec!r}\\n"
+    grace_sec = cfg.get("grace_sec", 1.0)
+    if not _is_valid_grace_sec(grace_sec):
+        return "invalid_grace_sec", f"invalid grace_sec: {grace_sec!r}\\n"
+    return None, None
+
+
 def _supervisor_main():
     _harden_process()
     nonce = ""
@@ -759,12 +1110,17 @@ def _supervisor_main():
         cfg = json.loads(sys.stdin.read())
         nonce = cfg.get("probe_nonce", "")
         payload = _make_error_payload(nonce, 1, "environment_error")
-        test_runner = cfg.get("test_runner", "auto")
-        if not isinstance(test_runner, str) or test_runner not in ("auto", "pytest", "unittest"):
-            sys.stderr.write(f"invalid test_runner: {test_runner!r}\\n")
+        cfg_err, cfg_msg = _validate_supervisor_cfg(cfg)
+        if cfg_err is not None:
+            sys.stderr.write(cfg_msg)
             exit_code = 2
-            payload = _make_error_payload(nonce, 2, "invalid_test_runner")
+            payload = _make_error_payload(nonce, 2, cfg_err)
         else:
+            test_runner = cfg.get("test_runner", "auto")
+            trace_mode = cfg.get("trace_mode", "full_chains")
+            deadline_sec = cfg.get("deadline_sec", 0)
+            grace_sec = cfg.get("grace_sec", 1.0)
+            spots_cfg = cfg.get("spots", [])
             r_fd, w_fd = _open_internal_pipe()
             child_cfg = {
                 "repo_root": cfg["repo_root"],
@@ -772,7 +1128,8 @@ def _supervisor_main():
                 "doctest_paths": cfg.get("doctest_paths", []),
                 "extra_args": cfg.get("extra_args", []),
                 "test_runner": test_runner,
-                "spots": cfg.get("spots", []),
+                "trace_mode": trace_mode,
+                "spots": spots_cfg,
                 "cut_modules": cfg.get("cut_modules", []),
                 "pipe_fd": w_fd,
             }
@@ -801,11 +1158,17 @@ def _supervisor_main():
                 target=_feed_stdin, args=(proc.stdin, child_stdin), daemon=True
             )
             writer.start()
-            raw_buf, child_rc, read_err = _read_child_frame(r_fd, proc)
+            raw_buf, child_rc, read_err = _read_child_frame(
+                r_fd, proc, deadline_sec, grace_sec
+            )
             writer.join(timeout=2.0)
             if read_err is not None:
-                exit_code = 1
-                payload = _make_error_payload(nonce, 1, read_err)
+                if read_err == "timeout":
+                    exit_code = 124
+                    payload = _make_error_payload(nonce, 124, "timeout")
+                else:
+                    exit_code = 1
+                    payload = _make_error_payload(nonce, 1, read_err)
             else:
                 data, parse_err = _parse_child_frame(raw_buf)
                 if parse_err is not None:
@@ -817,18 +1180,25 @@ def _supervisor_main():
                         exit_code = 1
                         payload = _make_error_payload(nonce, 1, val_err)
                     else:
-                        exit_code = data["exit_code"]
-                        payload = {
-                            "nonce": nonce,
-                            "exit_code": data["exit_code"],
-                            "cases_passed": data["cases_passed"],
-                            "cases_failed": data["cases_failed"],
-                            "failure_categories": data["failure_categories"],
-                            "fault_origin": data["fault_origin"],
-                            "chains": data["chains"],
-                            "hit_spots": data["hit_spots"],
-                            "internal_mock": data["internal_mock"],
-                        }
+                        dec_hits, dec_chains, dec_err = _decode_spot_indices(
+                            data, spots_cfg
+                        )
+                        if dec_err is not None:
+                            exit_code = 1
+                            payload = _make_error_payload(nonce, 1, dec_err)
+                        else:
+                            exit_code = data["exit_code"]
+                            payload = {
+                                "nonce": nonce,
+                                "exit_code": data["exit_code"],
+                                "cases_passed": data["cases_passed"],
+                                "cases_failed": data["cases_failed"],
+                                "failure_categories": data["failure_categories"],
+                                "fault_origin": data["fault_origin"],
+                                "chains": dec_chains,
+                                "hit_spots": dec_hits,
+                                "internal_mock": data["internal_mock"],
+                            }
     except Exception:
         exit_code = 1
         payload = _make_error_payload(nonce, 1, "environment_error")
@@ -1069,6 +1439,29 @@ def _render_supervisor_script() -> str:
     return f"_CHILD_SCRIPT = {child_lit}\n{_ZONE_SUPERVISOR_SCRIPT}"
 
 
+def _build_probe_payload(
+    repo_root: str,
+    test_plan: TestDiscoveryPlan,
+    spot_table: SpotTable,
+    cut_modules: tuple[str, ...],
+    nonce: str,
+) -> dict[str, object]:
+    spots = [[sid, fpath, line, sym] for sid, fpath, line, sym in spot_table.spots]
+    return {
+        "repo_root": repo_root,
+        "test_paths": list(test_plan.test_paths),
+        "doctest_paths": list(test_plan.doctest_paths),
+        "extra_args": list(test_plan.extra_args),
+        "test_runner": test_plan.runner_hint,
+        "spots": spots,
+        "cut_modules": list(cut_modules),
+        "probe_nonce": nonce,
+        "trace_mode": "full_chains",
+        "deadline_sec": 0,
+        "grace_sec": 1.0,
+    }
+
+
 def build_zone_probe_invocation(
     repo_root: str,
     test_plan: TestDiscoveryPlan,
@@ -1079,17 +1472,9 @@ def build_zone_probe_invocation(
 ) -> tuple[tuple[str, ...], bytes]:
     python_bin = _select_python_bin(target_venv)
     nonce = _resolve_nonce(probe_nonce)
-    spots = [[sid, fpath, line, sym] for sid, fpath, line, sym in spot_table.spots]
-    payload = {
-        "repo_root": repo_root,
-        "test_paths": list(test_plan.test_paths),
-        "doctest_paths": list(test_plan.doctest_paths),
-        "extra_args": list(test_plan.extra_args),
-        "test_runner": test_plan.runner_hint,
-        "spots": spots,
-        "cut_modules": list(cut_modules),
-        "probe_nonce": nonce,
-    }
+    payload = _build_probe_payload(
+        repo_root, test_plan, spot_table, cut_modules, nonce
+    )
     stdin_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
     argv = (python_bin, "-I", "-B", "-c", _render_supervisor_script())
     return (argv, stdin_bytes)

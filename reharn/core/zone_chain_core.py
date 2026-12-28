@@ -73,7 +73,17 @@ def _bfs_impacted_files(
 
 
 def _is_env_category(lower: str) -> bool:
-    for token in ("env", "nonce_mismatch", "missing_trace"):
+    env_tokens = (
+        "env",
+        "nonce_mismatch",
+        "missing_trace",
+        "sandbox",
+        "home_dir",
+        "timeout",
+        "oversized",
+        "no_tests_collected",
+    )
+    for token in env_tokens:
         if token in lower:
             return True
     return False

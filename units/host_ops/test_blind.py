@@ -4,10 +4,12 @@ import ast
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from reharn.core.ir_core import (
     BLOCKING_SEVERITIES,
@@ -21,6 +23,7 @@ from reharn.core.map_core import (
     slice_unit_order,
 )
 from reharn.core.room_core import parse_harness_config
+from reharn.core.verify_core import verify_receipt_hmac
 from reharn.units.host_ops import (
     run_host_doctor,
     run_host_init,
@@ -63,10 +66,23 @@ _EXPECTED_API_ROLES = frozenset({
     "cold_auditor",
 })
 
+_VALID_KEY_BYTES = b"reharn-060-test-audit-signing-key-material-64bytes!!"
+
 
 def _write_text(path: pathlib.Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _create_signing_key(
+    path: pathlib.Path,
+    key_bytes: bytes = _VALID_KEY_BYTES,
+    mode: int = 0o600,
+) -> pathlib.Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(key_bytes)
+    path.chmod(mode)
+    return path
 
 
 def _build_valid_structure_map(unit_file: str) -> str:
@@ -185,9 +201,12 @@ def _make_audit_report_json(
     return json.dumps(payload, sort_keys=True)
 
 
-def _create_audit_fixture(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, dict[str, str]]:
+def _create_audit_fixture(
+    root: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, dict[str, str]]:
     legacy_dir = root / "legacy_repo"
     run_dir = root / "run_dir"
+    key_path = _create_signing_key(root / "operator_keys" / "audit.key")
     legacy_dir.mkdir(parents=True, exist_ok=True)
     _write_text(legacy_dir / "pkg" / "sample_unit.py", "def f() -> int:\n    return 1\n")
     map_text = _build_valid_structure_map("pkg/sample_unit.py")
@@ -208,7 +227,7 @@ def _create_audit_fixture(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Pat
         "test_fp": compute_fingerprint(test_text.encode("utf-8")),
         "diff_fp": compute_fingerprint(diff_text.encode("utf-8")),
     }
-    return (legacy_dir, run_dir, fps)
+    return (legacy_dir, run_dir, key_path, fps)
 
 
 class TestHostOpsAstIsolation(unittest.TestCase):
@@ -277,7 +296,6 @@ class TestHostOpsAstIsolation(unittest.TestCase):
                 self.assertIsInstance(first_arg, ast.Constant)
                 self.assertEqual(first_arg.value, "PATH")
 
-
     def test_doctor_delegates_venv_to_toolchain_supply_ast(self) -> None:
         tree = self._host_ops_ast()
         imported_tc = False
@@ -297,7 +315,7 @@ class TestHostOpsAstIsolation(unittest.TestCase):
         )
         self.assertTrue(
             called_check_tc,
-            "host_ops must delegate --venv checks to ToolchainSupply.check_toolchain",
+            "host_ops must delegate python toolchain checks to ToolchainSupply.check_toolchain",
         )
 
 
@@ -596,6 +614,7 @@ class TestRunHostDoctor(unittest.TestCase):
             self.assertEqual(parsed.get("command"), "doctor")
             details = _extract_details_map(receipt)
             self.assertEqual(details.get("legacy_git_clean"), "true")
+            self.assertIn("default_python", details)
 
     def test_dirty_git_repo_emits_blocking_finding_without_mutating(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -659,7 +678,7 @@ class TestRunHostDoctor(unittest.TestCase):
             self.assertIn("DOCTOR_VENV_MISSING", {f.code for f in env.findings})
             self.assertFalse(json.loads(receipt).get("ok"))
 
-    def test_doctor_venv_without_pip_propagates_toolchain_warning(self) -> None:
+    def test_doctor_venv_without_pip_propagates_toolchain_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             venv_dir = pathlib.Path(tmp) / "venv_no_pip"
             py_bin = venv_dir / "bin" / "python"
@@ -674,7 +693,8 @@ class TestRunHostDoctor(unittest.TestCase):
                 f for f in env.findings if f.code == "DOCTOR_VENV_PIP_MISSING"
             ]
             self.assertTrue(pip_findings, "missing pip must propagate DOCTOR_VENV_PIP_MISSING")
-            self.assertEqual(pip_findings[0].severity, "WARNING")
+            self.assertEqual(pip_findings[0].severity, "BLOCKING")
+            self.assertFalse(json.loads(receipt).get("ok"))
 
     def test_doctor_venv_healthy_stub_emits_no_venv_findings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -700,10 +720,71 @@ class TestRunHostDoctor(unittest.TestCase):
         self.assertIn(details.get("bwrap"), ("ok", "failed", "missing"))
         self.assertIn(details.get("dev_pts"), ("ok", "missing"))
         self.assertIn(details.get("trust_root_writable"), ("true", "false"))
+        self.assertIn("default_python", details)
+        self.assertNotIn("venv_python", details)
+        self.assertTrue(details.get("default_python"))
         has_blocking = any(
             f.severity.upper() in BLOCKING_SEVERITIES for f in env.findings
         )
         self.assertEqual(parsed.get("ok"), not has_blocking)
+
+    def test_doctor_without_venv_missing_pip_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_prefix = pathlib.Path(tmp) / "sys_no_pip"
+            fake_py = fake_prefix / "bin" / "python3.12"
+            _write_text(fake_py, "#!/bin/sh\nexit 0\n")
+            fake_py.chmod(fake_py.stat().st_mode | stat.S_IXUSR)
+            real_which = shutil.which
+
+            def _fake_which(
+                cmd: str,
+                mode: int = os.F_OK | os.X_OK,
+                path: str | None = None,
+            ) -> str | None:
+                if cmd == "python3":
+                    return str(fake_py)
+                return real_which(cmd, mode=mode, path=path)
+
+            with mock.patch("shutil.which", side_effect=_fake_which):
+                env, receipt = run_host_doctor((("json", "true"),))
+            details = _extract_details_map(receipt)
+            self.assertEqual(
+                details.get("default_python"),
+                os.path.realpath(str(fake_py)),
+            )
+            pip_findings = [
+                f for f in env.findings if f.code == "DOCTOR_VENV_PIP_MISSING"
+            ]
+            self.assertTrue(
+                pip_findings,
+                "doctor without --venv must fail closed when default python3 lacks pip",
+            )
+            self.assertEqual(pip_findings[0].severity, "BLOCKING")
+            self.assertFalse(json.loads(receipt).get("ok"))
+
+    def test_doctor_without_venv_missing_python3_fails_closed(self) -> None:
+        real_which = shutil.which
+
+        def _fake_which(
+            cmd: str,
+            mode: int = os.F_OK | os.X_OK,
+            path: str | None = None,
+        ) -> str | None:
+            if cmd == "python3":
+                return None
+            return real_which(cmd, mode=mode, path=path)
+
+        with mock.patch("shutil.which", side_effect=_fake_which):
+            env, receipt = run_host_doctor((("json", "true"),))
+        details = _extract_details_map(receipt)
+        self.assertEqual(details.get("default_python"), "missing")
+        py_findings = [f for f in env.findings if f.code == "DOCTOR_PYTHON_MISSING"]
+        self.assertTrue(
+            py_findings,
+            "doctor without --venv must emit DOCTOR_PYTHON_MISSING when /usr/bin/python3 absent",
+        )
+        self.assertEqual(py_findings[0].severity, "BLOCKING")
+        self.assertFalse(json.loads(receipt).get("ok"))
 
 
 class TestRunHostInit(unittest.TestCase):
@@ -795,10 +876,10 @@ class TestRunHostInit(unittest.TestCase):
 
 
 class TestRunRecordAudit(unittest.TestCase):
-    def test_kp1c_valid_writes_receipt_and_index(self) -> None:
+    def test_kp1c_valid_writes_signed_receipt_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp1c_report.json"
             raw_report = _make_audit_report_json(
                 scope="KP1c_map",
@@ -813,6 +894,7 @@ class TestRunRecordAudit(unittest.TestCase):
                 ("run-dir", str(run_dir)),
                 ("builder-family", "openai"),
                 ("auditor-family", "anthropic"),
+                ("audit-key", str(key_path)),
                 ("json", "true"),
             )
             env, receipt = run_record_audit("kp1c", str(legacy_dir), opts)
@@ -830,19 +912,38 @@ class TestRunRecordAudit(unittest.TestCase):
             self.assertEqual(entry["scope_id"], "map")
             self.assertEqual(entry["builder_family"], "openai")
             self.assertEqual(entry["auditor_family"], "anthropic")
-            self.assertEqual(
-                entry["expected_fp"],
-                compute_fingerprint(raw_report.encode("utf-8")),
-            )
+            expected_fp = compute_fingerprint(raw_report.encode("utf-8"))
+            self.assertEqual(entry["expected_fp"], expected_fp)
             self.assertEqual(
                 entry["target_fingerprints"],
                 [["structure_map.md", fps["map_fp"]]],
             )
+            self.assertEqual(entry["custody_scheme"], "hmac-sha256-v1")
+            ok_sig, sig_msg = verify_receipt_hmac(
+                _VALID_KEY_BYTES,
+                "kp1c",
+                "map",
+                expected_fp,
+                "openai",
+                "anthropic",
+                entry["hmac_sha256"],
+            )
+            self.assertTrue(ok_sig, f"stored hmac_sha256 must verify: {sig_msg}")
+            tampered_ok, _ = verify_receipt_hmac(
+                _VALID_KEY_BYTES,
+                "kp1c",
+                "map",
+                expected_fp,
+                "openai",
+                "google",
+                entry["hmac_sha256"],
+            )
+            self.assertFalse(tampered_ok, "tampered auditor_family must fail HMAC verification")
 
     def test_kp2b_valid_reads_test_blind_and_preserves_existing_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             kp1c_report = root / "kp1c_report.json"
             _write_text(
                 kp1c_report,
@@ -862,6 +963,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -892,6 +994,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -905,15 +1008,25 @@ class TestRunRecordAudit(unittest.TestCase):
             )
             self.assertIn("kp1c:map", index_data)
             self.assertIn("kp2b:sample_unit", index_data)
-            self.assertEqual(
-                index_data["kp2b:sample_unit"]["expected_fp"],
-                compute_fingerprint(raw_kp2b.encode("utf-8")),
+            entry = index_data["kp2b:sample_unit"]
+            expected_fp = compute_fingerprint(raw_kp2b.encode("utf-8"))
+            self.assertEqual(entry["expected_fp"], expected_fp)
+            self.assertEqual(entry["custody_scheme"], "hmac-sha256-v1")
+            ok_sig, _ = verify_receipt_hmac(
+                _VALID_KEY_BYTES,
+                "kp2b",
+                "sample_unit",
+                expected_fp,
+                "openai",
+                "anthropic",
+                entry["hmac_sha256"],
             )
+            self.assertTrue(ok_sig)
 
-    def test_kp4_valid_writes_receipt_and_index(self) -> None:
+    def test_kp4_valid_writes_signed_receipt_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp4_report.json"
             raw_report = _make_audit_report_json(
                 scope="KP4_patch_security",
@@ -934,6 +1047,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -945,12 +1059,227 @@ class TestRunRecordAudit(unittest.TestCase):
                 (run_dir / "metadata" / "receipts" / "index.json").read_text(encoding="utf-8")
             )
             self.assertIn("kp4:kp4", index_data)
-            self.assertEqual(index_data["kp4:kp4"]["stage"], "kp4")
+            entry = index_data["kp4:kp4"]
+            self.assertEqual(entry["stage"], "kp4")
+            self.assertEqual(entry["custody_scheme"], "hmac-sha256-v1")
+            ok_sig, _ = verify_receipt_hmac(
+                _VALID_KEY_BYTES,
+                "kp4",
+                "kp4",
+                entry["expected_fp"],
+                "openai",
+                "anthropic",
+                entry["hmac_sha256"],
+            )
+            self.assertTrue(ok_sig)
+
+    def test_omitted_auditor_family_rejected_without_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
+            report_path = root / "kp1c_report.json"
+            _write_text(
+                report_path,
+                _make_audit_report_json(
+                    scope="KP1c_map",
+                    verdict="PASS",
+                    auditor_family="anthropic",
+                    target_fingerprints=[["structure_map.md", fps["map_fp"]]],
+                    citations=[["structure_map.md", 'unit_id = "sample_unit"']],
+                ),
+            )
+            env, receipt = run_record_audit(
+                "kp1c",
+                str(legacy_dir),
+                (
+                    ("report", str(report_path)),
+                    ("run-dir", str(run_dir)),
+                    ("builder-family", "openai"),
+                    ("audit-key", str(key_path)),
+                    ("json", "true"),
+                ),
+            )
+            self.assertIn(
+                "RECORD_AUDIT_MISSING_AUDITOR_FAMILY",
+                {f.code for f in env.findings},
+            )
+            self.assertFalse(json.loads(receipt).get("ok"))
+            self.assertFalse((run_dir / "metadata" / "receipts" / "kp1c_map.json").exists())
+            self.assertFalse((run_dir / "metadata" / "receipts" / "index.json").exists())
+
+    def test_blank_auditor_family_rejected_without_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
+            report_path = root / "kp1c_report.json"
+            _write_text(
+                report_path,
+                _make_audit_report_json(
+                    scope="KP1c_map",
+                    verdict="PASS",
+                    auditor_family="anthropic",
+                    target_fingerprints=[["structure_map.md", fps["map_fp"]]],
+                    citations=[["structure_map.md", 'unit_id = "sample_unit"']],
+                ),
+            )
+            env, receipt = run_record_audit(
+                "kp1c",
+                str(legacy_dir),
+                (
+                    ("report", str(report_path)),
+                    ("run-dir", str(run_dir)),
+                    ("builder-family", "openai"),
+                    ("auditor-family", "   "),
+                    ("audit-key", str(key_path)),
+                    ("json", "true"),
+                ),
+            )
+            self.assertIn(
+                "RECORD_AUDIT_MISSING_AUDITOR_FAMILY",
+                {f.code for f in env.findings},
+            )
+            self.assertFalse(json.loads(receipt).get("ok"))
+            self.assertFalse((run_dir / "metadata" / "receipts" / "index.json").exists())
+
+    def test_missing_audit_key_rejected_as_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir, _key_path, fps = _create_audit_fixture(root)
+            report_path = root / "kp1c_report.json"
+            _write_text(
+                report_path,
+                _make_audit_report_json(
+                    scope="KP1c_map",
+                    verdict="PASS",
+                    auditor_family="anthropic",
+                    target_fingerprints=[["structure_map.md", fps["map_fp"]]],
+                    citations=[["structure_map.md", 'unit_id = "sample_unit"']],
+                ),
+            )
+            env, receipt = run_record_audit(
+                "kp1c",
+                str(legacy_dir),
+                (
+                    ("report", str(report_path)),
+                    ("run-dir", str(run_dir)),
+                    ("builder-family", "openai"),
+                    ("auditor-family", "anthropic"),
+                    ("audit-key", ""),
+                    ("json", "true"),
+                ),
+            )
+            self.assertIn("AUDIT_KEY_UNAVAILABLE", {f.code for f in env.findings})
+            self.assertFalse(json.loads(receipt).get("ok"))
+            self.assertFalse((run_dir / "metadata" / "receipts" / "kp1c_map.json").exists())
+            self.assertFalse((run_dir / "metadata" / "receipts" / "index.json").exists())
+
+    def test_insecure_audit_key_permissions_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir, _key_path, fps = _create_audit_fixture(root)
+            bad_key = _create_signing_key(root / "operator_keys" / "loose.key", mode=0o644)
+            report_path = root / "kp1c_report.json"
+            _write_text(
+                report_path,
+                _make_audit_report_json(
+                    scope="KP1c_map",
+                    verdict="PASS",
+                    auditor_family="anthropic",
+                    target_fingerprints=[["structure_map.md", fps["map_fp"]]],
+                    citations=[["structure_map.md", 'unit_id = "sample_unit"']],
+                ),
+            )
+            env, receipt = run_record_audit(
+                "kp1c",
+                str(legacy_dir),
+                (
+                    ("report", str(report_path)),
+                    ("run-dir", str(run_dir)),
+                    ("builder-family", "openai"),
+                    ("auditor-family", "anthropic"),
+                    ("audit-key", str(bad_key)),
+                    ("json", "true"),
+                ),
+            )
+            self.assertIn("AUDIT_KEY_INSECURE", {f.code for f in env.findings})
+            self.assertFalse(json.loads(receipt).get("ok"))
+            self.assertFalse((run_dir / "metadata" / "receipts" / "kp1c_map.json").exists())
+            self.assertFalse((run_dir / "metadata" / "receipts" / "index.json").exists())
+
+    def test_audit_key_inside_run_dir_or_legacy_root_rejected_as_insecure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir, _key_path, fps = _create_audit_fixture(root)
+            report_path = root / "kp1c_report.json"
+            _write_text(
+                report_path,
+                _make_audit_report_json(
+                    scope="KP1c_map",
+                    verdict="PASS",
+                    auditor_family="anthropic",
+                    target_fingerprints=[["structure_map.md", fps["map_fp"]]],
+                    citations=[["structure_map.md", 'unit_id = "sample_unit"']],
+                ),
+            )
+            key_in_run = _create_signing_key(run_dir / "secret.key", mode=0o600)
+            key_in_legacy = _create_signing_key(legacy_dir / "secret.key", mode=0o600)
+            for forbidden_key in (key_in_run, key_in_legacy):
+                env, receipt = run_record_audit(
+                    "kp1c",
+                    str(legacy_dir),
+                    (
+                        ("report", str(report_path)),
+                        ("run-dir", str(run_dir)),
+                        ("builder-family", "openai"),
+                        ("auditor-family", "anthropic"),
+                        ("audit-key", str(forbidden_key)),
+                        ("json", "true"),
+                    ),
+                )
+                self.assertIn("AUDIT_KEY_INSECURE", {f.code for f in env.findings})
+                self.assertFalse(json.loads(receipt).get("ok"))
+                self.assertFalse((run_dir / "metadata" / "receipts" / "index.json").exists())
+
+    def test_short_audit_key_rejected_as_insecure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            legacy_dir, run_dir, _key_path, fps = _create_audit_fixture(root)
+            short_key = _create_signing_key(
+                root / "operator_keys" / "short.key",
+                key_bytes=b"too-short-key",
+                mode=0o600,
+            )
+            report_path = root / "kp1c_report.json"
+            _write_text(
+                report_path,
+                _make_audit_report_json(
+                    scope="KP1c_map",
+                    verdict="PASS",
+                    auditor_family="anthropic",
+                    target_fingerprints=[["structure_map.md", fps["map_fp"]]],
+                    citations=[["structure_map.md", 'unit_id = "sample_unit"']],
+                ),
+            )
+            env, receipt = run_record_audit(
+                "kp1c",
+                str(legacy_dir),
+                (
+                    ("report", str(report_path)),
+                    ("run-dir", str(run_dir)),
+                    ("builder-family", "openai"),
+                    ("auditor-family", "anthropic"),
+                    ("audit-key", str(short_key)),
+                    ("json", "true"),
+                ),
+            )
+            self.assertIn("AUDIT_KEY_INSECURE", {f.code for f in env.findings})
+            self.assertFalse(json.loads(receipt).get("ok"))
+            self.assertFalse((run_dir / "metadata" / "receipts" / "index.json").exists())
 
     def test_same_family_rejected_without_writing_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp1c_same_family.json"
             _write_text(
                 report_path,
@@ -970,6 +1299,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "openai"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -981,7 +1311,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_spoofed_auditor_family_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp1c_spoof.json"
             _write_text(
                 report_path,
@@ -1001,6 +1331,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "google"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1011,7 +1342,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_citation_mismatch_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp1c_bad_cite.json"
             _write_text(
                 report_path,
@@ -1031,6 +1362,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1041,7 +1373,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_fingerprint_mismatch_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, _fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, _fps = _create_audit_fixture(root)
             report_path = root / "kp1c_bad_fp.json"
             _write_text(
                 report_path,
@@ -1061,6 +1393,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1071,7 +1404,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_kp2b_missing_unit_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp2b_no_unit.json"
             _write_text(
                 report_path,
@@ -1095,6 +1428,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1105,7 +1439,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_kp2b_invalid_unit_traversal_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp2b_bad_unit.json"
             _write_text(
                 report_path,
@@ -1130,6 +1464,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1140,7 +1475,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_invalid_stage_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, _fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, _key_path, _fps = _create_audit_fixture(root)
             env, receipt = run_record_audit(
                 "kp99",
                 str(legacy_dir),
@@ -1152,7 +1487,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_missing_report_file_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, _fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, _fps = _create_audit_fixture(root)
             env, receipt = run_record_audit(
                 "kp1c",
                 str(legacy_dir),
@@ -1161,6 +1496,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1170,7 +1506,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_fail_verdict_rejected_without_writing_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp1c_fail.json"
             _write_text(
                 report_path,
@@ -1190,6 +1526,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1201,7 +1538,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_scope_mismatch_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp1c_wrong_scope.json"
             _write_text(
                 report_path,
@@ -1221,6 +1558,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )
@@ -1230,7 +1568,7 @@ class TestRunRecordAudit(unittest.TestCase):
     def test_stage_fallback_from_opts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            legacy_dir, run_dir, fps = _create_audit_fixture(root)
+            legacy_dir, run_dir, key_path, fps = _create_audit_fixture(root)
             report_path = root / "kp1c_fallback.json"
             _write_text(
                 report_path,
@@ -1251,6 +1589,7 @@ class TestRunRecordAudit(unittest.TestCase):
                     ("run-dir", str(run_dir)),
                     ("builder-family", "openai"),
                     ("auditor-family", "anthropic"),
+                    ("audit-key", str(key_path)),
                     ("json", "true"),
                 ),
             )

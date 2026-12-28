@@ -26,17 +26,12 @@ def build_zone_probe_invocation(repo_root: str, test_plan: TestDiscoveryPlan, sp
 def parse_verified_fd_trace(fd_bytes: bytes, expected_nonce: str, exit_code: int) -> ProbeTrace: ...
 ```
 
-## Retired `0.4.4` Symbols (`INTENTIONAL_BREAK`)
-- `discover_legacy_tests` — retired; replaced by `discover_test_plan`.
-- `build_zone_pytest_invocation` — retired; replaced by language-neutral `build_zone_probe_invocation`.
-- `build_publish_gate_steps` — moved to `reharn/adapters/lang/python/py_toolchain.py` (`ToolchainSupply`).
-
 ## Policy & Coding Constraints
 - Pure stdlib only (`configparser`, `hmac`, `json`, `secrets`, `tomllib`). Zero filesystem or subprocess I/O inside `py_zone_probe.py` itself.
 - `allowed_env = []`, `allowed_meta_imports = []`, strict load purity (only immutable module constants and string literals at import time).
 - Zero `ast.IfExp` anywhere in `py_zone_probe.py`.
 - Every function in `py_zone_probe.py` MUST satisfy `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`.
-- All 4 public signatures MUST match `structure_map.md` `[unit.py_zone_probe]` verbatim.
+- All 4 public signatures MUST match `reharn_self_060_structure_map.md` `[unit.py_zone_probe]` verbatim (`KEEP_COMPAT`).
 - Callers generating a `probe_nonce` MUST use CSPRNG `secrets.token_hex(16)`. If `build_zone_probe_invocation` receives an empty or whitespace-only `probe_nonce`, generate one via `secrets.token_hex(16)`.
 
 ## Module Constants & Helper Decomposition
@@ -48,24 +43,31 @@ To keep every function under `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25
 - `_DOCTEST_EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "setup.py"})`
 - `_PYTEST_CONFIG_NAMES: frozenset[str] = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})`
 - `_VALID_FAULT_ORIGINS: frozenset[str] = frozenset({"none", "unit_under_test", "blind_test_bug", "environment_error"})`
-- `_ZONE_SUPERVISOR_SCRIPT: str` — inline Python Parent Supervisor script executed inside the sandbox by `build_zone_probe_invocation`. Owns `probe_nonce` and FD 3, calls Linux `PR_SET_DUMPABLE=0` (best-effort), strips `probe_nonce`, spawns the untrusted child with `close_fds=True` over a dedicated one-shot framed internal pipe, verifies framing and `returncode`/trace consistency, attaches `nonce`, and writes FD 3.
+- `_ZONE_CHILD_SCRIPT: str` — inline Python untrusted child tracer script supporting P2 qualified `co_qualname` + `co_firstlineno` matching, P1 compact integer-indexed tracing + O(1) `compact_hits` skip set + 4 MiB summary compaction, P7 lock-free `SIGTERM` partial-hit flush, and P8 sandbox environment error classification.
+- `_ZONE_SUPERVISOR_SCRIPT: str` — inline Python Parent Supervisor script executed inside the sandbox by `build_zone_probe_invocation`. Owns `probe_nonce` and FD 3, calls Linux `PR_SET_DUMPABLE=0` (best-effort), validates `test_runner` / `trace_mode` / `deadline_sec`, strips `probe_nonce`, spawns the untrusted child with `close_fds=True` over a dedicated one-shot framed internal pipe, enforces `deadline_sec` via `select.select` + `SIGTERM` grace + `SIGKILL` fallback (P7), verifies framing and `returncode`/trace consistency (accepting `child_rc == 124`), decodes integer spot indices back to string spot IDs via `cfg["spots"]` (rejecting out-of-range indices as `malformed_child_trace`), attaches `nonce`, and writes FD 3.
 
-Recommended internal helpers (each `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`, zero `ast.IfExp`):
+Recommended internal helpers in `py_zone_probe.py` (each `max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`, zero `ast.IfExp`):
 - `_has_excluded_dir(parts: list[str]) -> bool`
 - `_is_test_filename(name: str) -> bool`
 - `_collect_test_paths(repo_files: tuple[str, ...]) -> tuple[str, ...]`
+- `_is_pytest_config_path(path: str) -> bool`
 - `_collect_config_files(repo_files: tuple[str, ...], config_texts: tuple[tuple[str, str], ...]) -> tuple[str, ...]`
 - `_tokens_have_doctest(raw_value: object) -> bool`
 - `_pyproject_has_doctest(cfg_text: str) -> bool`
 - `_ini_has_doctest(cfg_text: str, sections: tuple[str, ...]) -> bool`
 - `_config_has_doctest(cfg_path: str, cfg_text: str) -> bool`
 - `_has_doctest_modules(config_texts: tuple[tuple[str, str], ...]) -> bool`
+- `_is_doctest_candidate(path: str, test_set: set[str]) -> bool`
 - `_collect_doctest_paths(repo_files: tuple[str, ...], test_paths: tuple[str, ...]) -> tuple[str, ...]`
 - `_validate_work_dir(work_dir: str) -> str`
+- `_is_unit_id_char(ch: str) -> bool`
+- `_has_invalid_unit_chars(unit_id: str) -> bool`
 - `_validate_unit_id(unit_id: str) -> str`
+- `_validate_test_basename(base: str, test_file: str) -> str`
 - `_extract_safe_test_basename(test_file: str) -> str`
 - `_select_python_bin(target_venv: str | None) -> str`
 - `_resolve_nonce(probe_nonce: str) -> str`
+- `_render_supervisor_script() -> str`
 - `_env_error_trace(expected_nonce: str, exit_code: int, category: str) -> ProbeTrace`
 - `_decode_fd_json(fd_bytes: bytes) -> dict[str, object] | None`
 - `_parse_non_neg_int(value: object) -> int`
@@ -81,61 +83,25 @@ Recommended internal helpers (each `max_cc <= 6`, `max_nesting <= 3`, `max_lines
 ## Public Function Specifications
 
 ### 1. `discover_test_plan(repo_files: tuple[str, ...], config_texts: tuple[tuple[str, str], ...]=()) -> TestDiscoveryPlan`
-- **Standard test file discovery (`test_paths`)**:
-  - Normalize path separators (`path.replace("\\", "/")`) and split into segments `parts`.
-  - Exclude any path where any directory segment (`parts[:-1]`) is in `_EXCLUDED_DIRS`:
-    `".git"`, `".venv"`, `"venv"`, `"__pycache__"`, `"build"`, `"dist"`, `".reharn"`, `".tox"`, `".nox"`, `".pytest_cache"`, `"node_modules"`.
-  - Inspect `name = parts[-1]`:
-    - Must end with `".py"`.
-    - Must NOT be in `_EXCLUDED_NAMES` (`"conftest.py"`, `"__init__.py"`).
-    - Must match Python test naming: `name.startswith("test_")` OR `name.endswith("_test.py")`.
-    - Do NOT match arbitrary `.py` files merely because they live under `tests/` (e.g. `tests/helpers.py`, `tests/fixtures.py`, `tests/utils/fake_client.py`, `tests/test.py` MUST be excluded).
-  - Preserve original path strings, deduplicate, sort lexicographically -> `test_paths`.
-- **Config file discovery (`config_files`)**:
-  - Collect any path from `repo_files` or the path keys of `config_texts` whose directory segments do not intersect `_EXCLUDED_DIRS` and whose basename is in `_PYTEST_CONFIG_NAMES` (`"pytest.ini"`, `"pyproject.toml"`, `"setup.cfg"`, `"tox.ini"`).
-  - Deduplicate and sort lexicographically -> `config_files`.
-- **Doctest configuration detection (`doctest_paths`, `extra_args`)**:
-  - Inspect each `(cfg_path, cfg_text)` in `config_texts` (ignoring paths in `_EXCLUDED_DIRS` or basenames not in `_PYTEST_CONFIG_NAMES`):
-    - **`pyproject.toml`**: parse via `tomllib.loads(cfg_text)` (catching `tomllib.TOMLDecodeError`); read `data["tool"]["pytest"]["ini_options"]["addopts"]` (supporting both `str` split on whitespace and `list[str]`); check for exact token `"--doctest-modules"`.
-    - **`pytest.ini`**: parse via `configparser.ConfigParser(interpolation=None)` (catching `configparser.Error`); check section `pytest` option `addopts` for exact token `"--doctest-modules"`.
-    - **`setup.cfg` / `tox.ini`**: parse via `configparser.ConfigParser(interpolation=None)` (catching `configparser.Error`); check sections `tool:pytest` and `pytest` option `addopts` for exact token `"--doctest-modules"`.
-    - Commented-out lines (`# --doctest-modules`) and unrelated sections (e.g. `[flake8]`) MUST NOT trigger doctest detection.
-  - When `--doctest-modules` is detected:
-    - Set `extra_args = ("--doctest-modules",)`.
-    - Populate `doctest_paths` with all `.py` files from `repo_files` that are NOT in `_EXCLUDED_DIRS`, NOT in `test_paths`, and whose basename is NOT in `_DOCTEST_EXCLUDED_NAMES` (`"conftest.py"`, `"setup.py"`), deduplicated and sorted lexicographically.
-  - When `--doctest-modules` is NOT detected:
-    - Set `extra_args = ()` and `doctest_paths = ()`.
-- **`runner_hint`**:
-  - Return `runner_hint = "auto"` so callers work across both `pytest`-equipped environments and stdlib-only environments while still honoring explicit `"pytest"` or `"unittest"` overrides on `TestDiscoveryPlan`.
-- Return `TestDiscoveryPlan(test_paths=test_paths, doctest_paths=doctest_paths, runner_hint="auto", config_files=config_files, extra_args=extra_args)`.
+- Unchanged from `0.5.0`:
+  - Normalizes separators, excludes `_EXCLUDED_DIRS` and `_EXCLUDED_NAMES` (`conftest.py`, `__init__.py`), matches `test_*.py` and `*_test.py` (never arbitrary helpers under `tests/`), deduplicates and sorts -> `test_paths`.
+  - Collects pytest config files (`pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`) outside `_EXCLUDED_DIRS` -> `config_files`.
+  - Detects `--doctest-modules` in `addopts` across `pyproject.toml`, `pytest.ini`, `setup.cfg`, `tox.ini` (ignoring commented lines, unrelated sections, malformed TOML/INI). When present, sets `extra_args = ("--doctest-modules",)` and populates `doctest_paths` with non-test `.py` files outside `_EXCLUDED_DIRS` and `_DOCTEST_EXCLUDED_NAMES`.
+  - Returns `TestDiscoveryPlan(..., runner_hint="auto", ...)`.
 
 ### 2. `stage_blind_test_path(work_dir: str, unit_id: str, test_file: str) -> str`
-- Pure, zero-I/O, traversal-safe path computation inside `work_dir`:
-  1. **Validate `work_dir`**:
-     - Reject empty/whitespace-only strings or strings containing NUL (`"\x00"`) with `ValueError`.
-     - Normalize backslashes to `"/"` and strip trailing `"/"` (preserving `"/"` if root).
-  2. **Validate `unit_id`**:
-     - Reject empty/whitespace-only strings, `"."`, `".."`, any string containing `"/"`, `"\\"`, `".."`, or `"\x00"`, or any character outside `[A-Za-z0-9_.-]` with `ValueError`.
-  3. **Validate `test_file`**:
-     - Reject empty/whitespace-only strings or strings containing `"\x00"` with `ValueError`.
-     - Normalize `"\\"` to `"/"`, split into segments, and reject if any segment equals `".."` with `ValueError`.
-     - Extract `base = parts[-1]`. Reject if `base` is empty, `"."`, `".."`, or does not end with `".py"` with `ValueError`.
-  4. **Build staged path**:
-     - If normalized `work_dir == "/"`: return `f"/.reharn_blind/{unit_id}/{base}"`.
-     - Else: return `f"{clean_work_dir}/.reharn_blind/{unit_id}/{base}"`.
-  - Guarantees distinct staging locations per `unit_id` (preventing collisions between `units/<unit_a>/test_blind.py` and `units/<unit_b>/test_blind.py`), preserves `.py` test naming, and prevents directory traversal outside `work_dir`.
+- Unchanged from `0.5.0`:
+  - Pure, zero-I/O, traversal-safe staging path `<clean_work_dir>/.reharn_blind/<unit_id>/<basename>.py` (or `/.reharn_blind/<unit_id>/<basename>.py` for root).
+  - Rejects empty/whitespace/NUL `work_dir`, invalid `unit_id` (outside `[A-Za-z0-9_.-]`, `.`, `..`, path separators), and invalid/traversal/non-`.py` `test_file` with `ValueError`.
 
 ### 3. `build_zone_probe_invocation(repo_root: str, test_plan: TestDiscoveryPlan, spot_table: SpotTable, cut_modules: tuple[str, ...], probe_nonce: str, target_venv: str | None) -> tuple[tuple[str, ...], bytes]`
-- **Python binary selection (`_select_python_bin`)**:
-  - If `target_venv` is not `None` and `target_venv.strip()` is non-empty: `f"{target_venv.strip().rstrip('/')}/bin/python"`.
-  - Otherwise: `"python3"`.
-- **Nonce resolution (`_resolve_nonce`)**:
-  - If `not probe_nonce.strip()`: generate CSPRNG nonce via `secrets.token_hex(16)`.
-  - Otherwise: use `probe_nonce` verbatim.
+- **Python binary & nonce**:
+  - `python_bin`: `f"{target_venv.strip().rstrip('/')}/bin/python"` if `target_venv` is non-empty, else `"python3"`.
+  - `nonce`: `secrets.token_hex(16)` if `not probe_nonce.strip()`, else `probe_nonce`.
 - **Command `argv`**:
-  - `(python_bin, "-I", "-B", "-c", _ZONE_SUPERVISOR_SCRIPT)` (`-I` isolates from user site-packages and host `PYTHONPATH` while preserving `target_venv` site-packages; `-B` prevents writing `.pyc` files).
+  - `(python_bin, "-I", "-B", "-c", _render_supervisor_script())`.
 - **`stdin_bytes`**:
-  - UTF-8 encoded JSON object (`sort_keys=True`) with keys:
+  - UTF-8 encoded JSON object (`sort_keys=True`) containing:
     - `"repo_root"`: `repo_root`
     - `"test_paths"`: `list(test_plan.test_paths)`
     - `"doctest_paths"`: `list(test_plan.doctest_paths)`
@@ -143,86 +109,105 @@ Recommended internal helpers (each `max_cc <= 6`, `max_nesting <= 3`, `max_lines
     - `"test_runner"`: `test_plan.runner_hint`
     - `"spots"`: `[[sid, fpath, line, sym] for sid, fpath, line, sym in spot_table.spots]`
     - `"cut_modules"`: `list(cut_modules)`
-    - `"probe_nonce"`: resolved nonce string.
-- **Two-Process Parent Supervisor (`_ZONE_SUPERVISOR_SCRIPT`) behavior**:
-  1. **Linux `PR_SET_DUMPABLE=0` hardening (best-effort)**:
-     - Call `ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)` inside a `try/except Exception` block so `/proc/<ppid>/mem`, `/proc/<ppid>/fd`, and `ptrace` attachment from the untrusted child are blocked on Linux without breaking non-Linux platforms.
-  2. **Parse parent stdin JSON & validate `"test_runner"`**:
-     - Parse stdin JSON into `cfg` and retain `nonce = cfg.get("probe_nonce", "")` exclusively inside the parent process.
-     - Validate `test_runner = cfg.get("test_runner", "auto")` is strictly a `str` in `("auto", "pytest", "unittest")`.
-     - On invalid `test_runner`: write an error message to `sys.stderr`, emit fail-closed FD-3 JSON (`nonce=nonce`, `exit_code=2`, `fault_origin="environment_error"`, `failure_categories=["invalid_test_runner"]`), and `sys.exit(2)` without spawning a child.
-  3. **Strip `probe_nonce` & spawn untrusted child with `close_fds=True`**:
-     - Create dedicated internal pipe `r_fd, w_fd = os.pipe()`. Ensure neither `r_fd` nor `w_fd` aliases FD `3`.
-     - Build `child_cfg` WITHOUT `"probe_nonce"`: include only `repo_root`, `test_paths`, `doctest_paths`, `extra_args`, `test_runner`, `spots`, `cut_modules`, and `pipe_fd = w_fd`.
-     - Spawn child with `subprocess.Popen([sys.executable, "-I", "-B", "-c", _CHILD_SCRIPT], stdin=subprocess.PIPE, close_fds=True, pass_fds=(w_fd,))`.
-     - FD `3` is NOT passed to the child (`close_fds=True`, `pass_fds=(w_fd,)`).
-     - Immediately close parent's copy of `w_fd`.
-     - Feed `child_stdin` bytes to `proc.stdin` (using a helper thread to prevent pipe deadlock on large spot tables) and close `proc.stdin`.
-  4. **One-shot framed internal pipe validation (deadlock-free oversized rejection)**:
-     - Frame format: 4-byte big-endian unsigned length (`>I`) followed by exact UTF-8 JSON bytes.
-     - Hard frame size cap: `_MAX_FRAME_BYTES = 4 * 1024 * 1024` (4 MiB).
-     - Read `r_fd` in chunks (up to `_MAX_FRAME_BYTES + 5` bytes total: 4-byte header + 4 MiB max payload + 1 sentinel byte so trailing bytes at exact max are caught).
-     - **Immediate deadlock-free oversized abort**: as soon as total bytes read exceed `_MAX_FRAME_BYTES + 4` (i.e. reaching `_MAX_FRAME_BYTES + 5`) OR the first 4 bytes declare `frame_len > _MAX_FRAME_BYTES`, **IMMEDIATELY** close `r_fd` (`os.close(r_fd)`), call `proc.kill()`, and ONLY THEN call `proc.wait()` to reap the child (preventing pipe-buffer deadlock when an untrusted child writes > 4 MiB + OS pipe buffer), then emit a fail-closed FD-3 trace with `failure_categories=["oversized_child_trace"]`, `fault_origin="environment_error"`, `cases_passed=0`, `cases_failed=0`, `exit_code=1`.
-     - Otherwise (normal EOF within cap): close `r_fd`, call `child_rc = proc.wait()`, and fail closed (emit parent error trace on FD 3 with `fault_origin="environment_error"`, `cases_passed=0`, `cases_failed=0`, non-zero exit code) on any of:
-       - Empty pipe (`len(buf) == 0`, e.g. `os._exit(0)` or abrupt crash) -> `"missing_child_trace"`.
-       - Truncated header (`len(buf) < 4`) -> `"malformed_child_trace"`.
-       - Zero-length frame (`frame_len == 0`) -> `"missing_child_trace"`.
-       - Truncated payload (`len(buf) < 4 + frame_len`) -> `"truncated_child_trace"`.
-       - Extra trailing bytes / multiple frames (`len(buf) > 4 + frame_len`) -> `"multiple_child_frames"`.
-       - Invalid UTF-8, invalid JSON, or decoded JSON is not a `dict` -> `"malformed_child_trace"`.
-  5. **Consistency verification between child `returncode` and trace**:
-     - Validate field types: `exit_code` is non-bool `int`, `cases_passed` and `cases_failed` are non-bool non-negative `int`, `fault_origin` is in `_VALID_FAULT_ORIGINS`, `chains`/`hit_spots`/`failure_categories` are `list`, `internal_mock` is `bool`.
-     - Reject as `"child_exit_code_mismatch"` if `child_rc != trace_exit_code`.
-     - Reject as `"child_trace_inconsistent"` if `child_rc == 0` and (`cases_failed > 0` or `fault_origin != "none"`).
-     - Reject as `"child_trace_inconsistent"` if `child_rc != 0` and `fault_origin == "none"`.
-  6. **Attach `nonce` and write FD 3**:
-     - Parent ALWAYS sets `"nonce": nonce` itself (never copying any `"nonce"` key from child).
-     - Parent writes the verified (or fail-closed error) UTF-8 JSON object to FD `3` in a `finally:` block via `_write_fd3(payload)` and exits with `sys.exit(exit_code)`.
-- **Untrusted Child Script (`_CHILD_SCRIPT`, embedded in `_ZONE_SUPERVISOR_SCRIPT`) behavior**:
-  1. **`src/` layout `sys.path` setup**: insert `abs_root`, then prioritize `<abs_root>/src` at `sys.path[0]` if it exists.
-  2. **Target resolution & `extra_args` / `doctest_paths`**:
-     - Resolve `test_paths` and `doctest_paths` relative to `abs_root` (keeping absolute paths as-is).
-     - Deduplicate combined pytest targets (`resolved_test_paths` followed by any `resolved_doctest_paths` not already present).
-     - Check duplicate basenames across `resolved_test_paths`: ONLY when duplicates exist, append unique test parent directories to `sys.path` and add `"--import-mode=importlib"` to pytest args.
-     - Preserve `extra_args` (e.g. `"--doctest-modules"`) in `pytest.main(...)` args: `["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts=", *extra_args, ...]`.
-     - When falling back to stdlib `unittest` and `"--doctest-modules"` is in `extra_args` with `resolved_doctest_paths` non-empty, load doctest suites via `doctest.DocTestSuite(mod)` so doctests still execute in stdlib-only environments.
-  3. **Multi-thread `ExecutionChain` tracer (`sys.settrace` + `threading.settrace`)**:
-     - Index `spots` by `(normalized_rel_path, symbol_name)` (also stripping leading `"src/"`).
-     - Guard shared trace state with `threading.Lock()`.
-     - Install both `sys.settrace(tracer)` and `threading.settrace(tracer)` before running tests and uninstall both in `finally:`.
-  4. **`MOCK_CUT` guard (`unittest.mock.patch` & `patch.object`)**:
-     - Wrap `unittest.mock.patch` and `unittest.mock.patch.object` (preserving `.dict`, `.multiple`, `.stopall`, `.TEST_PREFIX`).
-     - Set `internal_mock = True` strictly when the patched target or object module matches `cut_modules`.
-  5. **Explicit non-guessing test runner dispatch (`"auto"` | `"pytest"` | `"unittest"`)**:
-     - Preserves exact 0.4.4 semantics: `"unittest"` never imports `pytest`; `"pytest"` fails closed (`rc=2`, `"pytest_unavailable"`) if `pytest` is missing; `"auto"` prefers `pytest` and falls back to `unittest`.
-     - Preserves Python 3.12 `setUpClass` fail-closed handling and 0-tests fail-closed (`"no_tests_collected"`).
-  6. **One-shot framed write to `pipe_fd`**:
-     - In `finally:`, serialize opaque JSON (no raw test source or assertion text, no `nonce`), write `struct.pack(">I", len(raw)) + raw` to `pipe_fd`, close `pipe_fd`, and `sys.exit(exit_code)`.
+    - `"probe_nonce"`: resolved nonce string
+    - `"trace_mode"`: `"full_chains"` (callers such as `local_sandbox` may override to `"compact_hits"` before piping to the supervisor; supervisor also defaults to `"full_chains"` if omitted)
+    - `"deadline_sec"`: `0` (callers such as `local_sandbox` may override to `max(1, timeout_sec - 2)`; supervisor also defaults to `0` if omitted)
+    - `"grace_sec"`: `1.0` (optional positive `int | float`, default `1.0`; supervisor validates non-bool `int | float > 0`, failing closed with `exit_code=2`, `failure_categories=["invalid_grace_sec"]` if invalid)
+
+#### Parent Supervisor (`_ZONE_SUPERVISOR_SCRIPT`) Behavior
+1. **Linux `PR_SET_DUMPABLE=0` hardening** (best-effort `ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)`).
+2. **Parse stdin JSON & validate options**:
+   - Retain `nonce = cfg.get("probe_nonce", "")` exclusively in parent.
+   - Validate `test_runner = cfg.get("test_runner", "auto")` is a `str` in `("auto", "pytest", "unittest")` -> else fail closed (`exit_code=2`, `failure_categories=["invalid_test_runner"]`).
+   - Validate `trace_mode = cfg.get("trace_mode", "full_chains")` is a `str` in `("full_chains", "compact_hits")` -> else fail closed (`exit_code=2`, `failure_categories=["invalid_trace_mode"]`).
+   - Validate `deadline_sec = cfg.get("deadline_sec", 0)` is a non-bool `int >= 0` -> else fail closed (`exit_code=2`, `failure_categories=["invalid_deadline_sec"]`).
+   - Validate `grace_sec = cfg.get("grace_sec", 1.0)` is a non-bool `int | float > 0` -> else fail closed (`exit_code=2`, `failure_categories=["invalid_grace_sec"]`).
+3. **Strip `probe_nonce` & spawn untrusted child**:
+   - Create internal pipe `r_fd, w_fd = os.pipe()` avoiding FD 3.
+   - Build `child_cfg` WITHOUT `"probe_nonce"`, passing `repo_root`, `test_paths`, `doctest_paths`, `extra_args`, `test_runner`, `trace_mode`, `spots`, `cut_modules`, and `pipe_fd = w_fd`.
+   - Strip `nonce` and `PROBE_NONCE` / `REHARN_PROBE_NONCE` from `child_env`.
+   - Spawn child with `subprocess.Popen([sys.executable, "-I", "-B", "-c", _CHILD_SCRIPT], stdin=subprocess.PIPE, env=child_env, close_fds=True, pass_fds=(w_fd,))`.
+   - Close parent's `w_fd` and feed `child_stdin` via daemon thread.
+4. **Deadline-aware, deadlock-free framed read (`_read_child_frame(r_fd, proc, deadline_sec, grace_sec)`)** (P7):
+   - Frame cap: `_MAX_FRAME_BYTES = 4 * 1024 * 1024` (4 MiB), `_MAX_READ_BYTES = _MAX_FRAME_BYTES + 5`.
+   - Immediate oversized abort: if declared 4-byte length `> _MAX_FRAME_BYTES` OR total read bytes `> _MAX_FRAME_BYTES + 4`, immediately close `r_fd`, `proc.kill()`, `proc.wait()`, and return `"oversized_child_trace"`.
+   - When `deadline_sec > 0`:
+     - Compute absolute `deadline = time.monotonic() + deadline_sec` and use validated `grace_sec` (default `1.0`).
+     - Use `select.select([r_fd], [], [], wait_slice)` before every `os.read(r_fd, ...)` so the supervisor NEVER blocks forever waiting for EOF (even if a grandchild process inherited `w_fd`).
+     - **Early complete-frame completion (grandchild FD-inheritance safety)**:
+       - Once `header_checked and declared_len <= _MAX_FRAME_BYTES and len(buf) >= 4 + declared_len`:
+         - If `proc.poll() is not None`: break immediately out of the read loop, close `r_fd`, and validate the received frame normally (even if a grandchild still holds `w_fd` open!).
+         - Otherwise, cap `wait_slice = min(remaining, 0.05)` so child exit is detected promptly without waiting for `deadline_sec`.
+     - On deadline expiry without EOF:
+       1. First check if a complete frame has already been received (`header_checked and declared_len <= _MAX_FRAME_BYTES and len(buf) == 4 + declared_len`) AND `proc.poll() is not None`: if so, close `r_fd` and return `(bytes(buf), proc.returncode, None)` to validate and accept normally rather than discarding it as a timeout.
+       2. Otherwise, send `SIGTERM` ONLY to the child (`proc.terminate()`).
+       3. Compute `grace_deadline = time.monotonic() + grace_sec` and drain `r_fd` via `select.select` until EOF, oversized, or `grace_deadline` expires (breaking early if `header_checked and declared_len <= _MAX_FRAME_BYTES and len(buf) >= 4 + declared_len` and `proc.poll() is not None`).
+       4. Close `r_fd`.
+       5. Wait for child up to remaining grace (`proc.wait(timeout=...)`).
+       6. If child is still alive after grace, `proc.kill()` and `proc.wait()`.
+       7. If a complete frame was received (`header_checked and declared_len <= _MAX_FRAME_BYTES and len(buf) == 4 + declared_len`) and `child_rc` is valid (e.g. `124` from child `SIGTERM` flush, or `0`/`1` if child finished normally during grace), return `(bytes(buf), child_rc, None)` for normal parsing, validation (`child_rc == exit_code`), and integer-index decoding.
+       8. Otherwise (grace expired without a usable frame), return a timeout-hard sentinel so the supervisor writes a nonce-signed FD-3 frame with `exit_code=124`, `cases_passed=0`, `cases_failed=0`, `fault_origin="environment_error"`, `failure_categories=["timeout"]`, `chains=[]`, `hit_spots=[]`, `internal_mock=False`, and exits `124`.
+   - When `deadline_sec == 0`: read `r_fd` until EOF or oversized, close `r_fd`, and `child_rc = proc.wait()`.
+5. **Frame parsing, consistency validation, and P1 integer-index decoding**:
+   - `_parse_child_frame(raw_buf)` rejects empty (`missing_child_trace`), `< 4` bytes (`malformed_child_trace`), `frame_len == 0` (`missing_child_trace`), `> _MAX_FRAME_BYTES` (`oversized_child_trace`), truncated (`truncated_child_trace`), trailing bytes (`multiple_child_frames`), or invalid UTF-8/JSON/non-dict (`malformed_child_trace`).
+   - `_validate_child_trace(data, child_rc)` checks all field types and consistency (`child_rc == ec`, including `child_rc == 124` matching `ec == 124`; `child_rc == 0` requires `failed == 0 and origin == "none"`; `child_rc != 0` requires `origin != "none"`).
+   - `_decode_spot_indices(data, spots_cfg)`:
+     - Builds lookup table `spot_ids` from `cfg["spots"]` (`0..N-1`).
+     - Decodes every element of `data["hit_spots"]`: MUST be a non-bool `int` with `0 <= idx < len(spot_ids)`; maps `idx -> spot_ids[idx]`. Rejects any non-int, bool, or out-of-range index as `"malformed_child_trace"`.
+     - Decodes every element of `data["chains"]`: MUST be a `dict` with `chain_id: str`, `entrypoint: str`, `ordered_spots: list` where every element of `ordered_spots` is a valid non-bool `int` with `0 <= idx < len(spot_ids)`; maps each `idx -> spot_ids[idx]`. Rejects any malformed chain entry or out-of-range index as `"malformed_child_trace"`.
+6. **Attach `nonce` and write FD 3**:
+   - Parent always sets `"nonce": nonce` itself, writes decoded string-spot-ID JSON to FD 3 in `finally:`, and exits with `sys.exit(exit_code)`.
+
+#### Untrusted Child Script (`_ZONE_CHILD_SCRIPT`) Behavior
+1. **P2 Qualified Spot Indexing (`_build_spot_index(spots, abs_root)`)**:
+   - Iterates `enumerate(spots)` to assign each spot its integer index `spot_idx` (`0..N-1`).
+   - Normalizes `fpath` relative to `abs_root` and computes `src/`-stripped alias.
+   - Detects disambiguated spots: any entry whose `(rel, sym)` appears more than once in `spots` OR whose `sid` ends with `f":L{line}"` (covering `@property` getter/setter/deleter AND conditional `if`/`else` definitions).
+   - Stores disambiguated entries in `line_index[(rel, sym, line)] = spot_idx` (plus `src/`-stripped alias `(stripped, sym, line)`) and NEVER in `unique_index`.
+   - Stores unique entries in `unique_index[(rel, sym)] = spot_idx` (plus `src/`-stripped alias `(stripped, sym)`).
+2. **P1 + P2 Tracer (`_make_tracer(...)`)**:
+   - Returns immediately on `event != "call"`.
+   - Extracts `code = frame.f_code`, `qual = getattr(code, "co_qualname", None) or code.co_name`, `lineno = code.co_firstlineno`.
+   - **P1 `compact_hits` O(1) fast skip**: when `trace_mode == "compact_hits"`, checks `code_key = (code.co_filename, qual, lineno)` against `seen_codes` (NOT raw `CodeType` objects, which ignore `co_filename` in `__eq__`!). If already seen, returns `None` immediately without path normalization or locking; otherwise adds `code_key` to `seen_codes`.
+   - Resolves `rel` under `abs_root`, then looks up `spot_idx` in order:
+     1. `line_index.get((rel, qual, lineno))`
+     2. `line_index.get((rel[4:], qual, lineno))` if `rel.startswith("src/")`
+     3. `unique_index.get((rel, qual))`
+     4. `unique_index.get((rel[4:], qual))` if `rel.startswith("src/")`
+   - Under `trace_lock`:
+     - Records `spot_idx` in `hit_spots` (deduplicated via `hit_seen`).
+     - When `trace_mode == "full_chains"`, records `spot_idx` in `chain_map[ep]` deduplicated per entrypoint in first-seen order via `chain_seen[ep]` (each spot recorded at most once per entrypoint).
+     - When `trace_mode == "compact_hits"`, skips `chain_map` recording entirely.
+3. **P7 Lock-Free `SIGTERM` Handler (Fork-Safe)**:
+   - Record `owner_pid = os.getpid()` when installing `signal.signal(signal.SIGTERM, _on_sigterm)` once `pipe_fd` is parsed.
+   - Uses single-flush guard `flushed = [False]`.
+   - **Fork safety**:
+     - If `os.getpid() != owner_pid` inside `_on_sigterm`: MUST NOT write to `pipe_fd`! Restore `signal.signal(signal.SIGTERM, signal.SIG_DFL)` and re-raise via `os.kill(os.getpid(), signal.SIGTERM)` (with `os._exit(143)` fallback).
+     - If `os.getpid() != owner_pid` inside the normal `finally:` block: MUST NOT write to `pipe_fd`!
+   - **Re-entrancy / double-flush guard**:
+     - If `flushed[0]` is already `True` inside `_on_sigterm`: simply `return` (do NOT call `os._exit(124)` mid-normal-flush).
+   - MUST NOT acquire `trace_lock` (avoids deadlock if signal interrupts main thread holding `trace_lock`).
+   - Takes a lock-free snapshot `partial_hits = list(hit_spots)`, builds summary chain `[{"chain_id": "c0", "entrypoint": "<timeout_partial>", "ordered_spots": partial_hits}]` (if non-empty), sets `exit_code = 124`, `fault_origin = "environment_error"`, `failure_categories` including `"timeout"`, writes framed JSON to `pipe_fd`, closes `pipe_fd`, and calls `os._exit(124)` immediately so pytest/unittest cannot catch `SystemExit`.
+   - Normal `finally:` flush checks `os.getpid() == owner_pid and not flushed[0]`, sets `flushed[0] = True`, writes framed JSON, and closes `pipe_fd`.
+4. **P8 Sandbox Environment Error Classification**:
+   - Helper `_is_sandbox_env_error(text)` checks failure output / tracebacks case-insensitively for sandbox/environment error patterns:
+     - `"could not determine home directory"`, `"can't determine home directory"`, `"cannot determine home directory"`, `"home directory is not set"`
+     - `"read-only file system"`, `"errno 30"`
+     - `"sandbox permission"`, `"permission denied: '/home"`, `"permission denied: '/root"`, `"permission denied: '/etc"`, `"permission denied: '/usr"`
+   - In `_run_with_pytest` (inspecting `report.longrepr` / `report.longreprtext` on failed call/setup/teardown/collect reports) and `_run_with_unittest` (inspecting failure/error/load tracebacks), when a sandbox environment error is detected and the run fails, appends `"sandbox_env_error"` to `cats` and classifies `origin = "environment_error"`.
+5. **P1 4 MiB Graceful Chain Compaction**:
+   - When finalizing `payload` in `finally:`:
+     - In `compact_hits` mode, emits a single summary chain `[{"chain_id": "c0", "entrypoint": "<compact_hits>", "ordered_spots": hit_spots}]` (if `hit_spots` is non-empty, else `[]`).
+     - In `full_chains` mode, emits per-entrypoint chains from `chain_order`/`chain_map`.
+     - Serializes `raw = json.dumps(payload, sort_keys=True).encode("utf-8")`. If `len(raw) > _MAX_FRAME_BYTES` (4 MiB), compacts `payload["chains"]` to `[{"chain_id": "c0", "entrypoint": "<truncated_summary>", "ordered_spots": hit_spots}]` (if `hit_spots` is non-empty, else `[]`), appends `"chains_truncated"` to `payload["failure_categories"]` without altering `exit_code` or `fault_origin` (non-fatal when tests pass), and re-serializes `raw = json.dumps(payload, sort_keys=True).encode("utf-8")`.
+     - Writes `struct.pack(">I", len(raw)) + raw` to `pipe_fd`, closes `pipe_fd`, and calls `sys.exit(exit_code)`.
 
 ### 4. `parse_verified_fd_trace(fd_bytes: bytes, expected_nonce: str, exit_code: int) -> ProbeTrace`
-- **Fail-closed validation** — any of the following returns `_env_error_trace(expected_nonce, exit_code, category)` with `fault_origin="environment_error"`, `cases_passed=0`, `cases_failed=0`, `chains=()`, `hit_spots=()`, `internal_mock=False`:
-  1. `not fd_bytes` (`"missing_fd_trace"`).
-  2. `not expected_nonce or not expected_nonce.strip()` (`"missing_nonce"`).
-  3. Invalid UTF-8, invalid JSON, or decoded root is not a `dict` (`"malformed_fd_trace"`).
-  4. `nonce` key missing, not a `str`, or constant-time digest mismatch (`"nonce_mismatch"`): encode both `actual_nonce` and `expected_nonce` via `.encode("utf-8", "surrogatepass")` before calling `hmac.compare_digest(...)`.
-- **Verified payload parsing**:
-  - `cases_passed`, `cases_failed`: non-negative `int` (reject `bool`; invalid values become `0`).
-  - `failure_categories`: `tuple[str, ...]` from list of `str`.
-  - `fault_origin`: if string in `_VALID_FAULT_ORIGINS` use it, else `"environment_error"`.
-  - `chains`: `tuple[ExecutionChain, ...]` where each valid dict entry has `chain_id: str`, `entrypoint: str`, `ordered_spots: tuple[str, ...]`.
-  - `hit_spots`: `tuple[str, ...]`.
-  - `internal_mock`: `True` iff `data.get("internal_mock") is True`, else `False`.
-  - `exit_code`: `data["exit_code"]` if non-bool `int`, else `exit_code`.
+- Unchanged from `0.5.0`:
+  - Fail-closed validation of empty `fd_bytes`, missing `expected_nonce`, invalid UTF-8/JSON/non-dict, and constant-time `hmac.compare_digest` nonce check.
+  - Parses string `hit_spots` and `chains` (decoded by Parent Supervisor from integer indices), non-negative int counts, `failure_categories`, `fault_origin`, `internal_mock`, and `exit_code`.
 
-## Security Model & Residual Risk (KP1c F6)
-
-### What the Two-Process Parent Supervisor Prevents
-- **Nonce exfiltration via frame/memory inspection**: `probe_nonce` never enters the untrusted child process (`sys._getframe()`, `inspect.currentframe()`, `gc.get_objects()`, and `os.environ` inside the child cannot read it).
-- **Direct FD-3 forgery**: `close_fds=True` with `pass_fds=(w_fd,)` closes FD `3` in the child; `os.write(3, ...)` fails with `EBADF` and cannot reach the host FD-3 pipe.
-- **Silent early-exit bypass (`os._exit(0)`)**: terminating the child before the `finally:` block leaves the internal pipe empty; the parent rejects `"missing_child_trace"` and fails closed with `exit_code=1`, `fault_origin="environment_error"`, `cases_passed=0`.
-- **Cross-process `/proc/<ppid>` snooping on Linux**: `PR_SET_DUMPABLE=0` blocks non-root `/proc/<ppid>/mem` and `/proc/<ppid>/fd` reads from the child.
-- **Pipe framing & exit-code desync attacks**: empty, truncated, malformed, oversized (`> 4 MiB`), or multi-frame pipe writes and `child.returncode` vs. trace `exit_code`/`cases_failed`/`fault_origin` mismatches are rejected fail-closed.
-
-### Residual Risk
-- When a unit under test or blind test legitimately has access to `os`/`sys` or `inspect`/`gc` inside the untrusted child process, in-process tampering of the child's own in-memory trace state (e.g., mutating child tracer structures via `inspect`/`gc` or forging a self-consistent framed JSON payload directly onto `pipe_fd` and exiting with a matching exit code) cannot be 100% eliminated by OS process separation alone, because the child runs the tracer in-process and holds the write end of `pipe_fd`.
-- **Defense in Depth**: This residual risk is mitigated by (1) `py_static` unconditional `FORBIDDEN_PROBE_TAMPER` AST blocking (`sys._getframe`, `sys.settrace`, `sys.setprofile`, `sys.monitoring`, `sys._current_frames`, `threading.settrace`, `os._exit`, and dynamic `getattr` forms) on both unit source and blind tests, (2) KP2b/KP4 cross-family cold diff audits, and (3) negative forgery regression tests in `test_blind.py`.
+## Security Model & Residual Risk
+- Retains all 0.5.0 two-process Parent Supervisor guarantees (nonce isolation, FD-3 isolation, `PR_SET_DUMPABLE=0`, deadlock-free oversized frame abort, pipe framing and exit-code consistency checks).
+- Adds strict bounds-checked integer-index decoding in the Parent Supervisor so a compromised child cannot inject forged arbitrary spot ID strings or out-of-range indices.
+- Adds supervisor-owned `select`-based deadline enforcement so a hung test or grandchild holding the pipe cannot stall the supervisor indefinitely, while preserving partial hits on `SIGTERM` and guaranteeing a nonce-signed `exit_code=124` frame on `SIGKILL` fallback.

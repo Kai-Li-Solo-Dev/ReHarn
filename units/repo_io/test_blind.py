@@ -61,8 +61,7 @@ class TestRepoIo(unittest.TestCase):
                 fh.write('room_driver = "bwrap"\n')
             old_val = os.environ.get("REHARN_CONFIG")
             try:
-                if "REHARN_CONFIG" in os.environ:
-                    del os.environ["REHARN_CONFIG"]
+                os.environ.pop("REHARN_CONFIG", None)
                 text = repo_io.load_config_text(tmp)
                 self.assertIn("bwrap", text)
                 alt_path = os.path.join(tmp, "alt.toml")

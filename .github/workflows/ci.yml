@@ -37,17 +37,21 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Check relative links in Markdown files
         run: python .github/scripts/check_md_links.py
-      - name: Install dependencies (editable)
+      - name: Install dependencies (editable) and bubblewrap
         if: steps.changes.outputs.docs_only != 'true'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-          reharn doctor --json
-      - name: Run unit blind suites and negative E2E guards
+          python -m venv /tmp/reharn_e2e_venv
+          /tmp/reharn_e2e_venv/bin/pip install --upgrade pip pytest
+          reharn doctor --venv /tmp/reharn_e2e_venv --json
+      - name: Run unit blind suites and full real_bwrap E2E
         if: steps.changes.outputs.docs_only != 'true'
         run: |
           pytest -q --import-mode=importlib units/*/test_blind.py
-          pytest -v tests/test_e2e_open_repo.py -k "not real_bwrap"
+          REHARN_TEST_VENV=/tmp/reharn_e2e_venv pytest -v tests/test_e2e_open_repo.py
       - name: Verify non-editable wheel install
         if: steps.changes.outputs.docs_only != 'true'
         run: |

@@ -25,6 +25,10 @@ MINIMAL_PATH = "/usr/bin:/bin"
 
 _BWRAP_SMOKE_TIMEOUT_SEC = 5
 
+_BWRAP_SANDBOX_HOME = "/home/sandbox"
+
+_LOCAL_SANDBOX_HOME_NAME = ".reharn_home"
+
 _BWRAP_SYS_DIRS: tuple[str, ...] = (
     "/usr",
     "/lib",
@@ -50,9 +54,16 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
 ## Policy & Coding Constraints
 - Pure stdlib only; `allowed_meta_imports = ["os", "shutil", "signal", "subprocess"]`.
 - `allowed_env = ["PATH", "LANG", "LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "TERM"]`.
+- **P8 (Isolated Empty Sandbox `HOME` — Never Host `HOME`)**:
+  - NEVER copy host `os.environ.get("HOME")` into `child_env` (`"HOME"` is NOT in `allowed_env` or `_snapshot_non_secret_host_env()`).
+  - For `bwrap`: `_wrap_bwrap` places `"--dir", "/home/sandbox"` immediately after `"--tmpfs", "/home"` (before system binds, online binds, and `manifest.mounts`), and `run_room_process` sets `child_env["HOME"] = "/home/sandbox"`.
+  - For `seatbelt` and `clean_dir`: `_resolve_sandbox_home` delegates to `_reset_local_home_dir(<work_dir>/.reharn_home)` which unlinks any pre-existing symlink or file (`os.path.islink(home_dir) or os.path.isfile(home_dir)` -> `os.unlink(home_dir)`, never following symlinks), removes any pre-existing directory (`os.path.isdir(home_dir)` -> `shutil.rmtree(home_dir)`), and creates a fresh empty directory via `os.mkdir(home_dir, 0o700)`. Each `run_room_process` call (including each `run_publish_steps` step) therefore gets a freshly reset, empty, non-symlink `.reharn_home`, and `run_room_process` sets `child_env["HOME"] = home_dir`.
+  - `_resolve_sandbox_home` is invoked only AFTER `_build_scrubbed_env` and `_wrap_driver_argv` succeed so invalid manifests fail closed before creating directories.
+- **P7 (Preserve Partial FD-3 Bytes on Timeout)**:
+  - On `subprocess.TimeoutExpired` inside `_finish_proc`, `_run_timeout_cleanup(proc, reader, fd3_chunks)` kills the outer sandbox process group with `SIGKILL` (falling back to `proc.kill()` on `OSError`) as the last-resort safety net, waits for `proc.wait()`, briefly joins the FD-3 reader thread (`reader.join(timeout=2.0)` if `reader is not None`), and returns `(124, b"", b"timeout", b"".join(list(fd3_chunks)))` instead of discarding already-drained FD-3 bytes.
 - **H6 (Real `bwrap` smoke probe in `probe_room_driver("bwrap")`)**:
   - Do NOT treat `shutil.which("bwrap") is not None` alone as sufficient for a passing `bwrap` probe.
-  - After confirming `bwrap_bin = shutil.which("bwrap")` is not `None`, execute a real minimal `bwrap` smoke test using `bwrap_bin` and the exact core namespace/mount flags used by `_wrap_bwrap`:
+  - After confirming `bwrap_bin = shutil.which("bwrap")` is not `None`, execute a real minimal `bwrap` smoke test using `bwrap_bin` and the core namespace/mount flags:
     `[bwrap_bin, "--unshare-all", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home", *_bwrap_sys_binds(), "--", "/bin/true"]`
     with `capture_output=True`, `timeout=_BWRAP_SMOKE_TIMEOUT_SEC` (`5` seconds), and scrubbed minimal env `{"PATH": MINIMAL_PATH}`.
   - Fail closed with blocking finding `DRIVER_SMOKE_FAILED` (`unit_id="room_driver"`, `pointer="bwrap"`) on non-zero exit code, `subprocess.TimeoutExpired`, or `OSError`.
@@ -72,7 +83,7 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
 
 ## Helper Functions
 
-### Env Custody (B1)
+### Env Custody & Isolated Sandbox `HOME` (B1, P8)
 - `_is_forbidden_api_key(key: str) -> bool`:
   - Returns `True` if `key in ALLOWED_API_KEY_ENVS` or (`key.startswith("REHARN_")` and `key.endswith("_API_KEY")`), else `False`.
 - `_snapshot_non_secret_host_env() -> dict[str, str | None]`:
@@ -94,9 +105,17 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
     - Look up `val = host_env.get(key)`.
     - If `val is not None`: set `child_env[key] = val`.
   - Return `child_env`.
-  - Guarantees: only the intersection of `manifest.allowed_env` with the 9 statically declared non-secret vars is passed through; undeclared vars are never read dynamically; `"PATH"` falls back to `MINIMAL_PATH` when unset; `"PYTHONPATH"` is never leaked unless present in `manifest.allowed_env`.
+  - Guarantees: only the intersection of `manifest.allowed_env` with the 9 statically declared non-secret vars is passed through; host `HOME` is never read or copied; `"PATH"` falls back to `MINIMAL_PATH` when unset; `"PYTHONPATH"` is never leaked unless present in `manifest.allowed_env`.
+- `_reset_local_home_dir(home_dir: str) -> str`:
+  - If `os.path.islink(home_dir) or os.path.isfile(home_dir)`: call `os.unlink(home_dir)` (never following symlinks).
+  - Elif `os.path.isdir(home_dir)`: call `shutil.rmtree(home_dir)`.
+  - Call `os.mkdir(home_dir, 0o700)` and return `home_dir`.
+  - Guarantees every `run_room_process` invocation (and every `run_publish_steps` step) starts with a freshly reset, empty, non-symlink `.reharn_home` directory.
+- `_resolve_sandbox_home(manifest: RoomManifest) -> str`:
+  - If `manifest.driver_name == "bwrap"`: return `_BWRAP_SANDBOX_HOME` (`"/home/sandbox"`).
+  - Otherwise (`seatbelt` or `clean_dir`): compute `home_dir = os.path.join(manifest.work_dir, _LOCAL_SANDBOX_HOME_NAME)` and return `_reset_local_home_dir(home_dir)`.
 
-### Sandbox Wrapping (H9)
+### Sandbox Wrapping (H9, P8)
 - `_bwrap_mount_args(mount: SupplyMount) -> tuple[str, ...]`:
   - Returns `("--ro-bind", mount.source_path, mount.target_path)` if `mount.read_only`, else `("--bind", mount.source_path, mount.target_path)`.
 - `_bwrap_sys_binds() -> list[str]`:
@@ -108,7 +127,7 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
   - Return `args`.
 - `_wrap_bwrap(manifest: RoomManifest, argv: tuple[str, ...]) -> tuple[str, ...]`:
   - If `manifest.network_mode not in ("offline", "online")`: raise `ValueError(f"bwrap driver does not support network_mode={manifest.network_mode!r}; use 'offline' or 'online'")`.
-  - Build base command: `["bwrap", "--unshare-all", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home"]`.
+  - Build base command: `["bwrap", "--unshare-all", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home", "--dir", _BWRAP_SANDBOX_HOME]`.
   - Extend with `_bwrap_sys_binds()`.
   - If `manifest.network_mode == "online"`: extend with `_bwrap_online_binds()`.
   - For each `mount` in `manifest.mounts`: extend with `_bwrap_mount_args(mount)`.
@@ -126,7 +145,7 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
   - `"clean_dir"` -> if `manifest.network_mode != "online"`, raise `ValueError("clean_dir driver cannot enforce network isolation; network_mode must be 'online'")`; return `argv`.
   - Any other driver -> raise `ValueError(f"unknown room driver: {manifest.driver_name}")`.
 
-### Concurrent FD-3 Pipe Draining (H9)
+### Concurrent FD-3 Pipe Draining & Timeout Preservation (H9, P7)
 - `_drain_fd_into(read_fd: int, chunks: list[bytes]) -> None`:
   - Reads `os.read(read_fd, 65536)` in a loop until empty bytes (`EOF`), appending each chunk to `chunks`.
   - Always closes `read_fd` in a `finally:` block (single owner of `read_fd` once started).
@@ -136,8 +155,10 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
   - Returns `(thread, chunks)`.
 - `_dup_fd_quiet(fd_num: int) -> int | None`, `_restore_fd3(write_fd: int, saved_3: int | None) -> None`, `_prepare_fd3_pipe() -> tuple[int, int, int | None]`:
   - Preserve existing pipe setup so child inherits write-end on FD 3 via `pass_fds=(3,)` and parent restores FD 3 immediately after `Popen`.
-- `_run_timeout_cleanup(proc: subprocess.Popen[bytes]) -> tuple[int, bytes, bytes, bytes]`:
-  - Kills child process group via `os.killpg(os.getpgid(proc.pid), signal.SIGKILL)` (falling back to `proc.kill()` on `OSError`), waits for exit via `proc.wait()`, and returns `(124, b"", b"timeout", b"")`.
+- `_run_timeout_cleanup(proc: subprocess.Popen[bytes], reader: threading.Thread | None, fd3_chunks: list[bytes]) -> tuple[int, bytes, bytes, bytes]`:
+  - Kills child process group via `os.killpg(os.getpgid(proc.pid), signal.SIGKILL)` (falling back to `proc.kill()` on `OSError`), waits for exit via `proc.wait()`.
+  - If `reader is not None`: joins `reader.join(timeout=2.0)` to finish draining any buffered FD-3 bytes once the child closes its write-end.
+  - Returns `(124, b"", b"timeout", b"".join(list(fd3_chunks)))` preserving any partial FD-3 bytes already drained.
 - `_popen_proc(wrapped_argv: tuple[str, ...], cwd: str, env: dict[str, str], pass_fd3: bool) -> subprocess.Popen[bytes]`:
   - Launches `subprocess.Popen` with `stdin/stdout/stderr=subprocess.PIPE`, `cwd=cwd`, `env=env`, `start_new_session=True`, and `pass_fds=(3,)` when `pass_fd3` is `True`.
 - `_run_with_fd3(wrapped_argv: tuple[str, ...], stdin_bytes: bytes, cwd: str, env: dict[str, str], timeout_sec: int, capture_fd3: bool) -> tuple[int, bytes, bytes, bytes]`:
@@ -147,9 +168,7 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
   - If `read_fd is not None`: start concurrent reader BEFORE `proc.communicate` via `reader, fd3_chunks = _start_fd3_reader(read_fd)`.
   - Call `out_bytes, err_bytes = proc.communicate(input=stdin_bytes, timeout=timeout_sec)`.
   - On `subprocess.TimeoutExpired`:
-    - Call `timeout_res = _run_timeout_cleanup(proc)` (kills child so write-end of FD-3 closes).
-    - If `reader is not None`: `reader.join(timeout=2.0)`.
-    - Return `timeout_res`.
+    - Return `_run_timeout_cleanup(proc, reader, fd3_chunks)` (which kills the process group, joins `reader`, and returns `(124, b"", b"timeout", partial_fd3_bytes)`).
   - On normal exit:
     - If `reader is not None`: `reader.join(timeout=5.0)`.
     - Return `(proc.returncode, out_bytes, err_bytes, b"".join(fd3_chunks))`.
@@ -182,9 +201,10 @@ def run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...]
 - Any other name: return blocking finding `UNKNOWN_DRIVER`.
 
 ### `run_room_process(manifest: RoomManifest, argv: tuple[str, ...], stdin_bytes: bytes, timeout_sec: int) -> tuple[int, bytes, bytes, bytes]`
-- Compute `child_env = _build_scrubbed_env(manifest)` (fails closed on forbidden API keys; static non-secret env intersection only).
-- Compute `wrapped = _wrap_driver_argv(manifest, argv)` (fails closed on `allowlist` for `bwrap`/`seatbelt`, non-online for `clean_dir`, or unknown driver).
-- Run `_run_with_fd3(wrapped, stdin_bytes, manifest.work_dir, child_env, timeout_sec, manifest.child_trace_fd is not None)` with concurrent FD-3 draining.
+- Compute `child_env = _build_scrubbed_env(manifest)` (fails closed on forbidden API keys; static non-secret env intersection only; never copies host `HOME`).
+- Compute `wrapped = _wrap_driver_argv(manifest, argv)` (fails closed on `allowlist` for `bwrap`/`seatbelt`, non-online for `clean_dir`, or unknown driver; adds `--dir /home/sandbox` right after `--tmpfs /home` for `bwrap`).
+- Set `child_env["HOME"] = _resolve_sandbox_home(manifest)` (`"/home/sandbox"` for `bwrap`; freshly reset empty non-symlink `<work_dir>/.reharn_home` via `_reset_local_home_dir` for `seatbelt`/`clean_dir`).
+- Run `_run_with_fd3(wrapped, stdin_bytes, manifest.work_dir, child_env, timeout_sec, manifest.child_trace_fd is not None)` with concurrent FD-3 draining and partial FD-3 byte preservation on timeout.
 - Return `(exit_code, stdout_bytes, stderr_bytes, fd3_bytes)`.
 
 ### `run_publish_steps(manifest: RoomManifest, steps: tuple[tuple[str, ...], ...], timeout_sec: int) -> PublishResult`

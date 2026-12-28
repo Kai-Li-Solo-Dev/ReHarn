@@ -30,11 +30,18 @@ REGISTERED_COMMANDS: tuple[tuple[str, str, bool], ...] = (
 )
 
 _HELP_TOKENS: tuple[str, ...] = ("--help", "-h", "help")
+_MIN_TIMEOUT_SEC: int = 5
+_MAX_TIMEOUT_DIGITS: int = 9
 BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)
 _SCAN_GATE_COMMANDS: tuple[str, ...] = ("scan", "gate")
 _SCAN_GATE_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unsandboxed",)
-_GATE_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unverified-receipts",)
-_SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner",)
+_SCAN_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = ("--run-tests",)
+_GATE_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = (
+    "--allow-unverified-receipts",
+    "--require-kp4-receipt",
+)
+_SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner", "--timeout")
+_GATE_ONLY_VALUE_FLAGS: tuple[str, ...] = ("--audit-key",)
 _PORCELAIN_COMMANDS: tuple[str, ...] = (
     "scan-reconstruct",
     "approve-audit-map",
@@ -72,6 +79,7 @@ _RECORD_AUDIT_VALUE_FLAGS: tuple[str, ...] = (
     "--map",
     "--builder-family",
     "--auditor-family",
+    "--audit-key",
 )
 _REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]] = {
     "scan-reconstruct": ("--legacy-repo",),
@@ -185,8 +193,8 @@ def _check_gate_stage_conflict(
 def _allowed_boolean_flags(cmd: str) -> tuple[str, ...]:
     if cmd == "gate":
         return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _GATE_ONLY_BOOLEAN_FLAGS
-    if cmd in _SCAN_GATE_COMMANDS:
-        return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS
+    if cmd == "scan":
+        return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _SCAN_ONLY_BOOLEAN_FLAGS
     return BOOLEAN_FLAGS
 
 
@@ -195,6 +203,8 @@ def _allowed_value_flags(cmd: str) -> tuple[str, ...]:
         return _PORCELAIN_VALUE_FLAGS
     if cmd == "record-audit":
         return _RECORD_AUDIT_VALUE_FLAGS
+    if cmd == "gate":
+        return VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS + _GATE_ONLY_VALUE_FLAGS
     if cmd in _SCAN_GATE_COMMANDS:
         return VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS
     return VALID_FLAGS
@@ -262,6 +272,24 @@ def _check_required_flags(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...
     return tuple(findings)
 
 
+def _is_valid_timeout_value(raw_value: str) -> bool:
+    if len(raw_value) > _MAX_TIMEOUT_DIGITS:
+        return False
+    if not raw_value.isascii() or not raw_value.isdigit():
+        return False
+    return int(raw_value) >= _MIN_TIMEOUT_SEC
+
+
+def _check_timeout_flag(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]:
+    if cmd not in _SCAN_GATE_COMMANDS or "--timeout" not in flags:
+        return ()
+    raw_value = flags["--timeout"]
+    if _is_valid_timeout_value(raw_value):
+        return ()
+    msg = f"Invalid value for --timeout: {raw_value} (must be integer >= {_MIN_TIMEOUT_SEC})"
+    return (_make_finding("CLI_INVALID_FLAG_VALUE", "--timeout", msg),)
+
+
 def _check_flag_values(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]:
     findings: list[Finding] = []
     for (rule_cmd, flag), allowed in _ALLOWED_FLAG_VALUES.items():
@@ -271,6 +299,7 @@ def _check_flag_values(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...]:
         if value not in allowed:
             msg = f"Invalid value for {flag}: {value}"
             findings.append(_make_finding("CLI_INVALID_FLAG_VALUE", flag, msg))
+    findings.extend(_check_timeout_flag(cmd, flags))
     return tuple(findings)
 
 

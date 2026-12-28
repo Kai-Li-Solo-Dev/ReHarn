@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import pathlib
-import sys
+import shutil
 
 from reharn.core.ir_core import Finding, SupplyMount, TargetPolicy
 
 _SYSTEM_PREFIXES: tuple[str, ...] = ("/usr", "/lib", "/lib64", "/bin")
+_SANDBOX_PATH = "/usr/bin:/bin"
 
 _SURFACE_TEST_STEP_SCRIPT = """
 import os
@@ -142,20 +143,47 @@ def _locate_venv_python(venv_path: str) -> str | None:
     return None
 
 
-def _has_pip_binary(env_root: pathlib.Path) -> bool:
-    """Return True if bin/pip or bin/pip3 exists as a file in env_root."""
-    if (env_root / "bin" / "pip").is_file():
-        return True
-    if (env_root / "bin" / "pip3").is_file():
-        return True
+def _extract_py3_minor(py_path: str) -> str | None:
+    """Extract a '3.<minor>' version string from a python3.<minor> executable name."""
+    name = pathlib.Path(py_path).name
+    if not name.startswith("python3."):
+        return None
+    digits: list[str] = []
+    for ch in name[8:]:
+        if "0" <= ch <= "9":
+            digits.append(ch)
+        else:
+            break
+    if not digits:
+        return None
+    return "3." + "".join(digits)
+
+
+def _has_versioned_pip_package(env_root: pathlib.Path, py_ver: str) -> bool:
+    """Return True if a versioned pip package exists under env_root."""
+    candidates = (
+        env_root / "lib" / f"python{py_ver}" / "site-packages" / "pip" / "__init__.py",
+        env_root / "lib64" / f"python{py_ver}" / "site-packages" / "pip" / "__init__.py",
+        env_root / "lib" / f"python{py_ver}" / "dist-packages" / "pip" / "__init__.py",
+        env_root / "lib64" / f"python{py_ver}" / "dist-packages" / "pip" / "__init__.py",
+        env_root / "lib" / "python3" / "dist-packages" / "pip" / "__init__.py",
+        env_root / "lib64" / "python3" / "dist-packages" / "pip" / "__init__.py",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return True
     return False
 
 
-def _has_pip_package(env_root: pathlib.Path) -> bool:
-    """Return True if a pip package is installed under env_root site-packages."""
+def _has_pip_package(env_root: pathlib.Path, py_ver: str | None) -> bool:
+    """Return True if a pip package is installed under env_root."""
+    if py_ver is not None:
+        return _has_versioned_pip_package(env_root, py_ver)
     patterns = (
         "lib/python*/site-packages/pip/__init__.py",
         "lib64/python*/site-packages/pip/__init__.py",
+        "lib/python*/dist-packages/pip/__init__.py",
+        "lib64/python*/dist-packages/pip/__init__.py",
     )
     for pattern in patterns:
         for matched in env_root.glob(pattern):
@@ -164,22 +192,64 @@ def _has_pip_package(env_root: pathlib.Path) -> bool:
     return False
 
 
-def _check_pip_available(env_root: pathlib.Path, pointer: str) -> Finding | None:
+def _is_exact_pip_name(name: str, py_ver: str | None) -> bool:
+    """Return True if name is an exact pip executable name."""
+    if name in ("pip", "pip3"):
+        return True
+    if py_ver is not None:
+        return name == f"pip{py_ver}"
+    if name.startswith("pip3."):
+        return name[5:].isdigit()
+    return False
+
+
+def _has_pip_binary(env_root: pathlib.Path, py_ver: str | None) -> bool:
+    """Return True if an exact pip executable exists in env_root/bin."""
+    bin_dir = env_root / "bin"
+    if not bin_dir.is_dir():
+        return False
+    for entry in bin_dir.iterdir():
+        if _is_exact_pip_name(entry.name, py_ver) and entry.is_file():
+            return True
+    return False
+
+
+def _check_pip_available(
+    env_root: pathlib.Path,
+    pointer: str,
+    py_ver: str | None,
+    is_venv: bool,
+) -> Finding | None:
     """Check via read-only filesystem inspection whether pip exists in env_root."""
-    if _has_pip_binary(env_root) or _has_pip_package(env_root):
+    if _has_pip_package(env_root, py_ver):
+        return None
+    if is_venv and _has_pip_binary(env_root, py_ver):
         return None
     return _make_finding(
         "DOCTOR_VENV_PIP_MISSING",
-        "WARNING",
+        "BLOCKING",
         pointer,
         "pip is not available in target Python environment; KP4 wheel build will fail",
-        "recreate target venv with: uv venv --seed --python /usr/bin/python3",
+        "create a seeded venv with: uv venv --seed --python /usr/bin/python3 and pass --venv",
     )
 
 
-def _check_python_binary(py_path: str, env_root: pathlib.Path) -> tuple[str, tuple[Finding, ...]]:
+def _resolve_prefix_from_python(real_py: str) -> pathlib.Path:
+    """Derive the Python installation prefix from a resolved executable path."""
+    py_path = pathlib.Path(real_py)
+    if py_path.parent.name == "bin":
+        return py_path.parent.parent
+    return py_path.parent
+
+
+def _check_python_binary(
+    py_path: str,
+    env_root: pathlib.Path,
+    is_venv: bool,
+) -> tuple[str, tuple[Finding, ...]]:
     """Inspect a Python executable for uv standalone paths and pip availability."""
     real_py = os.path.realpath(py_path)
+    py_ver = _extract_py3_minor(real_py)
     findings: list[Finding] = []
     if ".local/share/uv/" in real_py.replace("\\", "/"):
         findings.append(
@@ -191,10 +261,27 @@ def _check_python_binary(py_path: str, env_root: pathlib.Path) -> tuple[str, tup
                 "recreate target venv with: uv venv --seed --python /usr/bin/python3",
             )
         )
-    pip_finding = _check_pip_available(env_root, py_path)
+    pip_finding = _check_pip_available(env_root, py_path, py_ver, is_venv)
     if pip_finding is not None:
         findings.append(pip_finding)
     return (real_py, tuple(findings))
+
+
+def _check_default_python() -> tuple[str, tuple[Finding, ...]]:
+    """Inspect the sandbox PATH python3 binary when --venv is omitted."""
+    sys_py = shutil.which("python3", path=_SANDBOX_PATH)
+    if sys_py is None:
+        finding = _make_finding(
+            "DOCTOR_PYTHON_MISSING",
+            "BLOCKING",
+            _SANDBOX_PATH,
+            "python3 executable not found in sandbox PATH (/usr/bin:/bin)",
+            "install system python3 or create a venv with uv venv --seed --python /usr/bin/python3 and pass --venv",
+        )
+        return ("missing", (finding,))
+    real_py = os.path.realpath(sys_py)
+    env_root = _resolve_prefix_from_python(real_py)
+    return _check_python_binary(sys_py, env_root, is_venv=False)
 
 
 def _host_home_real() -> str | None:
@@ -333,7 +420,7 @@ def _build_wheel_step(
 def check_python_toolchain(venv_path: str | None) -> tuple[str, tuple[Finding, ...]]:
     """Verify the target Python interpreter, standalone uv path, and pip availability."""
     if venv_path is None or not venv_path.strip():
-        return _check_python_binary(sys.executable, pathlib.Path(sys.prefix))
+        return _check_default_python()
     py_path = _locate_venv_python(venv_path)
     if py_path is None:
         finding = _make_finding(
@@ -344,7 +431,7 @@ def check_python_toolchain(venv_path: str | None) -> tuple[str, tuple[Finding, .
             "create a virtualenv with uv venv --seed --python /usr/bin/python3",
         )
         return ("missing", (finding,))
-    return _check_python_binary(py_path, pathlib.Path(venv_path))
+    return _check_python_binary(py_path, pathlib.Path(venv_path), is_venv=True)
 
 
 def resolve_python_supply_mounts(

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 
 from reharn.adapters.lang.python import py_toolchain
@@ -73,6 +74,34 @@ class TestCheckPythonToolchain(unittest.TestCase):
             self.assertEqual(status, os.path.realpath(str(py_bin)))
             self.assertEqual(findings, ())
 
+    def test_versioned_venv_with_exact_site_packages_pip_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            real_py = root / "sys_py" / "bin" / "python3.12"
+            _write_executable_script(real_py, "#!/bin/sh\nexit 99\n")
+            venv = root / "venv_ver"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").symlink_to(real_py)
+            pip_init = venv / "lib" / "python3.12" / "site-packages" / "pip" / "__init__.py"
+            pip_init.parent.mkdir(parents=True)
+            pip_init.write_text("__version__ = '26.3.1'\n", encoding="utf-8")
+            status, findings = py_toolchain.check_python_toolchain(str(venv))
+            self.assertEqual(status, os.path.realpath(str(real_py)))
+            self.assertEqual(findings, ())
+
+    def test_versioned_venv_with_exact_bin_pip3_minor_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            real_py = root / "sys_py" / "bin" / "python3.12"
+            _write_executable_script(real_py, "#!/bin/sh\nexit 99\n")
+            venv = root / "venv_pip312"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").symlink_to(real_py)
+            (venv / "bin" / "pip3.12").write_text("#!/bin/sh\n", encoding="utf-8")
+            status, findings = py_toolchain.check_python_toolchain(str(venv))
+            self.assertEqual(status, os.path.realpath(str(real_py)))
+            self.assertEqual(findings, ())
+
     def test_python3_fallback_when_bin_python_absent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             venv = pathlib.Path(tmp) / "venv_py3"
@@ -82,6 +111,19 @@ class TestCheckPythonToolchain(unittest.TestCase):
             status, findings = py_toolchain.check_python_toolchain(str(venv))
             self.assertEqual(status, os.path.realpath(str(py3_bin)))
             self.assertEqual(findings, ())
+
+    def test_pipx_and_pipenv_do_not_falsely_satisfy_pip_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = pathlib.Path(tmp) / "venv_pipx"
+            py_bin = venv / "bin" / "python"
+            _write_executable_script(py_bin, "#!/bin/sh\nexit 0\n")
+            for fake_name in ("pipx", "pipenv", "pip-compile", "pip3.", "pip3-tool"):
+                (venv / "bin" / fake_name).write_text("#!/bin/sh\n", encoding="utf-8")
+            status, findings = py_toolchain.check_python_toolchain(str(venv))
+            self.assertEqual(status, os.path.realpath(str(py_bin)))
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].code, "DOCTOR_VENV_PIP_MISSING")
+            self.assertEqual(findings[0].severity, "BLOCKING")
 
     def test_uv_standalone_python_emits_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,7 +140,7 @@ class TestCheckPythonToolchain(unittest.TestCase):
             self.assertEqual(codes, ("DOCTOR_UV_STANDALONE_PYTHON",))
             self.assertEqual(findings[0].severity, "WARNING")
 
-    def test_missing_pip_emits_warning_with_uv_seed_suggestion(self) -> None:
+    def test_missing_pip_emits_blocking_with_uv_seed_suggestion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             venv = pathlib.Path(tmp) / "venv_nopip"
             py_bin = venv / "bin" / "python"
@@ -107,8 +149,9 @@ class TestCheckPythonToolchain(unittest.TestCase):
             self.assertEqual(status, os.path.realpath(str(py_bin)))
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0].code, "DOCTOR_VENV_PIP_MISSING")
-            self.assertEqual(findings[0].severity, "WARNING")
+            self.assertEqual(findings[0].severity, "BLOCKING")
             self.assertIn("uv venv --seed --python /usr/bin/python3", findings[0].suggestion)
+            self.assertIn("--venv", findings[0].suggestion)
 
     def test_never_executes_untrusted_venv_binary_or_cwd_pip_py(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,10 +176,11 @@ class TestCheckPythonToolchain(unittest.TestCase):
                 os.chdir(orig_cwd)
             self.assertEqual(status, os.path.realpath(str(py_bin)))
             self.assertEqual(tuple(f.code for f in findings), ("DOCTOR_VENV_PIP_MISSING",))
+            self.assertEqual(findings[0].severity, "BLOCKING")
             self.assertFalse(cwd_marker.exists())
             self.assertFalse(bin_marker.exists())
 
-    def test_uv_standalone_and_missing_pip_emit_both_warnings(self) -> None:
+    def test_uv_standalone_and_missing_pip_emit_warning_and_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             uv_py = root / ".local" / "share" / "uv" / "python" / "cpython-3.12" / "bin" / "python3"
@@ -145,16 +189,71 @@ class TestCheckPythonToolchain(unittest.TestCase):
             (venv / "bin").mkdir(parents=True)
             (venv / "bin" / "python").symlink_to(uv_py)
             _, findings = py_toolchain.check_python_toolchain(str(venv))
-            codes = {f.code for f in findings}
-            self.assertEqual(codes, {"DOCTOR_UV_STANDALONE_PYTHON", "DOCTOR_VENV_PIP_MISSING"})
-            self.assertTrue(all(f.severity == "WARNING" for f in findings))
+            by_code = {f.code: f.severity for f in findings}
+            self.assertEqual(
+                by_code,
+                {
+                    "DOCTOR_UV_STANDALONE_PYTHON": "WARNING",
+                    "DOCTOR_VENV_PIP_MISSING": "BLOCKING",
+                },
+            )
 
-    def test_none_venv_falls_back_to_current_python(self) -> None:
-        status, findings = py_toolchain.check_python_toolchain(None)
-        self.assertEqual(status, os.path.realpath(sys.executable))
-        self.assertIsInstance(findings, tuple)
-        for finding in findings:
-            self.assertEqual(finding.severity, "WARNING")
+    def test_none_venv_resolves_strictly_via_sandbox_path_with_site_packages_pip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = pathlib.Path(tmp) / "usr"
+            real_py = sys_root / "bin" / "python3.12"
+            _write_executable_script(real_py, "#!/bin/sh\nexit 99\n")
+            sys_py3 = sys_root / "bin" / "python3"
+            sys_py3.symlink_to(real_py)
+            pip_init = sys_root / "lib" / "python3.12" / "site-packages" / "pip" / "__init__.py"
+            pip_init.parent.mkdir(parents=True)
+            pip_init.write_text("__version__ = '26.3.1'\n", encoding="utf-8")
+            with unittest.mock.patch("shutil.which", return_value=str(sys_py3)) as mock_which:
+                status, findings = py_toolchain.check_python_toolchain(None)
+            mock_which.assert_called_once_with("python3", path="/usr/bin:/bin")
+            self.assertEqual(status, os.path.realpath(str(real_py)))
+            self.assertEqual(findings, ())
+
+    def test_none_venv_passes_with_dist_packages_pip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = pathlib.Path(tmp) / "usr"
+            real_py = sys_root / "bin" / "python3.12"
+            _write_executable_script(real_py, "#!/bin/sh\nexit 99\n")
+            pip_init = sys_root / "lib" / "python3" / "dist-packages" / "pip" / "__init__.py"
+            pip_init.parent.mkdir(parents=True)
+            pip_init.write_text("__version__ = '24.0'\n", encoding="utf-8")
+            with unittest.mock.patch("shutil.which", return_value=str(real_py)):
+                status, findings = py_toolchain.check_python_toolchain("")
+            self.assertEqual(status, os.path.realpath(str(real_py)))
+            self.assertEqual(findings, ())
+
+    def test_none_venv_missing_python3_emits_blocking_without_sys_executable_fallback(self) -> None:
+        with unittest.mock.patch("shutil.which", return_value=None) as mock_which:
+            status, findings = py_toolchain.check_python_toolchain(None)
+        mock_which.assert_called_once_with("python3", path="/usr/bin:/bin")
+        self.assertEqual(status, "missing")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].code, "DOCTOR_PYTHON_MISSING")
+        self.assertEqual(findings[0].severity, "BLOCKING")
+
+    def test_none_venv_rejects_other_version_site_packages_and_bin_pip3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = pathlib.Path(tmp) / "usr"
+            real_py = sys_root / "bin" / "python3.12"
+            _write_executable_script(real_py, "#!/bin/sh\nexit 99\n")
+            (sys_root / "bin" / "pip").write_text("#!/bin/sh\n", encoding="utf-8")
+            (sys_root / "bin" / "pip3").write_text("#!/bin/sh\n", encoding="utf-8")
+            other_pip = sys_root / "lib" / "python3.11" / "site-packages" / "pip" / "__init__.py"
+            other_pip.parent.mkdir(parents=True)
+            other_pip.write_text("__version__ = '24.0'\n", encoding="utf-8")
+            with unittest.mock.patch("shutil.which", return_value=str(real_py)):
+                status, findings = py_toolchain.check_python_toolchain("   ")
+            self.assertEqual(status, os.path.realpath(str(real_py)))
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].code, "DOCTOR_VENV_PIP_MISSING")
+            self.assertEqual(findings[0].severity, "BLOCKING")
+            self.assertIn("uv venv --seed --python /usr/bin/python3", findings[0].suggestion)
+            self.assertIn("--venv", findings[0].suggestion)
 
 
 class TestResolvePythonSupplyMounts(unittest.TestCase):

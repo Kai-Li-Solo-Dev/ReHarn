@@ -965,6 +965,47 @@ class TestRoomRunner(unittest.TestCase):
             self.assertIsNone(trace)
             self.assertEqual(final_text, "submitted_v2_unprobed")
 
+    def test_repo_read_effect_failure_returns_effect_failed_finding(self) -> None:
+        _set_script(
+            [
+                _tool_turn("reading invalid path", "c_err", "read_repo_file", '{"rel_path": "../escape.txt"}'),
+                _final_turn("handled_error"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = RoomManifest(
+                stage="KP1a",
+                role="restructure_agent",
+                unit_id=None,
+                work_dir=tmp,
+                network_mode="offline",
+                network_allowlist=(),
+                driver_name="clean_dir",
+                allowed_env=(),
+                mounts=(),
+                allowed_system_fns=("list_repo_tree", "read_repo_file", "submit_reconstruction_map"),
+                max_steps=3,
+                max_read_bytes=4096,
+                child_trace_fd=None,
+            )
+            _env, results, trace, last_text = room_runner.run_clean_room_session(
+                manifest,
+                self._endpoint("restructure_agent"),
+                "family_b",
+                (),
+                tmp,
+                None,
+                None,
+                None,
+                None,
+                5,
+            )
+            self.assertIsNone(trace)
+            self.assertEqual(last_text, "handled_error")
+            self.assertEqual(len(results), 1)
+            self.assertFalse(results[0].ok)
+            self.assertEqual([f.code for f in results[0].findings], ["EFFECT_FAILED"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,13 @@
-# ReHarn Maintainer Runbook (Host-Agent Zero-API Mode, v0.5.0)
+# ReHarn Maintainer Runbook (Host-Agent Zero-API Mode, v0.6.0)
 
 > **English** | [繁體中文](maintainer.zh-TW.md)
 
 This runbook is the step-by-step operational SOP for the **Maintainer** operating ReHarn inside a host AI coding agent (Antigravity, Claude Code, Cursor) without raw HTTP API endpoints.  
 Read [`docs/agent-playbook.md`](agent-playbook.md) first for the non-negotiable rules.
 
-> **Current CLI Status (v0.5.0)**: All **14 CLI verbs** (6 All-API Porcelain verbs + 8 Host-Agent Zero-LLM Plumbing verbs: `reharn doctor`, `reharn init`, `reharn scan`, `reharn gate kp1|kp3|kp4`, `reharn packet --role ...`, `reharn record-audit`, `reharn export-patch`, `reharn report`) are live! Pass `--json` for machine-readable receipts and `--run-dir` / `--map` / `--overlay` when working in custom run directories (e.g. `benchmarks/.runs/<repo>`). `gate kp3`/`kp4` enforce KP1c/KP2b receipt custody, single-file `--noconftest` blind staging, pre-execution blind-test AST gating, zero-dark enforcement, and KP0 `legacy_root` hash integrity by default.
+> **Current CLI Status (v0.6.0)**: All **14 CLI verbs** (6 All-API Porcelain verbs + 8 Host-Agent Zero-LLM Plumbing verbs: `reharn doctor`, `reharn init`, `reharn scan`, `reharn gate kp1|kp3|kp4`, `reharn packet --role ...`, `reharn record-audit`, `reharn export-patch`, `reharn report`) are live! Pass `--json` for machine-readable receipts, `--run-tests` / `--timeout <sec >= 5>` on `scan` (powered by `scan_plan_core` batched execution + compact tracing), and `--run-dir` / `--map` / `--overlay` when working in custom run directories.
+>
+> **Operator Separation (P9)**: `record-audit` requires explicit `--auditor-family` and an external `0o600` HMAC signing key (`--audit-key` / `REHARN_AUDIT_KEY_FILE`, `>= 32` bytes, strictly outside repo/run-dir/overlay/target/venv). Because HMAC is symmetric and `0o600` + `st_uid == geteuid()` does not isolate same-UID processes, the signing key MUST live under a separate OS UID, separate host, or CI secret store held exclusively by the Human / CI operator. Maintainer runs `gate kp3`/`kp4 --allow-unverified-receipts` (emitting explicit `UncheckedItem` -> exit `1`) for dev feedback; only the Human / CI operator runs signed `record-audit` and green `gate kp3` / `gate kp4 --require-kp4-receipt` (which binds the signed KP4 receipt to the live `kp4.diff` SHA-256). Combining `--audit-key` (or `REHARN_AUDIT_KEY_FILE`) with `--allow-unsandboxed` fails closed (`AUDIT_KEY_UNSANDBOXED_FORBIDDEN`).
 
 ---
 

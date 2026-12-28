@@ -1,11 +1,13 @@
-# ReHarn Maintainer 操作手冊（Host-Agent Zero-API 模式，v0.5.0）
+# ReHarn Maintainer 操作手冊（Host-Agent Zero-API 模式，v0.6.0）
 
 > [English](maintainer.md) | **繁體中文**
 
 本手冊是 **Maintainer** 在宿主 AI 編碼代理（Antigravity、Claude Code、Cursor）內以零外部 API 端點方式操作 ReHarn 的逐步作業 SOP。  
 請先閱讀 [`docs/agent-playbook.zh-TW.md`](agent-playbook.zh-TW.md) 以掌握不可妥協的角色規範。
 
-> **目前 CLI 狀態（v0.5.0）**：全部 **14 個 CLI 指令**（6 個 All-API Porcelain + 8 個 Host-Agent Zero-LLM Plumbing：`reharn doctor`、`reharn init`、`reharn scan`、`reharn gate kp1|kp3|kp4`、`reharn packet --role ...`、`reharn record-audit`、`reharn export-patch`、`reharn report`）皆已上線。加上 `--json` 可取得機器可讀收據，在自訂工作目錄（如 `benchmarks/.runs/<repo>`）下搭配 `--run-dir` / `--map` / `--overlay` 使用。`gate kp3`/`kp4` 預設強制驗收 KP1c/KP2b 稽核收據、單檔 `--noconftest` 盲測隔離、執行前盲測 AST 檢查、零暗點阻擋與 KP0 `legacy_root` 雜湊完整性。
+> **目前 CLI 狀態（v0.6.0）**：全部 **14 個 CLI 指令**（6 個 All-API Porcelain + 8 個 Host-Agent Zero-LLM Plumbing：`reharn doctor`、`reharn init`、`reharn scan`、`reharn gate kp1|kp3|kp4`、`reharn packet --role ...`、`reharn record-audit`、`reharn export-patch`、`reharn report`）皆已上線。`scan` 支援 `--run-tests` 與 `--timeout <秒數 >= 5>`（由 `scan_plan_core` 自動分批與壓縮追蹤），`gate kp3`/`kp4` 預設強制驗收簽章收據、單檔 `--noconftest` 盲測隔離、執行前盲測 AST 檢查、零暗點阻擋與 KP0 `legacy_root` 雜湊完整性。
+>
+> **操作者分離（P9）**：`record-audit` 強制要求明確傳入 `--auditor-family` 與外部 `0o600` HMAC 金鑰（`--audit-key` / `REHARN_AUDIT_KEY_FILE`，`>= 32` bytes，且位於 repo/run-dir/overlay/target/venv 之外）。由於 HMAC 為對稱式且 `0o600` 擋不住同 UID 程序，金鑰必須由人類／CI 操作者保存於獨立 UID、獨立主機或 CI secret。Maintainer 開發期使用 `--allow-unverified-receipts`（明列 `UncheckedItem`、exit `1`）；正式簽章與綠燈 `gate kp3` / `gate kp4 --require-kp4-receipt`（綁定即時 `kp4.diff` SHA-256）由持有金鑰的人類／CI 執行。`--audit-key` 禁止與 `--allow-unsandboxed` 併用（`AUDIT_KEY_UNSANDBOXED_FORBIDDEN`）。
 
 ---
 
