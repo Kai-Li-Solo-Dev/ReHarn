@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import configparser
 import hmac
 import json
 import secrets
+import tomllib
 
 from reharn.core.ir_core import (
     ExecutionChain,
     ProbeTrace,
     SpotTable,
-    TargetPolicy,
+    TestDiscoveryPlan,
 )
 
 _EXCLUDED_DIRS: frozenset[str] = frozenset(
@@ -27,15 +29,22 @@ _EXCLUDED_DIRS: frozenset[str] = frozenset(
     }
 )
 _EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "__init__.py"})
+_DOCTEST_EXCLUDED_NAMES: frozenset[str] = frozenset({"conftest.py", "setup.py"})
+_PYTEST_CONFIG_NAMES: frozenset[str] = frozenset(
+    {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
+)
 _VALID_FAULT_ORIGINS: frozenset[str] = frozenset(
     {"none", "unit_under_test", "blind_test_bug", "environment_error"}
 )
 
-_ZONE_RUNNER_SCRIPT = """
+_ZONE_CHILD_SCRIPT = """
+import doctest
+import importlib
 import importlib.util
 import io
 import json
 import os
+import struct
 import sys
 import threading
 import traceback
@@ -76,11 +85,12 @@ def _obj_module(obj):
     return getattr(cls, "__module__", "")
 
 
-def _write_fd3(payload):
+def _write_framed(pipe_fd, payload):
     raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    frame = struct.pack(">I", len(raw)) + raw
     sent = 0
-    while sent < len(raw):
-        written = os.write(3, raw[sent:])
+    while sent < len(frame):
+        written = os.write(pipe_fd, frame[sent:])
         if written <= 0:
             break
         sent += written
@@ -198,7 +208,7 @@ def _make_tracer(spot_index, abs_root, current_ep, hit_spots, hit_seen, chain_ma
     return _trace
 
 
-def _run_with_pytest(pytest_mod, resolved_paths, current_ep, use_importlib):
+def _run_with_pytest(pytest_mod, combined_targets, extra_args, current_ep, use_importlib):
     class _ReharnPlugin:
         def __init__(self):
             self.passed = 0
@@ -232,9 +242,12 @@ def _run_with_pytest(pytest_mod, resolved_paths, current_ep, use_importlib):
 
     plugin = _ReharnPlugin()
     args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts="]
-    if use_importlib:
+    for ea in extra_args:
+        if ea not in args:
+            args.append(ea)
+    if use_importlib and "--import-mode=importlib" not in args:
         args.append("--import-mode=importlib")
-    args = args + resolved_paths
+    args = args + combined_targets
     rc = int(pytest_mod.main(args, plugins=[plugin]))
     passed = plugin.passed
     failed = plugin.failed + plugin.errors + plugin.collect_errors
@@ -269,7 +282,59 @@ def _safe_module_stem(path):
     return "".join(chars) or "mod"
 
 
-def _run_with_unittest(resolved_paths, abs_root, current_ep):
+def _module_name_for_path(path, abs_root):
+    try:
+        rel = os.path.relpath(os.path.abspath(path), abs_root).replace("\\\\", "/")
+    except ValueError:
+        return None
+    if rel.startswith(".."):
+        return None
+    if rel.startswith("src/"):
+        rel = rel[4:]
+    if not rel.endswith(".py"):
+        return None
+    stem = rel[:-3]
+    if stem.endswith("/__init__"):
+        stem = stem[:-9]
+    parts = [p for p in stem.split("/") if p]
+    if not parts:
+        return None
+    for part in parts:
+        if not part.isidentifier():
+            return None
+    return ".".join(parts)
+
+
+def _load_doctest_suites(suite, resolved_doctest_paths, abs_root):
+    for idx, dpath in enumerate(resolved_doctest_paths):
+        if not os.path.isfile(dpath):
+            continue
+        mod = None
+        mod_name = _module_name_for_path(dpath, abs_root)
+        if mod_name:
+            try:
+                mod = importlib.import_module(mod_name)
+            except Exception:
+                mod = None
+        if mod is None:
+            fallback_name = f"_reharn_dt_{idx}_{_safe_module_stem(dpath)}"
+            spec = importlib.util.spec_from_file_location(fallback_name, dpath)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[fallback_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(fallback_name, None)
+                    mod = None
+        if mod is not None:
+            try:
+                suite.addTests(doctest.DocTestSuite(mod))
+            except ValueError:
+                pass
+
+
+def _run_with_unittest(resolved_paths, resolved_doctest_paths, extra_args, abs_root, current_ep):
     class _ReharnResult(unittest.TestResult):
         def startTest(self, test):
             current_ep[0] = test.id()
@@ -322,6 +387,8 @@ def _run_with_unittest(resolved_paths, abs_root, current_ep):
             sys.stderr.write(f"ERROR: failed to load {path}\\n{traceback.format_exc()}\\n")
             if "collection_error" not in cats:
                 cats.append("collection_error")
+    if "--doctest-modules" in extra_args and resolved_doctest_paths:
+        _load_doctest_suites(suite, resolved_doctest_paths, abs_root)
     runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=_ReharnResult)
     result = runner.run(suite)
     has_failed_test = False
@@ -373,9 +440,8 @@ def _run_with_unittest(resolved_paths, abs_root, current_ep):
     return rc, passed, failed, cats, origin
 
 
-def _main():
+def _child_main():
     payload = {
-        "nonce": "",
         "exit_code": 1,
         "cases_passed": 0,
         "cases_failed": 0,
@@ -394,79 +460,92 @@ def _main():
     trace_lock = threading.Lock()
     orig_patch = None
     orig_obj = None
+    pipe_fd = None
     exit_code = 1
     try:
         cfg = json.loads(sys.stdin.read())
-        nonce = cfg.get("probe_nonce", "")
-        payload["nonce"] = nonce
+        pipe_fd = int(cfg["pipe_fd"])
         test_runner = cfg.get("test_runner", "auto")
-        if not isinstance(test_runner, str) or test_runner not in ("auto", "pytest", "unittest"):
-            sys.stderr.write(f"invalid test_runner: {test_runner!r}\\n")
-            rc, passed, failed, cats, origin = (
-                2,
-                0,
-                0,
-                ["invalid_test_runner"],
-                "environment_error",
-            )
-        else:
-            abs_root = os.path.abspath(cfg["repo_root"])
-            _setup_sys_path(abs_root)
-            cut_modules = tuple(cfg.get("cut_modules", ()))
-            spot_index = _build_spot_index(cfg.get("spots", ()), abs_root)
-            orig_patch, orig_obj = _install_mock_guard(cut_modules, mock_flag)
-            resolved_paths = []
-            for tp in cfg.get("test_paths", ()):
-                if os.path.isabs(tp):
-                    resolved_paths.append(tp)
-                else:
-                    resolved_paths.append(os.path.join(abs_root, tp))
-            if not resolved_paths:
-                rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
+        abs_root = os.path.abspath(cfg["repo_root"])
+        _setup_sys_path(abs_root)
+        cut_modules = tuple(cfg.get("cut_modules", ()))
+        spot_index = _build_spot_index(cfg.get("spots", ()), abs_root)
+        orig_patch, orig_obj = _install_mock_guard(cut_modules, mock_flag)
+        resolved_test_paths = []
+        for tp in cfg.get("test_paths", ()):
+            if os.path.isabs(tp):
+                resolved_test_paths.append(tp)
             else:
-                use_importlib = _has_duplicate_basenames(resolved_paths)
-                if use_importlib:
-                    _append_test_dirs(resolved_paths, abs_root)
-                _pytest_mod = None
-                if test_runner in ("auto", "pytest"):
-                    try:
-                        import pytest as _pytest_mod
-                    except ImportError:
-                        _pytest_mod = None
-                if test_runner == "pytest" and _pytest_mod is None:
-                    sys.stderr.write("pytest is not installed in target environment\\n")
-                    rc, passed, failed, cats, origin = (
-                        2,
-                        0,
-                        0,
-                        ["pytest_unavailable"],
-                        "environment_error",
-                    )
-                else:
-                    tracer = _make_tracer(
-                        spot_index,
-                        abs_root,
-                        current_ep,
-                        hit_spots,
-                        hit_seen,
-                        chain_map,
-                        chain_order,
-                        trace_lock,
-                    )
-                    sys.settrace(tracer)
-                    threading.settrace(tracer)
-                    try:
-                        if test_runner == "unittest" or _pytest_mod is None:
-                            rc, passed, failed, cats, origin = _run_with_unittest(
-                                resolved_paths, abs_root, current_ep
-                            )
-                        else:
-                            rc, passed, failed, cats, origin = _run_with_pytest(
-                                _pytest_mod, resolved_paths, current_ep, use_importlib
-                            )
-                    finally:
-                        threading.settrace(None)
-                        sys.settrace(None)
+                resolved_test_paths.append(os.path.join(abs_root, tp))
+        resolved_doctest_paths = []
+        for dp in cfg.get("doctest_paths", ()):
+            if os.path.isabs(dp):
+                resolved_doctest_paths.append(dp)
+            else:
+                resolved_doctest_paths.append(os.path.join(abs_root, dp))
+        extra_args = [
+            a for a in cfg.get("extra_args", ()) if isinstance(a, str) and a
+        ]
+        combined_targets = []
+        seen_targets = set()
+        for path in resolved_test_paths + resolved_doctest_paths:
+            if path not in seen_targets:
+                seen_targets.add(path)
+                combined_targets.append(path)
+        if not combined_targets:
+            rc, passed, failed, cats, origin = 0, 0, 0, [], "none"
+        else:
+            use_importlib = _has_duplicate_basenames(resolved_test_paths)
+            if use_importlib:
+                _append_test_dirs(resolved_test_paths, abs_root)
+            _pytest_mod = None
+            if test_runner in ("auto", "pytest"):
+                try:
+                    import pytest as _pytest_mod
+                except ImportError:
+                    _pytest_mod = None
+            if test_runner == "pytest" and _pytest_mod is None:
+                sys.stderr.write("pytest is not installed in target environment\\n")
+                rc, passed, failed, cats, origin = (
+                    2,
+                    0,
+                    0,
+                    ["pytest_unavailable"],
+                    "environment_error",
+                )
+            else:
+                tracer = _make_tracer(
+                    spot_index,
+                    abs_root,
+                    current_ep,
+                    hit_spots,
+                    hit_seen,
+                    chain_map,
+                    chain_order,
+                    trace_lock,
+                )
+                sys.settrace(tracer)
+                threading.settrace(tracer)
+                try:
+                    if test_runner == "unittest" or _pytest_mod is None:
+                        rc, passed, failed, cats, origin = _run_with_unittest(
+                            resolved_test_paths,
+                            resolved_doctest_paths,
+                            extra_args,
+                            abs_root,
+                            current_ep,
+                        )
+                    else:
+                        rc, passed, failed, cats, origin = _run_with_pytest(
+                            _pytest_mod,
+                            combined_targets,
+                            extra_args,
+                            current_ep,
+                            use_importlib,
+                        )
+                finally:
+                    threading.settrace(None)
+                    sys.settrace(None)
         exit_code = rc
         payload["exit_code"] = rc
         payload["cases_passed"] = passed
@@ -493,6 +572,267 @@ def _main():
         payload["chains"] = chains
         payload["hit_spots"] = hit_spots
         payload["internal_mock"] = mock_flag[0]
+        if pipe_fd is not None:
+            try:
+                _write_framed(pipe_fd, payload)
+            except OSError:
+                exit_code = 1
+            finally:
+                try:
+                    os.close(pipe_fd)
+                except OSError:
+                    pass
+    sys.exit(exit_code)
+
+
+_child_main()
+"""
+
+_ZONE_SUPERVISOR_SCRIPT = """
+import json
+import os
+import struct
+import subprocess
+import sys
+import threading
+
+_MAX_FRAME_BYTES = 4 * 1024 * 1024
+_MAX_READ_BYTES = _MAX_FRAME_BYTES + 5
+_VALID_ORIGINS = frozenset(
+    {"none", "unit_under_test", "blind_test_bug", "environment_error"}
+)
+
+
+def _harden_process():
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _write_fd3(payload):
+    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    sent = 0
+    while sent < len(raw):
+        written = os.write(3, raw[sent:])
+        if written <= 0:
+            break
+        sent += written
+
+
+def _open_internal_pipe():
+    temps = []
+    r_fd, w_fd = os.pipe()
+    while r_fd == 3 or w_fd == 3:
+        temps.append((r_fd, w_fd))
+        r_fd, w_fd = os.pipe()
+    for tr, tw in temps:
+        os.close(tr)
+        os.close(tw)
+    return r_fd, w_fd
+
+
+def _feed_stdin(stream, data):
+    try:
+        stream.write(data)
+        stream.flush()
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _read_child_frame(r_fd, proc):
+    buf = bytearray()
+    oversized = False
+    header_checked = False
+    try:
+        while len(buf) < _MAX_READ_BYTES:
+            to_read = min(65536, _MAX_READ_BYTES - len(buf))
+            chunk = os.read(r_fd, to_read)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if not header_checked and len(buf) >= 4:
+                header_checked = True
+                declared_len = struct.unpack(">I", bytes(buf[:4]))[0]
+                if declared_len > _MAX_FRAME_BYTES:
+                    oversized = True
+                    break
+            if len(buf) > _MAX_FRAME_BYTES + 4:
+                oversized = True
+                break
+    finally:
+        os.close(r_fd)
+    if oversized:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+        return None, None, "oversized_child_trace"
+    child_rc = proc.wait()
+    return bytes(buf), child_rc, None
+
+
+def _parse_child_frame(raw_buf):
+    if len(raw_buf) == 0:
+        return None, "missing_child_trace"
+    if len(raw_buf) < 4:
+        return None, "malformed_child_trace"
+    frame_len = struct.unpack(">I", raw_buf[:4])[0]
+    if frame_len == 0:
+        return None, "missing_child_trace"
+    if frame_len > _MAX_FRAME_BYTES:
+        return None, "oversized_child_trace"
+    if len(raw_buf) < 4 + frame_len:
+        return None, "truncated_child_trace"
+    if len(raw_buf) > 4 + frame_len:
+        return None, "multiple_child_frames"
+    try:
+        data = json.loads(raw_buf[4:].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "malformed_child_trace"
+    if not isinstance(data, dict):
+        return None, "malformed_child_trace"
+    return data, None
+
+
+def _is_non_bool_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_child_trace(data, child_rc):
+    ec = data.get("exit_code")
+    passed = data.get("cases_passed")
+    failed = data.get("cases_failed")
+    origin = data.get("fault_origin")
+    chains = data.get("chains")
+    hit_spots = data.get("hit_spots")
+    cats = data.get("failure_categories")
+    internal_mock = data.get("internal_mock")
+    if not _is_non_bool_int(ec):
+        return "malformed_child_trace"
+    if not _is_non_bool_int(passed) or passed < 0:
+        return "malformed_child_trace"
+    if not _is_non_bool_int(failed) or failed < 0:
+        return "malformed_child_trace"
+    if not isinstance(origin, str) or origin not in _VALID_ORIGINS:
+        return "malformed_child_trace"
+    if not isinstance(chains, list) or not isinstance(hit_spots, list) or not isinstance(cats, list):
+        return "malformed_child_trace"
+    if not isinstance(internal_mock, bool):
+        return "malformed_child_trace"
+    if child_rc != ec:
+        return "child_exit_code_mismatch"
+    if child_rc == 0 and (failed > 0 or origin != "none"):
+        return "child_trace_inconsistent"
+    if child_rc != 0 and origin == "none":
+        return "child_trace_inconsistent"
+    return None
+
+
+def _make_error_payload(nonce, exit_code, category):
+    return {
+        "nonce": nonce,
+        "exit_code": exit_code,
+        "cases_passed": 0,
+        "cases_failed": 0,
+        "failure_categories": [category],
+        "fault_origin": "environment_error",
+        "chains": [],
+        "hit_spots": [],
+        "internal_mock": False,
+    }
+
+
+def _supervisor_main():
+    _harden_process()
+    nonce = ""
+    exit_code = 1
+    payload = _make_error_payload("", 1, "environment_error")
+    try:
+        cfg = json.loads(sys.stdin.read())
+        nonce = cfg.get("probe_nonce", "")
+        payload = _make_error_payload(nonce, 1, "environment_error")
+        test_runner = cfg.get("test_runner", "auto")
+        if not isinstance(test_runner, str) or test_runner not in ("auto", "pytest", "unittest"):
+            sys.stderr.write(f"invalid test_runner: {test_runner!r}\\n")
+            exit_code = 2
+            payload = _make_error_payload(nonce, 2, "invalid_test_runner")
+        else:
+            r_fd, w_fd = _open_internal_pipe()
+            child_cfg = {
+                "repo_root": cfg["repo_root"],
+                "test_paths": cfg.get("test_paths", []),
+                "doctest_paths": cfg.get("doctest_paths", []),
+                "extra_args": cfg.get("extra_args", []),
+                "test_runner": test_runner,
+                "spots": cfg.get("spots", []),
+                "cut_modules": cfg.get("cut_modules", []),
+                "pipe_fd": w_fd,
+            }
+            child_stdin = json.dumps(child_cfg, sort_keys=True).encode("utf-8")
+            child_env = {}
+            for k, v in os.environ.items():
+                if nonce and (nonce in v or nonce in k):
+                    continue
+                if k in ("PROBE_NONCE", "REHARN_PROBE_NONCE"):
+                    continue
+                child_env[k] = v
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", _CHILD_SCRIPT],
+                    stdin=subprocess.PIPE,
+                    env=child_env,
+                    close_fds=True,
+                    pass_fds=(w_fd,),
+                )
+            except Exception:
+                os.close(r_fd)
+                os.close(w_fd)
+                raise
+            os.close(w_fd)
+            writer = threading.Thread(
+                target=_feed_stdin, args=(proc.stdin, child_stdin), daemon=True
+            )
+            writer.start()
+            raw_buf, child_rc, read_err = _read_child_frame(r_fd, proc)
+            writer.join(timeout=2.0)
+            if read_err is not None:
+                exit_code = 1
+                payload = _make_error_payload(nonce, 1, read_err)
+            else:
+                data, parse_err = _parse_child_frame(raw_buf)
+                if parse_err is not None:
+                    exit_code = 1
+                    payload = _make_error_payload(nonce, 1, parse_err)
+                else:
+                    val_err = _validate_child_trace(data, child_rc)
+                    if val_err is not None:
+                        exit_code = 1
+                        payload = _make_error_payload(nonce, 1, val_err)
+                    else:
+                        exit_code = data["exit_code"]
+                        payload = {
+                            "nonce": nonce,
+                            "exit_code": data["exit_code"],
+                            "cases_passed": data["cases_passed"],
+                            "cases_failed": data["cases_failed"],
+                            "failure_categories": data["failure_categories"],
+                            "fault_origin": data["fault_origin"],
+                            "chains": data["chains"],
+                            "hit_spots": data["hit_spots"],
+                            "internal_mock": data["internal_mock"],
+                        }
+    except Exception:
+        exit_code = 1
+        payload = _make_error_payload(nonce, 1, "environment_error")
+    finally:
         try:
             _write_fd3(payload)
         except OSError:
@@ -500,111 +840,7 @@ def _main():
     sys.exit(exit_code)
 
 
-_main()
-"""
-
-_SURFACE_TEST_STEP_SCRIPT = """
-import os
-import sys
-import unittest
-
-target_root = os.path.abspath(sys.argv[1])
-tests_dir = sys.argv[2]
-if target_root not in sys.path:
-    sys.path.insert(0, target_root)
-src_dir = os.path.join(target_root, "src")
-if os.path.isdir(src_dir):
-    if src_dir in sys.path:
-        sys.path.remove(src_dir)
-    sys.path.insert(0, src_dir)
-try:
-    import pytest as _pytest_mod
-except ImportError:
-    _pytest_mod = None
-if _pytest_mod is not None:
-    sys.exit(int(_pytest_mod.main(["-q", "-p", "no:cacheprovider", tests_dir])))
-if not os.path.isdir(tests_dir):
-    sys.stderr.write(f"surface tests directory not found: {tests_dir}\\n")
-    sys.exit(1)
-try:
-    suite = unittest.defaultTestLoader.discover(start_dir=tests_dir)
-except Exception as exc:
-    sys.stderr.write(f"surface test discovery failed: {exc}\\n")
-    sys.exit(1)
-result = unittest.TextTestRunner(verbosity=1).run(suite)
-if result.testsRun == 0:
-    sys.stderr.write(f"no surface tests discovered in: {tests_dir}\\n")
-    sys.exit(1)
-if result.wasSuccessful() and result.testsRun > 0 and not result.errors and not result.failures:
-    sys.exit(0)
-sys.exit(1)
-"""
-
-_WHEEL_SMOKE_STEP_SCRIPT = """
-import importlib
-import os
-import sys
-import tempfile
-import zipfile
-
-wheel_dir = sys.argv[1]
-if not os.path.isdir(wheel_dir):
-    sys.stderr.write(f"wheelhouse directory not found: {wheel_dir}\\n")
-    sys.exit(1)
-wheels = []
-for name in os.listdir(wheel_dir):
-    full = os.path.join(wheel_dir, name)
-    if name.endswith(".whl") and os.path.isfile(full):
-        wheels.append(full)
-if not wheels:
-    sys.stderr.write(f"no wheel artifacts found in: {wheel_dir}\\n")
-    sys.exit(1)
-wheel_path = max(wheels, key=os.path.getmtime)
-with tempfile.TemporaryDirectory() as tmp_dir:
-    dest_root = os.path.realpath(tmp_dir)
-    with zipfile.ZipFile(wheel_path, "r") as zf:
-        for info in zf.infolist():
-            entry_name = info.filename
-            norm_parts = entry_name.replace("\\\\", "/").split("/")
-            if entry_name.startswith(("/", "\\\\")) or ".." in norm_parts:
-                sys.stderr.write(f"unsafe wheel entry: {entry_name}\\n")
-                sys.exit(1)
-            target_path = os.path.realpath(os.path.join(dest_root, entry_name))
-            if target_path != dest_root and not target_path.startswith(dest_root + os.sep):
-                sys.stderr.write(f"wheel path traversal: {entry_name}\\n")
-                sys.exit(1)
-        zf.extractall(dest_root)
-    modules = []
-    for entry in sorted(os.listdir(dest_root)):
-        if entry.endswith(".dist-info"):
-            tl_path = os.path.join(dest_root, entry, "top_level.txt")
-            if os.path.isfile(tl_path):
-                with open(tl_path, "r", encoding="utf-8") as fh:
-                    for line in fh:
-                        mod = line.strip().replace("/", ".").replace("\\\\", ".")
-                        if mod and not mod.startswith("#") and mod not in modules:
-                            modules.append(mod)
-    if not modules:
-        for entry in sorted(os.listdir(dest_root)):
-            if entry.endswith((".dist-info", ".data")) or entry == "__pycache__":
-                continue
-            full = os.path.join(dest_root, entry)
-            if os.path.isdir(full) and os.path.isfile(os.path.join(full, "__init__.py")):
-                modules.append(entry)
-            elif os.path.isfile(full) and entry.endswith(".py"):
-                modules.append(entry[:-3])
-    if not modules:
-        sys.stderr.write(f"no importable modules found in wheel: {wheel_path}\\n")
-        sys.exit(1)
-    sys.path.insert(0, dest_root)
-    importlib.invalidate_caches()
-    for mod in modules:
-        try:
-            importlib.import_module(mod)
-        except Exception as exc:
-            sys.stderr.write(f"smoke import failed for {mod}: {exc}\\n")
-            sys.exit(1)
-sys.exit(0)
+_supervisor_main()
 """
 
 
@@ -623,7 +859,7 @@ def _is_test_filename(name: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
-def discover_legacy_tests(repo_files: tuple[str, ...]) -> tuple[str, ...]:
+def _collect_test_paths(repo_files: tuple[str, ...]) -> tuple[str, ...]:
     matched: set[str] = set()
     for path in repo_files:
         parts = path.replace("\\", "/").split("/")
@@ -632,6 +868,188 @@ def discover_legacy_tests(repo_files: tuple[str, ...]) -> tuple[str, ...]:
         if _is_test_filename(parts[-1]):
             matched.add(path)
     return tuple(sorted(matched))
+
+
+def _is_pytest_config_path(path: str) -> bool:
+    parts = path.replace("\\", "/").split("/")
+    if _has_excluded_dir(parts):
+        return False
+    return parts[-1] in _PYTEST_CONFIG_NAMES
+
+
+def _collect_config_files(
+    repo_files: tuple[str, ...],
+    config_texts: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    matched: set[str] = set()
+    for path in repo_files:
+        if _is_pytest_config_path(path):
+            matched.add(path)
+    for cfg_path, _cfg_text in config_texts:
+        if _is_pytest_config_path(cfg_path):
+            matched.add(cfg_path)
+    return tuple(sorted(matched))
+
+
+def _tokens_have_doctest(raw_value: object) -> bool:
+    if isinstance(raw_value, str):
+        return "--doctest-modules" in raw_value.split()
+    if isinstance(raw_value, list):
+        for item in raw_value:
+            if isinstance(item, str) and "--doctest-modules" in item.split():
+                return True
+    return False
+
+
+def _pyproject_has_doctest(cfg_text: str) -> bool:
+    try:
+        data = tomllib.loads(cfg_text)
+    except tomllib.TOMLDecodeError:
+        return False
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return False
+    pytest_cfg = tool.get("pytest")
+    if not isinstance(pytest_cfg, dict):
+        return False
+    ini_opts = pytest_cfg.get("ini_options")
+    if not isinstance(ini_opts, dict):
+        return False
+    return _tokens_have_doctest(ini_opts.get("addopts"))
+
+
+def _ini_has_doctest(cfg_text: str, sections: tuple[str, ...]) -> bool:
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(cfg_text)
+    except configparser.Error:
+        return False
+    for section in sections:
+        if parser.has_option(section, "addopts"):
+            if _tokens_have_doctest(parser.get(section, "addopts")):
+                return True
+    return False
+
+
+def _config_has_doctest(cfg_path: str, cfg_text: str) -> bool:
+    parts = cfg_path.replace("\\", "/").split("/")
+    if _has_excluded_dir(parts):
+        return False
+    name = parts[-1]
+    if name == "pyproject.toml":
+        return _pyproject_has_doctest(cfg_text)
+    if name == "pytest.ini":
+        return _ini_has_doctest(cfg_text, ("pytest",))
+    if name in ("setup.cfg", "tox.ini"):
+        return _ini_has_doctest(cfg_text, ("tool:pytest", "pytest"))
+    return False
+
+
+def _has_doctest_modules(config_texts: tuple[tuple[str, str], ...]) -> bool:
+    for cfg_path, cfg_text in config_texts:
+        if _config_has_doctest(cfg_path, cfg_text):
+            return True
+    return False
+
+
+def _is_doctest_candidate(path: str, test_set: set[str]) -> bool:
+    if path in test_set:
+        return False
+    parts = path.replace("\\", "/").split("/")
+    if _has_excluded_dir(parts):
+        return False
+    name = parts[-1]
+    if not name.endswith(".py") or name in _DOCTEST_EXCLUDED_NAMES:
+        return False
+    return True
+
+
+def _collect_doctest_paths(
+    repo_files: tuple[str, ...],
+    test_paths: tuple[str, ...],
+) -> tuple[str, ...]:
+    test_set = set(test_paths)
+    matched: set[str] = set()
+    for path in repo_files:
+        if _is_doctest_candidate(path, test_set):
+            matched.add(path)
+    return tuple(sorted(matched))
+
+
+def discover_test_plan(
+    repo_files: tuple[str, ...],
+    config_texts: tuple[tuple[str, str], ...] = (),
+) -> TestDiscoveryPlan:
+    test_paths = _collect_test_paths(repo_files)
+    config_files = _collect_config_files(repo_files, config_texts)
+    if _has_doctest_modules(config_texts):
+        extra_args: tuple[str, ...] = ("--doctest-modules",)
+        doctest_paths = _collect_doctest_paths(repo_files, test_paths)
+    else:
+        extra_args = ()
+        doctest_paths = ()
+    return TestDiscoveryPlan(
+        test_paths=test_paths,
+        doctest_paths=doctest_paths,
+        runner_hint="auto",
+        config_files=config_files,
+        extra_args=extra_args,
+    )
+
+
+def _validate_work_dir(work_dir: str) -> str:
+    if not work_dir or not work_dir.strip() or "\x00" in work_dir:
+        raise ValueError("work_dir must be a non-empty path without NUL")
+    norm = work_dir.replace("\\", "/")
+    stripped = norm.rstrip("/")
+    if not stripped:
+        return "/"
+    return stripped
+
+
+def _is_unit_id_char(ch: str) -> bool:
+    if "a" <= ch <= "z" or "A" <= ch <= "Z" or "0" <= ch <= "9":
+        return True
+    return ch in "_.-"
+
+
+def _has_invalid_unit_chars(unit_id: str) -> bool:
+    for ch in unit_id:
+        if not _is_unit_id_char(ch):
+            return True
+    return False
+
+
+def _validate_unit_id(unit_id: str) -> str:
+    if not unit_id or unit_id == "." or ".." in unit_id:
+        raise ValueError(f"invalid unit_id: {unit_id!r}")
+    if _has_invalid_unit_chars(unit_id):
+        raise ValueError(f"invalid unit_id: {unit_id!r}")
+    return unit_id
+
+
+def _validate_test_basename(base: str, test_file: str) -> str:
+    if not base or base in (".", "..") or not base.endswith(".py"):
+        raise ValueError(f"invalid test_file basename: {test_file!r}")
+    return base
+
+
+def _extract_safe_test_basename(test_file: str) -> str:
+    if not test_file or not test_file.strip() or "\x00" in test_file:
+        raise ValueError("test_file must be a non-empty path without NUL")
+    parts = test_file.replace("\\", "/").split("/")
+    if ".." in parts:
+        raise ValueError(f"path traversal in test_file: {test_file!r}")
+    return _validate_test_basename(parts[-1], test_file)
+
+
+def stage_blind_test_path(work_dir: str, unit_id: str, test_file: str) -> str:
+    clean_work = _validate_work_dir(work_dir)
+    clean_unit = _validate_unit_id(unit_id)
+    base = _extract_safe_test_basename(test_file)
+    if clean_work == "/":
+        return f"/.reharn_blind/{clean_unit}/{base}"
+    return f"{clean_work}/.reharn_blind/{clean_unit}/{base}"
 
 
 def _select_python_bin(target_venv: str | None) -> str:
@@ -646,9 +1064,14 @@ def _resolve_nonce(probe_nonce: str) -> str:
     return probe_nonce
 
 
-def build_zone_pytest_invocation(
+def _render_supervisor_script() -> str:
+    child_lit = json.dumps(_ZONE_CHILD_SCRIPT)
+    return f"_CHILD_SCRIPT = {child_lit}\n{_ZONE_SUPERVISOR_SCRIPT}"
+
+
+def build_zone_probe_invocation(
     repo_root: str,
-    test_paths: tuple[str, ...],
+    test_plan: TestDiscoveryPlan,
     spot_table: SpotTable,
     cut_modules: tuple[str, ...],
     probe_nonce: str,
@@ -659,13 +1082,16 @@ def build_zone_pytest_invocation(
     spots = [[sid, fpath, line, sym] for sid, fpath, line, sym in spot_table.spots]
     payload = {
         "repo_root": repo_root,
-        "test_paths": list(test_paths),
+        "test_paths": list(test_plan.test_paths),
+        "doctest_paths": list(test_plan.doctest_paths),
+        "extra_args": list(test_plan.extra_args),
+        "test_runner": test_plan.runner_hint,
         "spots": spots,
         "cut_modules": list(cut_modules),
         "probe_nonce": nonce,
     }
     stdin_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
-    argv = (python_bin, "-I", "-B", "-c", _ZONE_RUNNER_SCRIPT)
+    argv = (python_bin, "-I", "-B", "-c", _render_supervisor_script())
     return (argv, stdin_bytes)
 
 
@@ -795,42 +1221,3 @@ def parse_verified_fd_trace(
     if verified_nonce is None:
         return _env_error_trace(expected_nonce, exit_code, "nonce_mismatch")
     return _build_verified_trace(verified_nonce, data, exit_code)
-
-
-def _resolve_wheel_out(target_root: str, wheelhouse_dir: str | None) -> str:
-    if wheelhouse_dir is not None and wheelhouse_dir.strip():
-        return wheelhouse_dir.strip()
-    return ".reharn_wheels"
-
-
-def _build_wheel_step(
-    python_bin: str,
-    target_root: str,
-    wheelhouse_dir: str | None,
-) -> tuple[str, ...]:
-    wheel_out = _resolve_wheel_out(target_root, wheelhouse_dir)
-    if wheelhouse_dir is not None and wheelhouse_dir.strip():
-        return (
-            python_bin, "-m", "pip", "wheel", "--no-deps",
-            "--no-build-isolation", "--no-index", "--find-links", wheel_out,
-            "--wheel-dir", wheel_out, target_root,
-        )
-    return (
-        python_bin, "-m", "pip", "wheel", "--no-deps",
-        "--no-build-isolation", "--wheel-dir", wheel_out, target_root,
-    )
-
-
-def build_publish_gate_steps(
-    target_root: str,
-    surface_tests_dir: str,
-    wheelhouse_dir: str | None,
-    target_venv: str | None,
-    target_policy: TargetPolicy,
-) -> tuple[tuple[str, ...], ...]:
-    python_bin = _select_python_bin(target_venv)
-    wheel_out = _resolve_wheel_out(target_root, wheelhouse_dir)
-    surface_cmd = (python_bin, "-c", _SURFACE_TEST_STEP_SCRIPT, target_root, surface_tests_dir)
-    wheel_cmd = _build_wheel_step(python_bin, target_root, wheelhouse_dir)
-    smoke_cmd = (python_bin, "-I", "-c", _WHEEL_SMOKE_STEP_SCRIPT, wheel_out, target_policy.lang)
-    return (surface_cmd, wheel_cmd, smoke_cmd)

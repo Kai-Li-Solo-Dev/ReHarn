@@ -1,6 +1,5 @@
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_static.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_static.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_static.py	2026-12-27 11:51:42.000000000 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_static.py	2026-12-28 03:39:04.944948962 +0800
+--- a/reharn/adapters/lang/python/py_static.py
++++ b/reharn/adapters/lang/python/py_static.py
 @@ -40,16 +40,42 @@
  )
  _ENV_FUNC_NAMES: frozenset[str] = frozenset({"getenv", "getenvb"})
@@ -543,9 +542,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
  
  
  def validate_blind_test_ast(
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_zone_probe.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_zone_probe.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/lang/python/py_zone_probe.py	2026-12-27 21:56:37.373897495 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/lang/python/py_zone_probe.py	2026-12-28 03:39:04.950711200 +0800
+--- a/reharn/adapters/lang/python/py_zone_probe.py
++++ b/reharn/adapters/lang/python/py_zone_probe.py
 @@ -12,7 +12,19 @@
  )
  
@@ -710,9 +708,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
                  sys.settrace(None)
          exit_code = rc
          payload["exit_code"] = rc
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/sandbox/room_driver.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/sandbox/room_driver.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/adapters/sandbox/room_driver.py	2026-12-27 11:54:00.000000000 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/adapters/sandbox/room_driver.py	2026-12-28 03:39:04.953401586 +0800
+--- a/reharn/adapters/sandbox/room_driver.py
++++ b/reharn/adapters/sandbox/room_driver.py
 @@ -4,6 +4,7 @@
  import shutil
  import signal
@@ -889,9 +886,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
  
  
  def _missing_driver_envelope(driver_name: str, binary: str) -> FactEnvelope:
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_core.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_core.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_core.py	2026-12-27 11:46:40.000000000 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_core.py	2026-12-28 03:39:04.955497170 +0800
+--- a/reharn/core/map_core.py
++++ b/reharn/core/map_core.py
 @@ -23,8 +23,10 @@
  
  _TOML_BLOCK_RE = re.compile(r"```toml\s*\n(.*?)```", re.DOTALL)
@@ -976,9 +972,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
      return tuple(symbols)
  
  
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_to_env_core.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_to_env_core.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/core/map_to_env_core.py	2026-12-27 11:45:58.000000000 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/core/map_to_env_core.py	2026-12-28 03:39:04.957770152 +0800
+--- a/reharn/core/map_to_env_core.py
++++ b/reharn/core/map_to_env_core.py
 @@ -1,5 +1,6 @@
  from __future__ import annotations
  
@@ -1107,9 +1102,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
          removed_cli_scripts=removed_cli,
          removed_env_keys=removed_env,
      )
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/host_ops.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/host_ops.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/host_ops.py	2026-12-28 01:13:13.084128937 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/host_ops.py	2026-12-28 03:39:04.960216821 +0800
+--- a/reharn/units/host_ops.py
++++ b/reharn/units/host_ops.py
 @@ -2,7 +2,6 @@
  
  import json
@@ -1270,9 +1264,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
          return True
      if role in _DECISIONS_DENIED_ROLES and _base_has_token(key, path, "decisions.json"):
          return True
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/local_gates.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/local_gates.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/local_gates.py	2026-12-28 01:13:13.083128950 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/local_gates.py	2026-12-28 03:39:04.962407194 +0800
+--- a/reharn/units/local_gates.py
++++ b/reharn/units/local_gates.py
 @@ -1,5 +1,6 @@
  from __future__ import annotations
  
@@ -1787,9 +1780,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
      return _seal_and_format("export-patch", "local_gates.export_patch", details, (), findings, as_json)
  
  
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/model_gateway.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/model_gateway.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/model_gateway.py	2026-12-27 21:35:11.374166497 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/model_gateway.py	2026-12-28 03:39:04.966377774 +0800
+--- a/reharn/units/model_gateway.py
++++ b/reharn/units/model_gateway.py
 @@ -2,6 +2,7 @@
  
  import json
@@ -1892,9 +1884,8 @@ diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn
  def _resolve_fn_description(fn_name: str) -> str:
      try:
          return get_fn_spec(fn_name).description
-diff -ruN '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/repo_io.py /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/repo_io.py
---- /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/_legacy_base/reharn/units/repo_io.py	2026-12-27 21:37:12.374667636 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/reharn_self_043/target_reharn/reharn/units/repo_io.py	2026-12-28 03:39:04.968070243 +0800
+--- a/reharn/units/repo_io.py
++++ b/reharn/units/repo_io.py
 @@ -2,11 +2,14 @@
  
  import difflib

@@ -39,12 +39,18 @@ from reharn.core.ir_core import (
     SurfaceEntry,
     SystemFnResult,
     TargetPolicy,
+    TestDiscoveryPlan,
     UncheckedItem,
     UnitContract,
     UnitDiagnosisPackage,
     UnitSlice,
 )
-from reharn.core.ports_core import LanguageAdapter, SandboxDriver
+from reharn.core.ports_core import (
+    LanguageAdapter,
+    SandboxDriver,
+    TestSupply,
+    ToolchainSupply,
+)
 from reharn.units import repo_io, room_runner, trust_store_io
 
 
@@ -218,6 +224,38 @@ def _parse_baseline_inventory(baseline_json: str | None) -> PublicSurfaceInvento
     exports = tuple(str(x) for x in inv.get("exports", ()))
     env_keys = tuple(str(x) for x in inv.get("env_keys", ()))
     return PublicSurfaceInventory(exports, sigs, clis, env_keys)
+
+
+def _parse_baseline_test_count(baseline_json: str | None) -> int:
+    data = _parse_json_obj(baseline_json)
+    if data is None:
+        return 0
+    raw = data.get("baseline_test_count", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0
+    return raw
+
+
+def _collect_test_config_texts(files: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    names = ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
+    out: list[tuple[str, str]] = []
+    for rel_path, content in files:
+        base = rel_path.replace("\\", "/").rsplit("/", 1)[-1]
+        if base in names:
+            out.append((rel_path, content))
+    return tuple(out)
+
+
+def _merge_mounts(*groups: tuple[SupplyMount, ...]) -> tuple[SupplyMount, ...]:
+    seen: set[tuple[str, str, str, bool]] = set()
+    merged: list[SupplyMount] = []
+    for group in groups:
+        for mount in group:
+            key = (mount.kind, mount.source_path, mount.target_path, mount.read_only)
+            if key not in seen:
+                seen.add(key)
+                merged.append(mount)
+    return tuple(merged)
 
 
 def _replace_pair(pairs: tuple[tuple[str, str], ...], key: str, value: str) -> tuple[tuple[str, str], ...]:
@@ -682,29 +720,43 @@ def _gate_manifest_policy(ctx: _Kp4Ctx) -> tuple[FactEnvelope, SpotTable, LinkGr
 def _kp4_scratch_mounts(ctx: _Kp4Ctx) -> tuple[str, tuple[SupplyMount, ...]]:
     kp4_scratch = ctx.layout["repo_dir"] + "/kp4_scratch"
     repo_io.write_atomic_text(kp4_scratch + "/.ready", "")
-    target_ro = SupplyMount(kind="legacy_ro", source_path=ctx.target_root, target_path=ctx.target_root, read_only=True)
-    mounts = ctx.driver.resolve_runtime_mounts(ctx.target_root, ctx.config.target_venv, ctx.config.wheelhouse_dir) + (target_ro,)
-    return (kp4_scratch, mounts)
+    toolchain: ToolchainSupply = adapter_registry.get_toolchain_supply(ctx.policy.lang)
+    rt_mounts = ctx.driver.resolve_runtime_mounts(ctx.target_root, ctx.config.target_venv, ctx.config.wheelhouse_dir)
+    sup_mounts = toolchain.resolve_supply_mounts(ctx.target_root, ctx.config.target_venv, ctx.config.wheelhouse_dir)
+    target_ro = (SupplyMount(kind="legacy_ro", source_path=ctx.target_root, target_path=ctx.target_root, read_only=True),)
+    return (kp4_scratch, _merge_mounts(rt_mounts, sup_mounts, target_ro))
+
+
+def _evaluate_zone_findings(
+    ctx: _Kp4Ctx, spot_table: SpotTable, lock: ChainLock, trace: ProbeTrace,
+) -> tuple[Finding, ...]:
+    findings = list(zone_chain_core.verify_zero_dark_and_mocks(lock, spot_table))
+    baseline_test_count = _parse_baseline_test_count(ctx.baseline_json)
+    findings.extend(zone_chain_core.verify_test_count_preserved(baseline_test_count, trace.cases_passed, ctx.target_root))
+    if trace.exit_code != 0 or trace.cases_failed > 0 or trace.fault_origin != "none":
+        findings.append(Finding("KP4_ZONE_TEST_FAILURE", "BLOCKING", "system", ctx.target_root, trace.fault_origin, ""))
+    return tuple(findings)
 
 
 def _gate_zone(ctx: _Kp4Ctx, spot_table: SpotTable) -> tuple[FactEnvelope, ChainLock, ProbeTrace | None]:
-    tests = ctx.adapter.discover_legacy_tests(tuple(p for p, _ in ctx.target_snap.files))
-    if not tests:
+    test_supply: TestSupply = adapter_registry.get_test_supply(ctx.policy.lang)
+    plan: TestDiscoveryPlan = test_supply.discover_test_plan(
+        tuple(p for p, _ in ctx.target_snap.files), _collect_test_config_texts(ctx.target_snap.files),
+    )
+    if not plan.test_paths and not plan.doctest_paths:
         return (_fail_envelope("zone", "KP4_NO_TESTS", ctx.target_root, "No zone tests discovered"), zone_chain_core.seal_chain_lock(spot_table, ()), None)
     nonce = secrets.token_hex(16)
     cut_mods = tuple(_module_from_file(u.file) for u in ctx.units)
-    argv, stdin_b = ctx.adapter.build_zone_pytest_invocation(ctx.target_root, tests, spot_table, cut_mods, nonce, ctx.config.target_venv)
+    argv, stdin_b = test_supply.build_zone_probe_invocation(ctx.target_root, plan, spot_table, cut_mods, nonce, ctx.config.target_venv)
     kp4_scratch, mounts = _kp4_scratch_mounts(ctx)
     manifest, mf = room_core.build_room_manifest("KP4", "overall_auditor", None, kp4_scratch, ctx.config, (), mounts, True)
     if manifest is None:
         return (ir_core.seal_envelope("zone", "system", ("zone_tests",), (), mf), zone_chain_core.seal_chain_lock(spot_table, ()), None)
     rc, _out, _err, fd_b = room_runner.run_room_probe(manifest, argv, stdin_b, ctx.config.http_timeout_sec)
-    trace = ctx.adapter.parse_fd_trace(fd_b, nonce, rc)
+    trace = test_supply.parse_fd_trace(fd_b, nonce, rc)
     lock = zone_chain_core.seal_chain_lock(spot_table, (trace,))
-    findings = list(zone_chain_core.verify_zero_dark_and_mocks(lock, spot_table))
-    if trace.exit_code != 0 or trace.cases_failed > 0 or trace.fault_origin != "none":
-        findings.append(Finding("KP4_ZONE_TEST_FAILURE", "BLOCKING", "system", ctx.target_root, trace.fault_origin, ""))
-    return (ir_core.seal_envelope("zone", "system", ("zone_tests", ctx.target_root), (), tuple(findings)), lock, trace)
+    findings = _evaluate_zone_findings(ctx, spot_table, lock, trace)
+    return (ir_core.seal_envelope("zone", "system", ("zone_tests", ctx.target_root), (), findings), lock, trace)
 
 
 def _gate_public_surface(ctx: _Kp4Ctx) -> tuple[FactEnvelope, PublicSurfaceDiff | None]:
@@ -728,14 +780,17 @@ def _gate_handoff(ctx: _Kp4Ctx, link_graph: LinkGraph) -> FactEnvelope:
     return ir_core.seal_envelope("handoff", "system", ("cross_unit_handoffs",), (), findings)
 
 
-def _gate_publish(ctx: _Kp4Ctx) -> tuple[FactEnvelope, PublishResult | None]:
-    tests_dir = "tests"
-    for path, _ in ctx.target_snap.files:
+def _select_publish_tests_dir(target_snap: RepoSnapshot) -> str:
+    for path, _ in target_snap.files:
         if path.startswith("surface_tests/"):
-            tests_dir = "surface_tests"
-            break
-    abs_tests_dir = ctx.target_root.rstrip("/") + "/" + tests_dir
-    steps = ctx.adapter.build_publish_steps(ctx.target_root, abs_tests_dir, ctx.config.wheelhouse_dir, ctx.config.target_venv, ctx.policy)
+            return "surface_tests"
+    return "tests"
+
+
+def _gate_publish(ctx: _Kp4Ctx) -> tuple[FactEnvelope, PublishResult | None]:
+    abs_tests_dir = ctx.target_root.rstrip("/") + "/" + _select_publish_tests_dir(ctx.target_snap)
+    toolchain: ToolchainSupply = adapter_registry.get_toolchain_supply(ctx.policy.lang)
+    steps = toolchain.build_publish_steps(ctx.target_root, abs_tests_dir, ctx.config.wheelhouse_dir, ctx.config.target_venv, ctx.policy)
     kp4_scratch, mounts = _kp4_scratch_mounts(ctx)
     manifest, mf = room_core.build_room_manifest("KP4", "overall_auditor", None, kp4_scratch, ctx.config, ("PATH",), mounts, False)
     if manifest is None:

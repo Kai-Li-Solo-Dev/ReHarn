@@ -8,18 +8,23 @@ import tempfile
 import threading
 import unittest
 
-from reharn.adapters.registry import get_language_adapter, get_sandbox_driver
+from reharn.adapters import registry as adapter_registry
 from reharn.core import role_contract_core
 from reharn.core.ir_core import (
     BlindTestSuite,
     ModelEndpoint,
     ProbeContext,
+    ProbeTrace,
     RoomManifest,
     SpotTable,
     SupplyMount,
+    SystemFnCall,
+    SystemFnResult,
     TargetPolicy,
+    TestDiscoveryPlan,
     UnitContract,
 )
+from reharn.core.ports_core import TestSupply, ToolchainSupply
 from reharn.units import room_runner
 
 
@@ -304,7 +309,7 @@ class TestRoomRunner(unittest.TestCase):
             self.assertIsNone(trace)
             self.assertEqual(final_text, "")
 
-    def test_code_builder_stages_source_and_hidden_test_uses_real_spot_table_and_hides_raw_summary(self) -> None:
+    def test_code_builder_wires_test_supply_and_toolchain_supply_and_hides_raw_summary(self) -> None:
         unit_file = "pkg/calc.py"
         candidate_source = "def add(a: int, b: int) -> int:\n    return a + b\n"
         test_source = (
@@ -322,9 +327,18 @@ class TestRoomRunner(unittest.TestCase):
                 _final_turn("builder finished"),
             ]
         )
-        base_adapter = get_language_adapter("python")
+        base_adapter = adapter_registry.get_language_adapter("python")
+        base_test_supply = adapter_registry.get_test_supply("python")
+        base_toolchain_supply = adapter_registry.get_toolchain_supply("python")
+
         recorded_parse_calls: list[tuple[tuple[tuple[str, str], ...], tuple[tuple[str, tuple[str, ...]], ...], TargetPolicy]] = []
+        recorded_test_supply_langs: list[str] = []
+        recorded_toolchain_langs: list[str] = []
+        recorded_stage_calls: list[tuple[str, str, str]] = []
+        recorded_probe_plans: list[TestDiscoveryPlan] = []
         recorded_spot_tables: list[SpotTable] = []
+        recorded_parse_fd_calls: list[int] = []
+        recorded_supply_mount_calls: list[tuple[str, str | None, str | None]] = []
 
         def _rec_parse_and_map(
             code_files: tuple[tuple[str, str], ...],
@@ -334,103 +348,149 @@ class TestRoomRunner(unittest.TestCase):
             recorded_parse_calls.append((code_files, meta_whitelists, policy))
             return base_adapter.parse_and_map(code_files, meta_whitelists, policy)
 
-        def _rec_build_invocation(
+        def _rec_stage_blind_test_path(work_dir: str, unit_id: str, test_file: str) -> str:
+            recorded_stage_calls.append((work_dir, unit_id, test_file))
+            return base_test_supply.stage_blind_test_path(work_dir, unit_id, test_file)
+
+        def _rec_build_zone_probe_invocation(
             repo_root: str,
-            test_paths: tuple[str, ...],
+            test_plan: TestDiscoveryPlan,
             spot_table: SpotTable,
             cut_modules: tuple[str, ...],
             probe_nonce: str,
             target_venv: str | None,
         ) -> tuple[tuple[str, ...], bytes]:
+            recorded_probe_plans.append(test_plan)
             recorded_spot_tables.append(spot_table)
-            return base_adapter.build_zone_pytest_invocation(
-                repo_root, test_paths, spot_table, cut_modules, probe_nonce, target_venv
+            return base_test_supply.build_zone_probe_invocation(
+                repo_root, test_plan, spot_table, cut_modules, probe_nonce, target_venv
             )
 
-        recording_adapter = replace(
-            base_adapter,
-            parse_and_map=_rec_parse_and_map,
-            build_zone_pytest_invocation=_rec_build_invocation,
+        def _rec_parse_fd_trace(fd_bytes: bytes, expected_nonce: str, exit_code: int) -> ProbeTrace:
+            recorded_parse_fd_calls.append(exit_code)
+            return base_test_supply.parse_fd_trace(fd_bytes, expected_nonce, exit_code)
+
+        def _rec_resolve_supply_mounts(
+            legacy_root: str, target_venv: str | None, wheelhouse_dir: str | None
+        ) -> tuple[SupplyMount, ...]:
+            recorded_supply_mount_calls.append((legacy_root, target_venv, wheelhouse_dir))
+            return base_toolchain_supply.resolve_supply_mounts(legacy_root, target_venv, wheelhouse_dir)
+
+        recording_adapter = replace(base_adapter, parse_and_map=_rec_parse_and_map)
+        recording_test_supply = replace(
+            base_test_supply,
+            stage_blind_test_path=_rec_stage_blind_test_path,
+            build_zone_probe_invocation=_rec_build_zone_probe_invocation,
+            parse_fd_trace=_rec_parse_fd_trace,
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            legacy_dir = os.path.join(tmp, "legacy")
-            overlay_dir = os.path.join(tmp, "overlay")
-            work_dir = os.path.join(tmp, "work")
-            os.makedirs(legacy_dir, exist_ok=True)
-            os.makedirs(overlay_dir, exist_ok=True)
-            os.makedirs(work_dir, exist_ok=True)
-            policy = _make_target_policy()
-            blind_suite = BlindTestSuite(
-                unit_id="u1",
-                slice_fp="slice_fp_1",
-                test_file="nested/tests/test_blind.py",
-                test_source=test_source,
-                test_fp="test_fp_1",
-            )
-            probe_ctx = ProbeContext(
-                unit_id="u1",
-                unit_file=unit_file,
-                unit_module="pkg.calc",
-                overlay_root=overlay_dir,
-                blind_suite=blind_suite,
-                ro_mounts=(),
-                allowed_env=(),
-                target_venv=None,
-                timeout_sec=15,
-            )
-            env, results, trace, raw_summary = room_runner.run_clean_room_session(
-                _make_builder_manifest(work_dir, "clean_dir", "online", None),
-                self._endpoint("code_builder"),
-                "family_b",
-                (("builder_projection.json", "{}"), ("test_blind.py", "TOP_SECRET_ARTIFACT")),
-                legacy_dir,
-                recording_adapter,
-                _make_unit_contract(unit_file),
-                policy,
-                probe_ctx,
-                15,
-            )
-            self.assertEqual(env.findings, ())
-            staged_unit = os.path.join(overlay_dir, unit_file)
-            staged_test = os.path.join(work_dir, blind_suite.test_file)
-            self.assertTrue(os.path.isfile(staged_unit))
-            self.assertTrue(os.path.isfile(staged_test))
-            with open(staged_unit, "r", encoding="utf-8") as fh:
-                self.assertEqual(fh.read(), candidate_source)
-            with open(staged_test, "r", encoding="utf-8") as fh:
-                self.assertEqual(fh.read(), test_source)
-            self.assertTrue(len(recorded_spot_tables) == 1)
-            self.assertTrue(len(recorded_spot_tables[0].spots) > 0)
-            self.assertTrue(any(s[1] == unit_file for s in recorded_spot_tables[0].spots))
-            self.assertTrue(
-                any(call[0] == ((unit_file, candidate_source),) and call[1] == () for call in recorded_parse_calls)
-            )
-            self.assertIsNotNone(trace)
-            assert trace is not None
-            self.assertEqual(trace.exit_code, 0)
-            self.assertGreaterEqual(trace.cases_passed, 1)
-            self.assertEqual(trace.cases_failed, 0)
-            self.assertNotEqual(raw_summary, "builder finished")
-            self.assertTrue(len(raw_summary) > 0)
-            probe_results = [r for r in results if r.fn_name == "run_unit_probe"]
-            self.assertEqual(len(probe_results), 1)
-            self.assertTrue(probe_results[0].ok)
-            probe_payload = json.loads(probe_results[0].payload_json)
-            expected_keys = {
-                "exit_code",
-                "cases_passed",
-                "cases_failed",
-                "failure_categories",
-                "fault_origin",
-                "dark_spots",
-                "mock_cut",
-            }
-            self.assertEqual(set(probe_payload.keys()), expected_keys)
-            serialized_msgs = json.dumps(_ScriptedRoomHandler.captured_messages)
-            self.assertNotIn("TOP_SECRET_ARTIFACT", serialized_msgs)
-            self.assertNotIn("TOP_SECRET_BLIND_MARKER", serialized_msgs)
-            self.assertNotIn("test_calc_secret_case", serialized_msgs)
-            self.assertNotIn("TOP_SECRET_BLIND_MARKER", probe_results[0].payload_json)
+        recording_toolchain_supply = replace(
+            base_toolchain_supply,
+            resolve_supply_mounts=_rec_resolve_supply_mounts,
+        )
+
+        orig_get_test_supply = adapter_registry.get_test_supply
+        orig_get_toolchain_supply = adapter_registry.get_toolchain_supply
+
+        def _fake_get_test_supply(lang: str) -> TestSupply:
+            recorded_test_supply_langs.append(lang)
+            return recording_test_supply
+
+        def _fake_get_toolchain_supply(lang: str) -> ToolchainSupply:
+            recorded_toolchain_langs.append(lang)
+            return recording_toolchain_supply
+
+        adapter_registry.get_test_supply = _fake_get_test_supply
+        adapter_registry.get_toolchain_supply = _fake_get_toolchain_supply
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                legacy_dir = os.path.join(tmp, "legacy")
+                overlay_dir = os.path.join(tmp, "overlay")
+                work_dir = os.path.join(tmp, "work")
+                os.makedirs(legacy_dir, exist_ok=True)
+                os.makedirs(overlay_dir, exist_ok=True)
+                os.makedirs(work_dir, exist_ok=True)
+                policy = _make_target_policy()
+                blind_suite = BlindTestSuite(
+                    unit_id="u1",
+                    slice_fp="slice_fp_1",
+                    test_file="nested/tests/test_blind.py",
+                    test_source=test_source,
+                    test_fp="test_fp_1",
+                )
+                probe_ctx = ProbeContext(
+                    unit_id="u1",
+                    unit_file=unit_file,
+                    unit_module="pkg.calc",
+                    overlay_root=overlay_dir,
+                    blind_suite=blind_suite,
+                    ro_mounts=(),
+                    allowed_env=(),
+                    target_venv=None,
+                    timeout_sec=15,
+                )
+                env, results, trace, raw_summary = room_runner.run_clean_room_session(
+                    _make_builder_manifest(work_dir, "clean_dir", "online", None),
+                    self._endpoint("code_builder"),
+                    "family_b",
+                    (("builder_projection.json", "{}"), ("test_blind.py", "TOP_SECRET_ARTIFACT")),
+                    legacy_dir,
+                    recording_adapter,
+                    _make_unit_contract(unit_file),
+                    policy,
+                    probe_ctx,
+                    15,
+                )
+                self.assertEqual(env.findings, ())
+                staged_unit = os.path.join(overlay_dir, unit_file)
+                staged_test = base_test_supply.stage_blind_test_path(work_dir, "u1", blind_suite.test_file)
+                self.assertTrue(os.path.isfile(staged_unit))
+                self.assertTrue(os.path.isfile(staged_test))
+                with open(staged_unit, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), candidate_source)
+                with open(staged_test, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), test_source)
+                self.assertEqual(recorded_test_supply_langs, ["python"])
+                self.assertEqual(recorded_toolchain_langs, ["python"])
+                self.assertEqual(recorded_stage_calls, [(work_dir, "u1", blind_suite.test_file)])
+                self.assertEqual(len(recorded_probe_plans), 1)
+                self.assertEqual(recorded_probe_plans[0].test_paths, (staged_test,))
+                self.assertEqual(len(recorded_parse_fd_calls), 1)
+                self.assertEqual(len(recorded_supply_mount_calls), 1)
+                self.assertEqual(len(recorded_spot_tables), 1)
+                self.assertTrue(len(recorded_spot_tables[0].spots) > 0)
+                self.assertTrue(any(s[1] == unit_file for s in recorded_spot_tables[0].spots))
+                self.assertTrue(
+                    any(call[0] == ((unit_file, candidate_source),) and call[1] == () for call in recorded_parse_calls)
+                )
+                self.assertIsNotNone(trace)
+                assert trace is not None
+                self.assertEqual(trace.exit_code, 0)
+                self.assertGreaterEqual(trace.cases_passed, 1)
+                self.assertEqual(trace.cases_failed, 0)
+                self.assertNotEqual(raw_summary, "builder finished")
+                self.assertTrue(len(raw_summary) > 0)
+                probe_results = [r for r in results if r.fn_name == "run_unit_probe"]
+                self.assertEqual(len(probe_results), 1)
+                self.assertTrue(probe_results[0].ok)
+                probe_payload = json.loads(probe_results[0].payload_json)
+                expected_keys = {
+                    "exit_code",
+                    "cases_passed",
+                    "cases_failed",
+                    "failure_categories",
+                    "fault_origin",
+                    "dark_spots",
+                    "mock_cut",
+                }
+                self.assertEqual(set(probe_payload.keys()), expected_keys)
+                serialized_msgs = json.dumps(_ScriptedRoomHandler.captured_messages)
+                self.assertNotIn("TOP_SECRET_ARTIFACT", serialized_msgs)
+                self.assertNotIn("TOP_SECRET_BLIND_MARKER", serialized_msgs)
+                self.assertNotIn("test_calc_secret_case", serialized_msgs)
+                self.assertNotIn("TOP_SECRET_BLIND_MARKER", probe_results[0].payload_json)
+        finally:
+            adapter_registry.get_test_supply = orig_get_test_supply
+            adapter_registry.get_toolchain_supply = orig_get_toolchain_supply
 
     def test_code_builder_failing_probe_returns_raw_summary_without_leaking_to_builder(self) -> None:
         unit_file = "pkg/calc.py"
@@ -481,7 +541,7 @@ class TestRoomRunner(unittest.TestCase):
                 "family_b",
                 (("builder_projection.json", "{}"),),
                 legacy_dir,
-                get_language_adapter("python"),
+                adapter_registry.get_language_adapter("python"),
                 _make_unit_contract(unit_file),
                 _make_target_policy(),
                 probe_ctx,
@@ -540,7 +600,7 @@ class TestRoomRunner(unittest.TestCase):
                 "family_b",
                 (("builder_projection.json", "{}"),),
                 tmp,
-                get_language_adapter("python"),
+                adapter_registry.get_language_adapter("python"),
                 _make_unit_contract(unit_file),
                 _make_target_policy(),
                 probe_ctx,
@@ -579,7 +639,7 @@ class TestRoomRunner(unittest.TestCase):
                 "family_b",
                 (("builder_projection.json", "{}"),),
                 tmp,
-                get_language_adapter("python"),
+                adapter_registry.get_language_adapter("python"),
                 _make_unit_contract("pkg/calc.py"),
                 _make_target_policy(),
                 probe_ctx,
@@ -621,7 +681,7 @@ class TestRoomRunner(unittest.TestCase):
                 "family_b",
                 (("builder_projection.json", "{}"),),
                 tmp,
-                get_language_adapter("python"),
+                adapter_registry.get_language_adapter("python"),
                 _make_unit_contract("pkg/calc.py"),
                 _make_target_policy(),
                 probe_ctx,
@@ -681,7 +741,7 @@ class TestRoomRunner(unittest.TestCase):
                 "family_b",
                 (("builder_projection.json", "{}"),),
                 tmp,
-                get_language_adapter("python"),
+                adapter_registry.get_language_adapter("python"),
                 _make_unit_contract(unit_file),
                 _make_target_policy(),
                 probe_ctx,
@@ -754,7 +814,7 @@ class TestRoomRunner(unittest.TestCase):
                 target_venv=None,
                 timeout_sec=15,
             )
-            bwrap_probe = get_sandbox_driver("bwrap").probe_driver("bwrap")
+            bwrap_probe = adapter_registry.get_sandbox_driver("bwrap").probe_driver("bwrap")
             drivers_to_test = [("clean_dir", "online")]
             if not bwrap_probe.findings:
                 drivers_to_test.append(("bwrap", "offline"))
@@ -772,7 +832,7 @@ class TestRoomRunner(unittest.TestCase):
                     "family_b",
                     (("builder_projection.json", "{}"),),
                     legacy_dir,
-                    get_language_adapter("python"),
+                    adapter_registry.get_language_adapter("python"),
                     _make_unit_contract(unit_file),
                     _make_target_policy(),
                     probe_ctx,
@@ -805,6 +865,105 @@ class TestRoomRunner(unittest.TestCase):
             self.assertTrue(len(env.findings) > 0)
             self.assertEqual(results, ())
             self.assertIsNone(trace)
+
+    def test_next_probe_state_preserved_contract(self) -> None:
+        trace_old = ProbeTrace(
+            nonce="n1",
+            exit_code=0,
+            cases_passed=1,
+            cases_failed=0,
+            failure_categories=(),
+            fault_origin="none",
+            chains=(),
+            hit_spots=("s1",),
+            internal_mock=False,
+        )
+        trace_new = ProbeTrace(
+            nonce="n2",
+            exit_code=1,
+            cases_passed=0,
+            cases_failed=1,
+            failure_categories=("assertion",),
+            fault_origin="unit",
+            chains=(),
+            hit_spots=("s2",),
+            internal_mock=False,
+        )
+        submit_call = SystemFnCall("c1", "submit_unit_source", "KP3", "code_builder", "u1", "{}")
+        probe_call = SystemFnCall("c2", "run_unit_probe", "KP3", "code_builder", "u1", "{}")
+        ok_res = SystemFnResult("c1", "submit_unit_source", True, "{}", ())
+        bad_res = SystemFnResult("c1", "submit_unit_source", False, "{}", ())
+        probe_res = SystemFnResult("c2", "run_unit_probe", False, "{}", ())
+
+        cleared = room_runner._next_probe_state(submit_call, ok_res, None, "", trace_old, "old_summary")
+        self.assertEqual(cleared, (None, ""))
+
+        kept_on_reject = room_runner._next_probe_state(submit_call, bad_res, None, "", trace_old, "old_summary")
+        self.assertEqual(kept_on_reject, (trace_old, "old_summary"))
+
+        updated = room_runner._next_probe_state(probe_call, probe_res, trace_new, "new_summary", trace_old, "old_summary")
+        self.assertEqual(updated, (trace_new, "new_summary"))
+
+        preserved = room_runner._next_probe_state(probe_call, probe_res, None, "", trace_old, "old_summary")
+        self.assertEqual(preserved, (trace_old, "old_summary"))
+
+    def test_resubmit_without_reprobe_clears_stale_probe_trace(self) -> None:
+        unit_file = "pkg/calc.py"
+        src_v1 = "def add(a: int, b: int) -> int:\n    return a + b\n"
+        src_v2 = "def add(a: int, b: int) -> int:\n    total = a + b\n    return total\n"
+        test_source = (
+            "import unittest\n"
+            "from pkg.calc import add\n\n"
+            "class TestCalc(unittest.TestCase):\n"
+            "    def test_add(self) -> None:\n"
+            "        self.assertEqual(add(2, 3), 5)\n"
+        )
+        _set_script(
+            [
+                _tool_turn("v1", "c_1", "submit_unit_source", _make_submit_source_args(unit_file, src_v1)),
+                _tool_turn("probe v1", "c_2", "run_unit_probe", _make_run_probe_args()),
+                _tool_turn("v2", "c_3", "submit_unit_source", _make_submit_source_args(unit_file, src_v2)),
+                _final_turn("submitted_v2_unprobed"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay_dir = os.path.join(tmp, "overlay")
+            work_dir = os.path.join(tmp, "work")
+            os.makedirs(overlay_dir, exist_ok=True)
+            os.makedirs(work_dir, exist_ok=True)
+            blind_suite = BlindTestSuite(
+                unit_id="u1",
+                slice_fp="slice_fp_1",
+                test_file="test_blind.py",
+                test_source=test_source,
+                test_fp="test_fp_1",
+            )
+            probe_ctx = ProbeContext(
+                unit_id="u1",
+                unit_file=unit_file,
+                unit_module="pkg.calc",
+                overlay_root=overlay_dir,
+                blind_suite=blind_suite,
+                ro_mounts=(),
+                allowed_env=(),
+                target_venv=None,
+                timeout_sec=15,
+            )
+            _, results, trace, final_text = room_runner.run_clean_room_session(
+                _make_builder_manifest(work_dir, "clean_dir", "online", 3),
+                self._endpoint("code_builder"),
+                "family_b",
+                (("builder_projection.json", "{}"),),
+                tmp,
+                adapter_registry.get_language_adapter("python"),
+                _make_unit_contract(unit_file),
+                _make_target_policy(),
+                probe_ctx,
+                15,
+            )
+            self.assertEqual(len(results), 3)
+            self.assertIsNone(trace)
+            self.assertEqual(final_text, "submitted_v2_unprobed")
 
 
 if __name__ == "__main__":

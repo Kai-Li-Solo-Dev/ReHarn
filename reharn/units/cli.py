@@ -159,6 +159,8 @@ def _dispatch_host_ops(
         return host_ops.run_host_doctor(raw_opts)
     if verb == "init":
         return host_ops.run_host_init(raw_opts)
+    if verb == "record-audit":
+        return host_ops.run_record_audit(_opt_either(opts, "--stage", "stage"), legacy, raw_opts)
     return None
 
 

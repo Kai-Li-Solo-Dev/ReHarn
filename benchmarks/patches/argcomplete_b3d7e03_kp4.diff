@@ -1,6 +1,5 @@
-diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_console_script.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_console_script.py
---- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_console_script.py	2026-12-27 22:31:42.802440225 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_console_script.py	2026-12-27 23:44:04.728014554 +0800
+--- a/argcomplete/_check_console_script.py
++++ b/argcomplete/_check_console_script.py
 @@ -16,52 +16,116 @@
  
  import os
@@ -147,9 +146,8 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchm
  if __name__ == "__main__":
      try:
          main()
-diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_module.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_module.py
---- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/_check_module.py	2026-12-27 22:31:42.802440225 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/_check_module.py	2026-12-27 23:44:04.729784532 +0800
+--- a/argcomplete/_check_module.py
++++ b/argcomplete/_check_module.py
 @@ -19,50 +19,97 @@
      pass
  
@@ -277,9 +275,8 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchm
      if "PYTHON_ARGCOMPLETE_OK" not in head:
          raise ArgcompleteMarkerNotFound("marker not found")
  
-diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py
---- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py	2026-12-27 22:31:42.802738922 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/scripts/activate_global_python_argcomplete.py	2026-12-27 23:44:04.731274824 +0800
+--- a/argcomplete/scripts/activate_global_python_argcomplete.py
++++ b/argcomplete/scripts/activate_global_python_argcomplete.py
 @@ -12,6 +12,7 @@
  
  import argparse
@@ -609,9 +606,8 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchm
      if args.dest is None:
          print("Please restart your shell or source the installed file to activate it.", file=sys.stderr)
  
-diff -ruN '--exclude=.git' '--exclude=__pycache__' /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/shell_integration.py /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/shell_integration.py
---- /home/kai/repos/ReHarn/benchmarks/repos/argcomplete/argcomplete/shell_integration.py	2026-12-27 22:31:42.802738922 +0800
-+++ /home/kai/repos/ReHarn/benchmarks/.runs/argcomplete/target_argcomplete/argcomplete/shell_integration.py	2026-12-27 23:44:04.733213380 +0800
+--- a/argcomplete/shell_integration.py
++++ b/argcomplete/shell_integration.py
 @@ -6,7 +6,10 @@
  from __future__ import annotations
  

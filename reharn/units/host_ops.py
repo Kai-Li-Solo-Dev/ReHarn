@@ -2,27 +2,46 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import subprocess
 
-from reharn.adapters.registry import get_sandbox_driver
+from reharn.adapters.registry import get_sandbox_driver, get_toolchain_supply
 from reharn.core.ir_core import (
     BLOCKING_SEVERITIES,
+    AuditReport,
     FactEnvelope,
     Finding,
+    compute_fingerprint,
     seal_envelope,
 )
-from reharn.core.map_core import parse_structure_map
-from reharn.core.pipeline_core import format_cli_receipt, resolve_workspace_layout
+from reharn.core.map_core import (
+    parse_ir_definitions,
+    parse_structure_map,
+    slice_unit_order,
+)
+from reharn.core.pipeline_core import (
+    format_cli_receipt,
+    resolve_workspace_layout,
+    verify_kp3_audit_seal,
+)
 from reharn.core.role_contract_core import build_role_packet_contract
+from reharn.core.verify_core import parse_audit_report, verify_auditor_report
 from reharn.units.repo_io import read_repo_file_bounded, write_atomic_text
 from reharn.units.trust_store_io import resolve_trust_root
 
 _UNIT_ID = "host_ops"
 _TRUST_TIER = "HOST_PLUMBING"
 _VALID_INIT_MODES = ("host_agent", "api")
+_VALID_AUDIT_STAGES = ("kp1c", "kp2b", "kp4")
+_STAGE_TO_SCOPE = {
+    "kp1c": "KP1c_map",
+    "kp2b": "KP2b_unit",
+    "kp4": "KP4_patch_security",
+}
 _FORBIDDEN_UNIT_TOKENS = ("/", "\\", "..", "\x00")
 _MAX_MAP_READ_BYTES = 4 * 1024 * 1024
 _MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024
+_MAX_AUDIT_READ_BYTES = 4 * 1024 * 1024
 _KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")
 _DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")
 _REPO_ARTIFACT_KEYS = (
@@ -117,6 +136,13 @@ def _opt_get(opts: tuple[tuple[str, str], ...], name: str) -> str | None:
         if key.lstrip("-") == target:
             return value
     return None
+
+
+def _opt_str(opts: tuple[tuple[str, str], ...], name: str) -> str:
+    val = _opt_get(opts, name)
+    if val is None:
+        return ""
+    return val.strip()
 
 
 def _opt_bool(opts: tuple[tuple[str, str], ...], name: str) -> bool:
@@ -422,40 +448,20 @@ def _check_dev_pts() -> tuple[str, list[Finding]]:
     return ("missing", [finding])
 
 
-def _locate_venv_python(venv_path: str) -> str | None:
-    primary = os.path.join(venv_path, "bin", "python")
-    if os.path.exists(primary):
-        return primary
-    fallback = os.path.join(venv_path, "bin", "python3")
-    if os.path.exists(fallback):
-        return fallback
-    return None
-
-
 def _check_target_venv(venv_path: str) -> tuple[str, list[Finding]]:
-    py_path = _locate_venv_python(venv_path)
-    if py_path is None:
+    try:
+        tc = get_toolchain_supply("python")
+        venv_status, tc_findings = tc.check_toolchain(venv_path)
+    except Exception as exc:
         finding = _make_finding(
-            "DOCTOR_VENV_MISSING",
+            "DOCTOR_TOOLCHAIN_UNAVAILABLE",
             "BLOCKING",
             venv_path,
-            "target venv python executable not found",
-            "create a virtualenv with uv venv --python /usr/bin/python3",
+            str(exc),
+            "ensure python ToolchainSupply is available and venv path is valid",
         )
         return ("missing", [finding])
-    real_py = os.path.realpath(py_path)
-    findings: list[Finding] = []
-    if ".local/share/uv/" in real_py.replace("\\", "/"):
-        findings.append(
-            _make_finding(
-                "DOCTOR_UV_STANDALONE_PYTHON",
-                "WARNING",
-                real_py,
-                "standalone uv CPython fails execvp inside bwrap",
-                "recreate target venv with: uv venv --python /usr/bin/python3",
-            )
-        )
-    return (real_py, findings)
+    return (venv_status, list(tc_findings))
 
 
 def _nearest_existing_dir(path: str) -> str:
@@ -601,3 +607,312 @@ def run_host_init(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]
     env = seal_envelope("host_ops.init", _TRUST_TIER, ("host_ops.init",), (), findings)
     receipt = format_cli_receipt("init", ok, summary, details, findings, as_json)
     return (env, receipt)
+
+
+def _read_utf8_bounded(path: str, max_bytes: int) -> str | None:
+    if not path:
+        return None
+    target = pathlib.Path(path)
+    try:
+        if not target.is_file() or target.stat().st_size > max_bytes:
+            return None
+        return target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _fail_record_audit(
+    as_json: bool,
+    findings: tuple[Finding, ...],
+    summary: str,
+) -> tuple[FactEnvelope, str]:
+    env = seal_envelope("host_ops.record-audit", _TRUST_TIER, ("host_ops.record-audit",), (), findings)
+    receipt = format_cli_receipt("record-audit", False, summary, (), findings, as_json)
+    return (env, receipt)
+
+
+def _resolve_audit_base_dir(
+    legacy_root: str,
+    unit_id: str | None,
+    opts: tuple[tuple[str, str], ...],
+) -> tuple[str, str]:
+    run_dir = _opt_get(opts, "run-dir")
+    if run_dir is not None:
+        base_dir = run_dir
+    else:
+        trust_root, repo_id = resolve_trust_root(legacy_root)
+        layout = dict(resolve_workspace_layout(trust_root, repo_id, unit_id))
+        base_dir = layout["repo_dir"]
+    map_path = _opt_get(opts, "map")
+    if map_path is None:
+        map_path = os.path.join(base_dir, "structure_map.md")
+    return (base_dir, map_path)
+
+
+def _find_baseline_text(base_dir: str) -> str | None:
+    meta_base = os.path.join(base_dir, "metadata", "surface_baseline.json")
+    if os.path.isfile(meta_base):
+        return _read_utf8_bounded(meta_base, _MAX_AUDIT_READ_BYTES)
+    return _read_utf8_bounded(os.path.join(base_dir, "surface_baseline.json"), _MAX_AUDIT_READ_BYTES)
+
+
+def _load_kp1c_targets(
+    base_dir: str,
+    map_path: str,
+    report: AuditReport,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    map_text = _read_utf8_bounded(map_path, _MAX_AUDIT_READ_BYTES)
+    if map_text is None:
+        err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", map_path, "structure_map.md missing or unreadable", "ensure structure_map.md exists before recording KP1c audit")
+        return ((), (), err)
+    sources: list[tuple[str, str]] = [("structure_map.md", map_text)]
+    expected: list[tuple[str, str]] = [("structure_map.md", compute_fingerprint(map_text.encode("utf-8")))]
+    baseline_text = _find_baseline_text(base_dir)
+    if baseline_text is not None:
+        sources.append(("surface_baseline.json", baseline_text))
+        if "surface_baseline.json" in dict(report.target_fingerprints):
+            expected.append(("surface_baseline.json", compute_fingerprint(baseline_text.encode("utf-8"))))
+    return (tuple(sources), tuple(expected), None)
+
+
+def _read_kp2b_files(
+    base_dir: str,
+    map_path: str,
+    unit_id: str,
+) -> tuple[tuple[str, str, str] | None, Finding | None]:
+    design_path = os.path.join(base_dir, "units", unit_id, "design.md")
+    test_path = os.path.join(base_dir, "units", unit_id, "test_blind.py")
+    targets = ((map_path, "structure_map.md"), (design_path, "design.md"), (test_path, "test_blind.py"))
+    texts: list[str] = []
+    for path, label in targets:
+        content = _read_utf8_bounded(path, _MAX_AUDIT_READ_BYTES)
+        if content is None:
+            err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", path, f"{label} missing or unreadable", f"ensure {label} exists before recording KP2b audit")
+            return (None, err)
+        texts.append(content)
+    return ((texts[0], texts[1], texts[2]), None)
+
+
+def _load_kp2b_targets(
+    base_dir: str,
+    map_path: str,
+    unit_id: str,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    loaded, err = _read_kp2b_files(base_dir, map_path, unit_id)
+    if err is not None:
+        return ((), (), err)
+    map_text, design_md, test_src = loaded
+    try:
+        _tp, _tier, _cut, surfaces, units = parse_structure_map(map_text)
+        unit_slice = slice_unit_order(units, unit_id, parse_ir_definitions(map_text), surfaces)
+    except ValueError as exc:
+        map_err = _make_finding("RECORD_AUDIT_MAP_ERROR", "BLOCKING", map_path, str(exc), "fix structure_map.md or --unit before recording KP2b audit")
+        return ((), (), map_err)
+    sources = (("structure_map.md", map_text), ("design.md", design_md), ("test_blind.py", test_src))
+    expected = (
+        ("slice_fp", unit_slice.slice_fp),
+        ("design_fp", compute_fingerprint(design_md.encode("utf-8"))),
+        ("test_fp", compute_fingerprint(test_src.encode("utf-8"))),
+    )
+    return (sources, expected, None)
+
+
+def _load_kp4_targets(
+    base_dir: str,
+    map_path: str,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    map_text = _read_utf8_bounded(map_path, _MAX_AUDIT_READ_BYTES)
+    if map_text is None:
+        err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", map_path, "structure_map.md missing or unreadable", "ensure structure_map.md exists before recording KP4 audit")
+        return ((), (), err)
+    diff_path = os.path.join(base_dir, "metadata", "kp4.diff")
+    diff_text = _read_utf8_bounded(diff_path, _MAX_AUDIT_READ_BYTES)
+    if diff_text is None:
+        err = _make_finding("RECORD_AUDIT_TARGET_MISSING", "BLOCKING", diff_path, "metadata/kp4.diff missing or unreadable", "run export-patch before recording KP4 audit")
+        return ((), (), err)
+    sources = (("structure_map.md", map_text), ("kp4.diff", diff_text))
+    expected = (
+        ("structure_map.md", compute_fingerprint(map_text.encode("utf-8"))),
+        ("kp4.diff", compute_fingerprint(diff_text.encode("utf-8"))),
+    )
+    return (sources, expected, None)
+
+
+def _load_stage_targets(
+    stage: str,
+    base_dir: str,
+    map_path: str,
+    unit_id: str | None,
+    report: AuditReport,
+) -> tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    if stage == "kp1c":
+        sources, expected, err = _load_kp1c_targets(base_dir, map_path, report)
+        return ("map", sources, expected, err)
+    if stage == "kp4":
+        sources, expected, err = _load_kp4_targets(base_dir, map_path)
+        return ("kp4", sources, expected, err)
+    if unit_id is None:
+        err = _make_finding("RECORD_AUDIT_MISSING_UNIT", "BLOCKING", "kp2b", "--unit is required for kp2b", "pass --unit <unit_id> when recording KP2b audit")
+        return ("", (), (), err)
+    sources, expected, err = _load_kp2b_targets(base_dir, map_path, unit_id)
+    return (unit_id, sources, expected, err)
+
+
+def _verify_audit_stage(
+    stage: str,
+    report: AuditReport,
+    sources: tuple[tuple[str, str], ...],
+    expected_fps: tuple[tuple[str, str], ...],
+    builder_family: str,
+    auditor_family: str,
+) -> tuple[Finding, ...]:
+    env, _decided = verify_auditor_report(report, sources, expected_fps, builder_family, auditor_family, ())
+    findings = list(env.findings)
+    if stage == "kp2b":
+        fp_map = dict(expected_fps)
+        ok_seal, seal_msg = verify_kp3_audit_seal(fp_map.get("slice_fp", ""), fp_map.get("design_fp", ""), fp_map.get("test_fp", ""), report)
+        if not ok_seal:
+            findings.append(_make_finding("RECORD_AUDIT_SEAL_INVALID", "BLOCKING", "kp2b", seal_msg, "ensure KP2b audit receipt seals slice_fp, design_fp, and test_fp with PASS"))
+    if report.verdict.upper() != "PASS" and not _is_blocking(findings):
+        findings.append(_make_finding("RECORD_AUDIT_VERDICT_FAIL", "BLOCKING", report.scope, f"audit verdict is {report.verdict}", "fix audit findings and re-run cold audit"))
+    return tuple(findings)
+
+
+def _load_receipt_index(index_path: str) -> dict[str, object]:
+    raw = _read_utf8_bounded(index_path, _MAX_AUDIT_READ_BYTES)
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return dict(data)
+
+
+def _build_receipt_index_entry(
+    stage: str,
+    scope_id: str,
+    receipt_file: str,
+    expected_fp: str,
+    report: AuditReport,
+    builder_family: str,
+    auditor_family: str,
+) -> dict[str, object]:
+    return {
+        "auditor_family": auditor_family,
+        "builder_family": builder_family,
+        "expected_fp": expected_fp,
+        "receipt_file": receipt_file,
+        "scope": report.scope,
+        "scope_id": scope_id,
+        "stage": stage,
+        "target_fingerprints": [[k, v] for k, v in report.target_fingerprints],
+    }
+
+
+def _write_verified_receipt(
+    base_dir: str,
+    stage: str,
+    scope_id: str,
+    raw_report: str,
+    report: AuditReport,
+    builder_family: str,
+    auditor_family: str,
+) -> tuple[str, str, str]:
+    receipts_dir = os.path.join(base_dir, "metadata", "receipts")
+    receipt_file = f"{stage}_{scope_id}.json"
+    receipt_path = os.path.join(receipts_dir, receipt_file)
+    index_path = os.path.join(receipts_dir, "index.json")
+    expected_fp = compute_fingerprint(raw_report.encode("utf-8"))
+    write_atomic_text(receipt_path, raw_report)
+    index = _load_receipt_index(index_path)
+    index[f"{stage}:{scope_id}"] = _build_receipt_index_entry(
+        stage, scope_id, receipt_file, expected_fp, report, builder_family, auditor_family
+    )
+    write_atomic_text(index_path, json.dumps(index, indent=2, sort_keys=True) + "\n")
+    return (receipt_path, index_path, expected_fp)
+
+
+def _normalize_audit_stage(stage: str, opts: tuple[tuple[str, str], ...]) -> tuple[str, Finding | None]:
+    norm = stage.strip().lower()
+    if not norm:
+        norm = _opt_str(opts, "stage").lower()
+    if norm not in _VALID_AUDIT_STAGES:
+        err = _make_finding("RECORD_AUDIT_INVALID_STAGE", "BLOCKING", norm, f"unsupported record-audit stage: {norm}", "use --stage kp1c, kp2b, or kp4")
+        return ("", err)
+    return (norm, None)
+
+
+def _load_and_parse_report(
+    norm_stage: str,
+    opts: tuple[tuple[str, str], ...],
+) -> tuple[str, AuditReport | None, Finding | None]:
+    report_path = _opt_str(opts, "report")
+    raw_report = _read_utf8_bounded(report_path, _MAX_AUDIT_READ_BYTES)
+    if raw_report is None:
+        err = _make_finding("RECORD_AUDIT_REPORT_MISSING", "BLOCKING", report_path, "audit report missing or unreadable", "pass a valid UTF-8 JSON file to --report")
+        return ("", None, err)
+    try:
+        report = parse_audit_report(raw_report)
+    except ValueError as exc:
+        err = _make_finding("RECORD_AUDIT_PARSE_ERROR", "BLOCKING", report_path, str(exc), "ensure --report contains a valid AuditReport JSON object")
+        return ("", None, err)
+    if report.scope != _STAGE_TO_SCOPE[norm_stage]:
+        err = _make_finding("RECORD_AUDIT_SCOPE_MISMATCH", "BLOCKING", report.scope, f"report scope {report.scope} does not match stage {norm_stage}", "align --stage and AuditReport.scope")
+        return ("", None, err)
+    return (raw_report, report, None)
+
+
+def _resolve_audit_targets(
+    norm_stage: str,
+    legacy_root: str,
+    opts: tuple[tuple[str, str], ...],
+    report: AuditReport,
+) -> tuple[str, str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]:
+    unit_id = _opt_get(opts, "unit")
+    if unit_id is not None:
+        bad = _validate_unit_id(unit_id)
+        if bad is not None:
+            return ("", "", (), (), bad)
+    try:
+        base_dir, map_path = _resolve_audit_base_dir(legacy_root, unit_id, opts)
+    except ValueError as exc:
+        err = _make_finding("RECORD_AUDIT_LAYOUT_ERROR", "BLOCKING", legacy_root, str(exc), "verify legacy_root, --run-dir, and --unit paths are valid")
+        return ("", "", (), (), err)
+    scope_id, sources, expected_fps, err = _load_stage_targets(norm_stage, base_dir, map_path, unit_id, report)
+    return (base_dir, scope_id, sources, expected_fps, err)
+
+
+def _resolve_families(opts: tuple[tuple[str, str], ...], report: AuditReport) -> tuple[str, str]:
+    builder_family = _opt_str(opts, "builder-family")
+    auditor_family = _opt_str(opts, "auditor-family")
+    if not auditor_family:
+        auditor_family = report.auditor_family.strip()
+    return (builder_family, auditor_family)
+
+
+def run_record_audit(
+    stage: str,
+    legacy_root: str,
+    opts: tuple[tuple[str, str], ...],
+) -> tuple[FactEnvelope, str]:
+    as_json = _opt_bool(opts, "json")
+    norm_stage, stage_err = _normalize_audit_stage(stage, opts)
+    if stage_err is not None:
+        return _fail_record_audit(as_json, (stage_err,), "invalid audit stage")
+    raw_report, report, rep_err = _load_and_parse_report(norm_stage, opts)
+    if rep_err is not None:
+        return _fail_record_audit(as_json, (rep_err,), "invalid audit report")
+    base_dir, scope_id, sources, expected_fps, tgt_err = _resolve_audit_targets(norm_stage, legacy_root, opts, report)
+    if tgt_err is not None:
+        return _fail_record_audit(as_json, (tgt_err,), "audit target missing or invalid")
+    builder_fam, auditor_fam = _resolve_families(opts, report)
+    findings = _verify_audit_stage(norm_stage, report, sources, expected_fps, builder_fam, auditor_fam)
+    if _is_blocking(findings):
+        return _fail_record_audit(as_json, findings, "audit verification failed")
+    receipt_path, index_path, expected_fp = _write_verified_receipt(base_dir, norm_stage, scope_id, raw_report, report, builder_fam, auditor_fam)
+    details = (("stage", norm_stage), ("scope_id", scope_id), ("receipt_path", receipt_path), ("index_path", index_path), ("expected_fp", expected_fp), ("builder_family", builder_fam), ("auditor_family", auditor_fam))
+    env = seal_envelope("host_ops.record-audit", _TRUST_TIER, (f"record-audit:{norm_stage}:{scope_id}",), (), findings)
+    return (env, format_cli_receipt("record-audit", True, "audit receipt recorded", details, findings, as_json))

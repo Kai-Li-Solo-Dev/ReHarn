@@ -43,25 +43,23 @@ VALID_DESIGN_MD = (
 
 @contextlib.contextmanager
 def _patch_dep(mod: object, attr: str, replacement: object):
-    """Patch dependency on its owning module and on stage_unit_verify if imported directly."""
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(mock.patch.object(mod, attr, replacement))
-        if hasattr(stage_unit_verify, attr):
-            stack.enter_context(mock.patch.object(stage_unit_verify, attr, replacement))
+    """Patch external dependency on its owning module."""
+    with mock.patch.object(mod, attr, replacement):
         yield
 
 
 @contextlib.contextmanager
 def _temp_xdg_env(xdg_dir: str):
-    old_xdg = os.environ.get("XDG_STATE_HOME")
-    os.environ["XDG_STATE_HOME"] = xdg_dir
-    try:
+    def _fake_resolve(legacy_root: str) -> tuple[str, str]:
+        legacy_real = os.path.realpath(legacy_root)
+        repo_id = ir_core.compute_fingerprint(legacy_real.encode("utf-8"))[:16]
+        trust_root = os.path.realpath(os.path.join(xdg_dir, "reharn", "trust"))
+        if os.path.commonpath([legacy_real, trust_root]) == legacy_real:
+            raise ValueError("trust root must be outside legacy_root")
+        return (trust_root, repo_id)
+
+    with mock.patch.object(trust_store_io, "resolve_trust_root", _fake_resolve):
         yield
-    finally:
-        if old_xdg is None:
-            os.environ.pop("XDG_STATE_HOME", None)
-        else:
-            os.environ["XDG_STATE_HOME"] = old_xdg
 
 
 def _make_config(
@@ -266,6 +264,7 @@ def _baseline_json_from_legacy(
     legacy_root: str,
     *,
     extra_removed_export: str | None = None,
+    baseline_test_count: int = 0,
 ) -> str:
     adapter = adapter_registry.get_language_adapter("python")
     snap = repo_io.read_repo_snapshot(legacy_root, None)
@@ -287,6 +286,7 @@ def _baseline_json_from_legacy(
         "live_files": ["pkg/__init__.py", "pkg/calc.py"],
         "baseline_fp": ir_core.compute_fingerprint(b"baseline"),
         "unchecked_scope": [],
+        "baseline_test_count": baseline_test_count,
     }
     return json.dumps(payload, sort_keys=True)
 
@@ -1109,6 +1109,9 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
         publish_passed: bool = True,
         audit_verdict: str = "PASS",
         kp1c_mode: str = "PASS",
+        baseline_test_count: int = 0,
+        zone_cases_passed: int = 1,
+        plan_extra_args: tuple[str, ...] = (),
     ):
         with tempfile.TemporaryDirectory() as tmp:
             xdg = os.path.join(tmp, "state")
@@ -1126,7 +1129,11 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
                 repo_io.write_atomic_text(overlay_file, overlay_unit_source)
                 unit_hash = ir_core.compute_fingerprint(overlay_unit_source.encode("utf-8"))
                 manifest_hash = "0" * 64 if tamper_manifest_hash else unit_hash
-                baseline_json = _baseline_json_from_legacy(legacy, extra_removed_export=extra_removed_export)
+                baseline_json = _baseline_json_from_legacy(
+                    legacy,
+                    extra_removed_export=extra_removed_export,
+                    baseline_test_count=baseline_test_count,
+                )
                 baseline_fp = trust_store_io.write_surface_baseline(trust_root, repo_id, baseline_json)
                 repo_io.write_build_manifest(
                     layout["build_manifest"],
@@ -1160,6 +1167,8 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
                 surfaces = _make_surfaces()
                 config = _make_config(target_venv=venv_dir)
                 real_adapter = adapter_registry.get_language_adapter("python")
+                real_test_supply = adapter_registry.get_test_supply("python")
+                real_toolchain_supply = adapter_registry.get_toolchain_supply("python")
                 spot_table, _, _, _ = real_adapter.parse_and_map(
                     ((contract.file, VALID_UNIT_SOURCE),),
                     ((contract.file, ()),),
@@ -1168,17 +1177,33 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
                 hit_ids = () if zone_dark else _all_spot_ids(spot_table)
                 probe_manifests: list[ir_core.RoomManifest] = []
                 kp4_transitions: list[tuple[str, tuple[str, ...]]] = []
+                captured_plans: list[ir_core.TestDiscoveryPlan] = []
+                publish_step_calls: list[int] = []
                 real_eval = pipeline_core.evaluate_kp_transition
 
                 def spy_eval(stage: str, envs: tuple[ir_core.FactEnvelope, ...]):
                     kp4_transitions.append((stage, tuple(e.source for e in envs)))
                     return real_eval(stage, envs)
 
+                def spy_discover_test_plan(repo_files, config_texts=()):
+                    plan = real_test_supply.discover_test_plan(repo_files, config_texts)
+                    if plan_extra_args:
+                        plan = dataclasses.replace(plan, extra_args=plan_extra_args)
+                    return plan
+
+                def spy_build_zone_probe_invocation(
+                    repo_root, test_plan, spots, cut_mods, probe_nonce, target_venv
+                ):
+                    captured_plans.append(test_plan)
+                    return real_test_supply.build_zone_probe_invocation(
+                        repo_root, test_plan, spots, cut_mods, probe_nonce, target_venv
+                    )
+
                 def fake_parse_fd_trace(_fd: bytes, expected_nonce: str, exit_code: int):
                     return ir_core.ProbeTrace(
                         nonce=expected_nonce,
                         exit_code=exit_code,
-                        cases_passed=1,
+                        cases_passed=zone_cases_passed,
                         cases_failed=0,
                         failure_categories=(),
                         fault_origin="none",
@@ -1187,7 +1212,25 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
                         internal_mock=zone_mock_cut,
                     )
 
-                wrapped_adapter = dataclasses.replace(real_adapter, parse_fd_trace=fake_parse_fd_trace)
+                wrapped_test_supply = dataclasses.replace(
+                    real_test_supply,
+                    discover_test_plan=spy_discover_test_plan,
+                    build_zone_probe_invocation=spy_build_zone_probe_invocation,
+                    parse_fd_trace=fake_parse_fd_trace,
+                )
+
+                def spy_build_publish_steps(
+                    target_root, surface_tests_dir, wheelhouse_dir, target_venv, target_policy
+                ):
+                    publish_step_calls.append(1)
+                    return real_toolchain_supply.build_publish_steps(
+                        target_root, surface_tests_dir, wheelhouse_dir, target_venv, target_policy
+                    )
+
+                wrapped_toolchain_supply = dataclasses.replace(
+                    real_toolchain_supply,
+                    build_publish_steps=spy_build_publish_steps,
+                )
 
                 def fake_probe(manifest, _argv, _stdin, _timeout):
                     probe_manifests.append(manifest)
@@ -1246,7 +1289,10 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
                     )
                     stack.enter_context(_patch_dep(map_core, "parse_ir_definitions", lambda _t: ()))
                     stack.enter_context(
-                        _patch_dep(adapter_registry, "get_language_adapter", lambda _lang: wrapped_adapter)
+                        _patch_dep(adapter_registry, "get_test_supply", lambda _lang: wrapped_test_supply)
+                    )
+                    stack.enter_context(
+                        _patch_dep(adapter_registry, "get_toolchain_supply", lambda _lang: wrapped_toolchain_supply)
                     )
                     stack.enter_context(_patch_dep(verify_core, "parse_audit_report", _parse_audit_json))
                     stack.enter_context(_patch_dep(pipeline_core, "evaluate_kp_transition", spy_eval))
@@ -1255,10 +1301,32 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
                     stack.enter_context(_patch_dep(room_runner, "run_clean_room_session", fake_session))
                     env, msg = stage_unit_verify.run_verify_system(legacy, target)
                     final_state = trust_store_io.read_pipeline_state(trust_root, repo_id)
-                    return env, msg, final_state, probe_manifests, kp4_transitions, venv_dir
+                    return (
+                        env,
+                        msg,
+                        final_state,
+                        probe_manifests,
+                        kp4_transitions,
+                        venv_dir,
+                        captured_plans,
+                        publish_step_calls,
+                    )
 
     def test_kp4_positive_all_7_gates_pass_and_seal_receipt(self) -> None:
-        env, _msg, state, probe_manifests, transitions, venv_dir = self._run_kp4_scenario()
+        (
+            env,
+            _msg,
+            state,
+            probe_manifests,
+            transitions,
+            venv_dir,
+            captured_plans,
+            publish_step_calls,
+        ) = self._run_kp4_scenario(
+            baseline_test_count=1,
+            zone_cases_passed=1,
+            plan_extra_args=("--doctest-modules",),
+        )
         self.assertEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNotNone(state.kp4_receipt_fp)
         kp4_calls = [sources for stage, sources in transitions if stage == "KP4"]
@@ -1270,14 +1338,26 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
         self.assertEqual(len(probe_manifests), 1)
         mount_paths = [m.source_path for m in probe_manifests[0].mounts if m.read_only]
         self.assertTrue(any(os.path.realpath(venv_dir) == os.path.realpath(p) for p in mount_paths))
+        self.assertEqual(len(captured_plans), 1)
+        self.assertEqual(captured_plans[0].extra_args, ("--doctest-modules",))
+        self.assertEqual(len(publish_step_calls), 1)
+
+    def test_kp4_negative_test_count_regression_blocks(self) -> None:
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(
+            baseline_test_count=5,
+            zone_cases_passed=3,
+        )
+        self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
+        self.assertIsNone(state.kp4_receipt_fp)
+        self.assertTrue(any(f.code == "TEST_COUNT_REGRESSION" for f in env.findings))
 
     def test_kp4_negative_preserve_mismatch_blocks(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(tamper_preserve_hash=True)
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(tamper_preserve_hash=True)
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_unchecked_cut_path_emits_KP4_UNCHECKED_CUT_PATH(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(
             overlay_unit_source="def add(:\n    return 1\n"
         )
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
@@ -1285,44 +1365,46 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
         self.assertTrue(any(f.code == "KP4_UNCHECKED_CUT_PATH" for f in env.findings))
 
     def test_kp4_negative_manifest_hash_mismatch_blocks(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(tamper_manifest_hash=True)
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(tamper_manifest_hash=True)
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_zone_dark_blocks(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(zone_dark=True)
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(zone_dark=True)
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_zone_mock_cut_blocks(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(zone_mock_cut=True)
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(zone_mock_cut=True)
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_public_surface_removed_export_blocks(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(extra_removed_export="legacy_removed_api")
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(
+            extra_removed_export="legacy_removed_api"
+        )
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_handoff_signature_mismatch_blocks(self) -> None:
         bad_sig_src = '"""Wrong sig."""\n\ndef add(x: str) -> str:\n    return x\n'
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(overlay_unit_source=bad_sig_src)
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(overlay_unit_source=bad_sig_src)
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_publish_gate_failure_blocks(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(publish_passed=False)
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(publish_passed=False)
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_cold_audit_reject_blocks(self) -> None:
-        env, _msg, state, _pm, _tr, _vd = self._run_kp4_scenario(audit_verdict="FAIL")
+        env, _msg, state, _pm, _tr, _vd, _cp, _ps = self._run_kp4_scenario(audit_verdict="FAIL")
         self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
         self.assertIsNone(state.kp4_receipt_fp)
 
     def test_kp4_negative_missing_or_reject_kp1c_receipt_fails_closed(self) -> None:
         for kp1c_mode in ("MISSING", "REJECT"):
-            env, _msg, state, probe_manifests, _tr, _vd = self._run_kp4_scenario(kp1c_mode=kp1c_mode)
+            env, _msg, state, probe_manifests, _tr, _vd, _cp, _ps = self._run_kp4_scenario(kp1c_mode=kp1c_mode)
             self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
             self.assertTrue(any(f.code == "KP1C_RECEIPT_MISSING_OR_INVALID" for f in env.findings))
             self.assertEqual(probe_manifests, [])
@@ -1330,7 +1412,7 @@ class TestStageUnitVerifyKP4(unittest.TestCase):
 
     def test_kp4_negative_stale_kp1c_receipt_map_v2_fails_closed(self) -> None:
         for kp1c_mode in ("STALE_MAP_FILE", "STALE_ACTIVE_MAP_FP"):
-            env, _msg, state, probe_manifests, _tr, _vd = self._run_kp4_scenario(kp1c_mode=kp1c_mode)
+            env, _msg, state, probe_manifests, _tr, _vd, _cp, _ps = self._run_kp4_scenario(kp1c_mode=kp1c_mode)
             self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
             self.assertTrue(any(f.code == "KP1C_RECEIPT_MISSING_OR_INVALID" for f in env.findings))
             self.assertEqual(probe_manifests, [])

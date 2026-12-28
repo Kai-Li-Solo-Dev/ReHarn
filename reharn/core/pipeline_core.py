@@ -26,12 +26,14 @@ REGISTERED_COMMANDS: tuple[tuple[str, str, bool], ...] = (
     ("report", "Render Markdown or JSON summary of KP0-KP4 receipts", False),
     ("doctor", "Run pre-flight host, sandbox, venv, and git checks", False),
     ("init", "Generate host-only reharn.toml template", False),
+    ("record-audit", "Verify and register a Host-Agent KP1c/KP2b/KP4 audit receipt", False),
 )
 
 _HELP_TOKENS: tuple[str, ...] = ("--help", "-h", "help")
 BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)
 _SCAN_GATE_COMMANDS: tuple[str, ...] = ("scan", "gate")
 _SCAN_GATE_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unsandboxed",)
+_GATE_ONLY_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unverified-receipts",)
 _SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner",)
 _PORCELAIN_COMMANDS: tuple[str, ...] = (
     "scan-reconstruct",
@@ -61,6 +63,16 @@ _PLUMBING_VALUE_FLAGS: tuple[str, ...] = (
     "--mode",
 )
 VALID_FLAGS: tuple[str, ...] = _PORCELAIN_VALUE_FLAGS + _PLUMBING_VALUE_FLAGS
+_RECORD_AUDIT_VALUE_FLAGS: tuple[str, ...] = (
+    "--stage",
+    "--report",
+    "--legacy-repo",
+    "--unit",
+    "--run-dir",
+    "--map",
+    "--builder-family",
+    "--auditor-family",
+)
 _REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]] = {
     "scan-reconstruct": ("--legacy-repo",),
     "approve-audit-map": ("--legacy-repo",),
@@ -75,6 +87,7 @@ _REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]] = {
     "report": ("--legacy-repo",),
     "doctor": (),
     "init": (),
+    "record-audit": ("--stage", "--report", "--legacy-repo"),
 }
 _PACKET_UNIT_ROLES: tuple[str, ...] = ("kp2a", "kp2b", "kp3")
 _ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
@@ -83,6 +96,7 @@ _ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]] = {
     ("scan", "--test-runner"): ("auto", "pytest", "unittest"),
     ("packet", "--role"): ("kp1a", "kp1c", "kp2a", "kp2b", "kp3", "kp4"),
     ("init", "--mode"): ("api", "host_agent"),
+    ("record-audit", "--stage"): ("kp1c", "kp2b", "kp4"),
 }
 REQUIRED_STAGE_GATES: dict[str, tuple[str, ...]] = {
     "KP0": ("zone_legacy",),
@@ -169,6 +183,8 @@ def _check_gate_stage_conflict(
 
 
 def _allowed_boolean_flags(cmd: str) -> tuple[str, ...]:
+    if cmd == "gate":
+        return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS + _GATE_ONLY_BOOLEAN_FLAGS
     if cmd in _SCAN_GATE_COMMANDS:
         return BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS
     return BOOLEAN_FLAGS
@@ -177,6 +193,8 @@ def _allowed_boolean_flags(cmd: str) -> tuple[str, ...]:
 def _allowed_value_flags(cmd: str) -> tuple[str, ...]:
     if cmd in _PORCELAIN_COMMANDS:
         return _PORCELAIN_VALUE_FLAGS
+    if cmd == "record-audit":
+        return _RECORD_AUDIT_VALUE_FLAGS
     if cmd in _SCAN_GATE_COMMANDS:
         return VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS
     return VALID_FLAGS
@@ -226,8 +244,10 @@ def _parse_flag_pairs(
     return (flags, tuple(findings))
 
 
-def _needs_packet_unit(cmd: str, flags: dict[str, str]) -> bool:
+def _needs_conditional_unit(cmd: str, flags: dict[str, str]) -> bool:
     if cmd == "packet" and flags.get("--role") in _PACKET_UNIT_ROLES:
+        return True
+    if cmd == "record-audit" and flags.get("--stage") == "kp2b":
         return True
     return False
 
@@ -237,7 +257,7 @@ def _check_required_flags(cmd: str, flags: dict[str, str]) -> tuple[Finding, ...
     for flag in _REQUIRED_FLAGS_BY_CMD.get(cmd, ()):
         if flag not in flags:
             findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", flag, f"{flag} required"))
-    if _needs_packet_unit(cmd, flags) and "--unit" not in flags:
+    if _needs_conditional_unit(cmd, flags) and "--unit" not in flags:
         findings.append(_make_finding("CLI_MISSING_REQUIRED_FLAG", "--unit", "--unit required"))
     return tuple(findings)
 

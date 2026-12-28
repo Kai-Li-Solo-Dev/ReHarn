@@ -1,4 +1,4 @@
-# ReHarn AI Agent Playbook (v0.4.1)
+# ReHarn AI Agent Playbook (v0.5.0)
 
 > [English](agent-playbook.md) | **繁體中文**
 
@@ -30,7 +30,7 @@ ReHarn 是一個 fail-closed 的手術式 Clean-Room 重構 Harness。每一輪�
 - **Maintainer 留在主對話與人類協作。**
 - **允許**：
   - 閱讀任何專案檔案、`SurfaceBaseline`、`reconstruction_map.md`、`structure_map.md`、`design.md`、`test_blind.py`、`AuditReport`、`HumanCard` 與 CLI 收據，以檢視、診斷並向人類說明結果。
-  - 執行 ReHarn 確定性閘門、測試與 CLI 指令，並如實回報確切 exit code 與 findings。
+  - 執行 ReHarn 確定性閘門、測試與 14 個 CLI 指令（包含 `reharn doctor`、`reharn scan`、`reharn packet`、`reharn record-audit`、`reharn gate kp1|kp3|kp4`、`reharn export-patch`、`reharn report`；`gate kp3`/`kp4` 預設強制驗收 KP1c/KP2b 跨家族稽核收據與 `legacy_root` 雜湊完整性），並如實回報確切 exit code 與 findings。
   - 帶領人類完成 KP1a -> KP1b 三視角審閱，並**僅在取得明確 H1 人類核准後**產出/更新 `structure_map.md`。
   - 派發零歷史的隔離角色，並在角色間轉送退件（bounce）回饋。
 - **嚴格禁止（絕不代做其他角色的工作）**：

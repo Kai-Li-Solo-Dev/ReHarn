@@ -1,11 +1,11 @@
-# ReHarn Maintainer Runbook (Host-Agent Zero-API Mode, v0.4.2)
+# ReHarn Maintainer Runbook (Host-Agent Zero-API Mode, v0.5.0)
 
 > **English** | [繁體中文](maintainer.zh-TW.md)
 
 This runbook is the step-by-step operational SOP for the **Maintainer** operating ReHarn inside a host AI coding agent (Antigravity, Claude Code, Cursor) without raw HTTP API endpoints.  
 Read [`docs/agent-playbook.md`](agent-playbook.md) first for the non-negotiable rules.
 
-> **Current CLI Status (v0.4.2)**: All **C1–C6 Host-Agent Zero-LLM Plumbing CLI verbs** (`reharn doctor`, `reharn init`, `reharn scan`, `reharn gate kp1|kp3|kp4`, `reharn packet --role ...`, `reharn export-patch`, `reharn report`) are now live alongside the 6 All-API Porcelain verbs! Pass `--json` for machine-readable receipts and `--run-dir` / `--map` / `--overlay` when working in custom run directories (e.g. `benchmarks/.runs/<repo>`). The Python recipes in Section 5 remain as reference equivalents.
+> **Current CLI Status (v0.5.0)**: All **14 CLI verbs** (6 All-API Porcelain verbs + 8 Host-Agent Zero-LLM Plumbing verbs: `reharn doctor`, `reharn init`, `reharn scan`, `reharn gate kp1|kp3|kp4`, `reharn packet --role ...`, `reharn record-audit`, `reharn export-patch`, `reharn report`) are live! Pass `--json` for machine-readable receipts and `--run-dir` / `--map` / `--overlay` when working in custom run directories (e.g. `benchmarks/.runs/<repo>`). `gate kp3`/`kp4` enforce KP1c/KP2b receipt custody, single-file `--noconftest` blind staging, pre-execution blind-test AST gating, zero-dark enforcement, and KP0 `legacy_root` hash integrity by default.
 
 ---
 
@@ -18,9 +18,9 @@ Read [`docs/agent-playbook.md`](agent-playbook.md) first for the non-negotiable 
    - Read-only baseline: `benchmarks/repos/<repo>` (shallow clone; `git status` must stay clean throughout the entire run).
    - Dedicated venv: `benchmarks/.venvs/<repo>` created with **system Python**:
      ```bash
-     uv venv --python /usr/bin/python3 benchmarks/.venvs/<repo>
+     uv venv --seed --python /usr/bin/python3 benchmarks/.venvs/<repo>
      ```
-     > **Gotcha #1**: Never use standalone `uv` CPython (`~/.local/share/uv/...`) for `target_venv` — it can fail `execvp` inside `bwrap`. Always pin `--python /usr/bin/python3`.
+     > **Gotcha #1**: Always pass `--seed` (so `pip` is available for KP4 `pip wheel` publish gates; `reharn doctor --venv` verifies `pip` via read-only filesystem inspection) and pin `--python /usr/bin/python3` (never standalone `uv` CPython `~/.local/share/uv/...`, which can fail `execvp` inside `bwrap`).
    - Run directory (gitignored): `benchmarks/.runs/<repo>/` containing:
      - `units/<unit_id>/{design.md, test_blind.py}`
      - `overlay/<relative/file.py>` (**ONLY** reconstructed `.py` files — NO `.pyc`, NO `__pycache__`, NO `.build_manifest.json`!)

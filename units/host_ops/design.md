@@ -1,270 +1,144 @@
-# Unit Design: `host_ops` (`reharn/units/host_ops.py`)
+# Unit Design: `host_ops`
 
-## 1. Unit Contract & Identity
+## Exact Imports (`unit_preamble`)
+```python
+from __future__ import annotations
 
-- **Unit ID**: `host_ops`
-- **Order**: `22`
-- **File**: `reharn/units/host_ops.py`
-- **Zone**: `unit` (Zero-LLM Host-Agent Plumbing)
-- **Cut Scope**: `adapt`
-- **Depends On**:
-  - `reharn.core.ir_core` (`BLOCKING_SEVERITIES`, `FactEnvelope`, `Finding`, `RoleSpec`, `UncheckedItem`, `seal_envelope`)
-  - `reharn.core.ports_core` (`SandboxDriver`)
-  - `reharn.core.role_contract_core` (`build_role_packet_contract`)
-  - `reharn.core.map_core` (`parse_structure_map`)
-  - `reharn.core.pipeline_core` (`resolve_workspace_layout`, `format_cli_receipt`)
-  - `reharn.adapters.registry` (`get_sandbox_driver`)
-  - `reharn.units.repo_io` (`read_repo_file_bounded`, `write_atomic_text`)
-  - `reharn.units.trust_store_io` (`resolve_trust_root`)
-- **Forbidden Imports (Hard Isolation)**:
-  - MUST NEVER import `model_gateway`, `room_runner`, `local_gates`, `stage_baseline_map`, `stage_unit_verify`, `cli`, or any adapter module directly (`reharn.adapters.sandbox.*`, `reharn.adapters.lang.*`). All sandbox access MUST go through `reharn.adapters.registry.get_sandbox_driver`.
-- **Allowed Env**: `["PATH"]`
-  - **Static Env Discipline**: NEVER reference bare `os.environ`, `os.environ[...]`, or `if "PATH" in os.environ:`. If `PATH` is read, use ONLY `os.environ.get("PATH", "")`.
-- **Allowed Meta Imports**: `["os", "pathlib", "shutil", "subprocess", "sys"]`
-  - **No `open` / No `tempfile`**: Builtin `open(...)` and `tempfile` are NOT in `allowed_meta_imports`. Use `repo_io.read_repo_file_bounded(...)` for bounded repo/map text reads, `repo_io.write_atomic_text(path, content)` for atomic writes, and `os.access(..., os.W_OK)` for writability checks.
-- **Target Policy / TCB Limits**:
-  - Pure Python stdlib (`stdlib_only = true`, `allowed_third_party = []`)
-  - `max_cc = 6` per function
-  - `max_nesting = 3` per function
-  - `max_lines = 25` per function
-  - `forbid_inline_branch = true` (`0` `ast.IfExp` ternary expressions)
-  - `require_load_purity = true` (`0` module-level load events; only literals/constants at top level)
+import json
+import os
+import pathlib
+import subprocess
 
----
+from reharn.adapters.registry import get_sandbox_driver, get_toolchain_supply
+from reharn.core.ir_core import (
+    BLOCKING_SEVERITIES,
+    AuditReport,
+    FactEnvelope,
+    Finding,
+    compute_fingerprint,
+    seal_envelope,
+)
+from reharn.core.map_core import (
+    parse_ir_definitions,
+    parse_structure_map,
+    slice_unit_order,
+)
+from reharn.core.pipeline_core import (
+    format_cli_receipt,
+    resolve_workspace_layout,
+    verify_kp3_audit_seal,
+)
+from reharn.core.role_contract_core import build_role_packet_contract
+from reharn.core.verify_core import parse_audit_report, verify_auditor_report
+from reharn.units.repo_io import read_repo_file_bounded, write_atomic_text
+from reharn.units.trust_store_io import resolve_trust_root
+```
+Pure stdlib only. `allowed_env = ["PATH"]`, `allowed_meta_imports = ["os", "pathlib", "shutil", "subprocess", "sys"]` (NO builtin `open()`, NO `tempfile`, NO `ast.IfExp`, NO direct imports from `reharn.adapters.sandbox.*` or `reharn.adapters.lang.*`).
 
-## 2. Exact Public Signatures & IR `Finding` Schema
-
+## Public Signatures (from `structure_map.md`)
 ```python
 def run_role_packet(role_alias: str, legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
 def run_host_doctor(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
 def run_host_init(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
+def run_record_audit(stage: str, legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
 ```
 
-All `Finding` instances MUST use the exact 6-field `ir_core.Finding` dataclass:
+## Constants
+- `_UNIT_ID = "host_ops"`, `_TRUST_TIER = "HOST_PLUMBING"`
+- `_VALID_INIT_MODES = ("host_agent", "api")`
+- `_VALID_AUDIT_STAGES = ("kp1c", "kp2b", "kp4")`
+- `_STAGE_TO_SCOPE = {"kp1c": "KP1c_map", "kp2b": "KP2b_unit", "kp4": "KP4_patch_security"}`
+- `_FORBIDDEN_UNIT_TOKENS = ("/", "\\", "..", "\x00")`
+- `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024`
+- `_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024`
+- `_MAX_AUDIT_READ_BYTES = 4 * 1024 * 1024`
+- `_KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")`
+- `_DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")`
+- `_REPO_ARTIFACT_KEYS`, `_HOST_AGENT_TEMPLATE`, `_API_TEMPLATE` preserved verbatim from `0.4.4`.
 
-```python
-Finding(
-    code="<CODE>",
-    severity="BLOCKING" | "WARNING",
-    unit_id="host_ops",
-    pointer="<specific path, flag, or role>",
-    message="<concise diagnostic message>",
-    suggestion="<actionable remediation step>",
-)
-```
+## Function Specifications
 
-All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normalize option keys via `key.lstrip("-")` so callers passing either `("--unit", "foo")` or `("unit", "foo")` behave identically. Boolean flags (`--json`) treat `"true"`, `"1"`, `"yes"`, `""` (when flag present) as `True` and `"false"`, `"0"`, `"no"` as `False`.
+### 1. `run_role_packet(role_alias: str, legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]`
+- Preserves exact `0.4.4` behavior:
+  - Validates `--unit` when provided (`_validate_unit_id` rejects empty, leading `.`, `/`, `\`, `..`, `\x00`).
+  - Resolves paths via `--run-dir` or canonical `resolve_trust_root` + `resolve_workspace_layout`, applying `--map` override.
+  - Collects repo artifacts, unit artifacts (`design.md`, and `test_blind.py` only for non-`kp3` roles), and safe in-tree legacy unit file (`_resolve_safe_legacy_file` using `os.path.realpath` + `commonpath` + `read_repo_file_bounded` denylist enforcement).
+  - Applies `build_role_packet_contract` and physical filename/symlink denylist filtering (`_filter_physical_files`) so `code_builder` never sees `test_blind*`, `kp4.diff`, `surface_baseline.json`, or `decisions.json*`, and `cold_auditor`/`overall_auditor` never see `decisions.json*`.
+  - Returns `(FactEnvelope, format_cli_receipt("packet", ...))`.
 
----
+### 2. `run_host_doctor(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]`
+- Preserves all `0.4.4` checks (`_check_bwrap_driver`, `_check_dev_pts`, `_check_trust_root_writable`, `_check_legacy_git_clean`).
+- **Toolchain Delegation (`--venv`)**:
+  - Replaces legacy `_locate_venv_python` / inline venv logic with `_check_target_venv(venv_path: str) -> tuple[str, list[Finding]]` delegating directly to `get_toolchain_supply("python").check_toolchain(venv_path)`.
+  - If `get_toolchain_supply("python")` or `check_toolchain` raises an exception, fails closed with `("missing", [_make_finding("DOCTOR_TOOLCHAIN_UNAVAILABLE", "BLOCKING", venv_path, str(exc), ...)])`.
+  - Otherwise returns `(venv_status, list(tc_findings))`, appends `("venv_python", venv_status)` to `details`, and extends `findings`.
+- Never mutates `legacy_root`. Returns `(FactEnvelope, format_cli_receipt("doctor", ...))`.
 
-## 3. Detailed Function Specifications
+### 3. `run_host_init(opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]`
+- Preserves exact `0.4.4` behavior:
+  - Supports `--mode host_agent` (default) and `--mode api` (5 role endpoints with cross-family diversity, zero `[target_policy]` keys).
+  - Rejects unknown modes with `INIT_INVALID_MODE`.
+  - When `--output` is provided, refuses to overwrite existing files (`INIT_TARGET_EXISTS`) and writes atomically via `write_atomic_text`.
 
-### 3.1 C2: `run_role_packet(role_alias, legacy_root, opts)`
+### 4. `run_record_audit(stage: str, legacy_root: str, opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]`
+- **KP1c F4 File Reading Rule**: All reads of the report JSON, `structure_map.md`, `surface_baseline.json`, `design.md`, `test_blind.py`, `kp4.diff`, and `index.json` MUST use `pathlib.Path(path).read_text(encoding="utf-8")` via `_read_utf8_bounded(path, _MAX_AUDIT_READ_BYTES)` — NEVER builtin `open()` and NEVER `read_repo_file_bounded` (which denies `test_blind.py`).
+- **Stage & Option Resolution**:
+  - Resolves `norm_stage = stage.strip().lower()`; if empty, falls back to `(_opt_get(opts, "stage") or "").strip().lower()`.
+  - Rejects stages not in `("kp1c", "kp2b", "kp4")` with blocking `RECORD_AUDIT_INVALID_STAGE`.
+  - Requires `--report` pointing to a readable UTF-8 file (`RECORD_AUDIT_REPORT_MISSING` if absent/unreadable).
+  - Parses report via `parse_audit_report(raw_json)` (`RECORD_AUDIT_PARSE_ERROR` on `ValueError`).
+  - Checks `report.scope == _STAGE_TO_SCOPE[norm_stage]` (`RECORD_AUDIT_SCOPE_MISMATCH` if mismatched).
+  - Resolves `base_dir` from `--run-dir` if provided, else `resolve_trust_root(legacy_root)` + `resolve_workspace_layout(trust_root, repo_id, unit_id)["repo_dir"]` (`RECORD_AUDIT_LAYOUT_ERROR` on `ValueError`).
+  - Resolves `map_path` from `--map` if provided, else `os.path.join(base_dir, "structure_map.md")`.
+  - Resolves `builder_family = (_opt_get(opts, "builder-family") or "").strip()` and `auditor_family = (_opt_get(opts, "auditor-family") or "").strip()`; if `auditor_family` is empty, defaults to `report.auditor_family.strip()`.
+- **Per-Stage Target Loading & Expected Fingerprints**:
+  - `kp1c` (`scope_id = "map"`):
+    - Reads `structure_map.md` (missing -> `RECORD_AUDIT_TARGET_MISSING`).
+    - `source_texts`: `(("structure_map.md", map_text),)` plus `("surface_baseline.json", baseline_text)` if `<base_dir>/metadata/surface_baseline.json` or `<base_dir>/surface_baseline.json` exists.
+    - `expected_fps`: `(("structure_map.md", compute_fingerprint(map_text.encode("utf-8"))),)` plus `("surface_baseline.json", compute_fingerprint(baseline_text.encode("utf-8")))` if `surface_baseline.json` exists and is present in `report.target_fingerprints`.
+  - `kp2b` (`scope_id = unit_id`):
+    - Requires `--unit` (`RECORD_AUDIT_MISSING_UNIT` if missing) validated by `_validate_unit_id` (`PACKET_INVALID_UNIT_ID` / blocking if invalid).
+    - Reads `structure_map.md`, `<base_dir>/units/<unit_id>/design.md`, and `<base_dir>/units/<unit_id>/test_blind.py` via `_read_utf8_bounded` (`RECORD_AUDIT_TARGET_MISSING` if any missing).
+    - Computes `unit_slice = slice_unit_order(units, unit_id, parse_ir_definitions(map_text), surfaces)` from `parse_structure_map(map_text)` (`RECORD_AUDIT_MAP_ERROR` on `ValueError`).
+    - Computes `design_fp = compute_fingerprint(design_md.encode("utf-8"))`, `test_fp = compute_fingerprint(test_src.encode("utf-8"))`.
+    - `source_texts`: `(("structure_map.md", map_text), ("design.md", design_md), ("test_blind.py", test_src))`.
+    - `expected_fps`: `(("slice_fp", unit_slice.slice_fp), ("design_fp", design_fp), ("test_fp", test_fp))`.
+  - `kp4` (`scope_id = "kp4"`):
+    - Reads `structure_map.md` and `<base_dir>/metadata/kp4.diff` via `_read_utf8_bounded` (`RECORD_AUDIT_TARGET_MISSING` if either missing).
+    - `source_texts`: `(("structure_map.md", map_text), ("kp4.diff", diff_text))`.
+    - `expected_fps`: `(("structure_map.md", map_fp), ("kp4.diff", diff_fp))`.
+- **Verification**:
+  - Calls `verify_auditor_report(report, source_texts, expected_fps, builder_family, auditor_family, ())`.
+  - For `kp2b`, additionally calls `verify_kp3_audit_seal(slice_fp, design_fp, test_fp, report)`; if `not ok_seal`, appends blocking `RECORD_AUDIT_SEAL_INVALID`.
+  - If `report.verdict.upper() != "PASS"` and no blocking finding exists yet, appends blocking `RECORD_AUDIT_VERDICT_FAIL`.
+  - If any blocking finding is present: **fails closed without writing any receipt or modifying `index.json`**.
+- **Atomic Persistence (on PASS with zero blocking findings)**:
+  - Computes `expected_fp = compute_fingerprint(raw_report.encode("utf-8"))`.
+  - Atomically writes `raw_report` to `<base_dir>/metadata/receipts/<stage>_<scope_id>.json` via `write_atomic_text`.
+  - Loads existing `<base_dir>/metadata/receipts/index.json` via `_read_utf8_bounded` (defaulting to `{}` if absent or malformed), sets `index[f"{stage}:{scope_id}"]` to:
+    ```json
+    {
+      "auditor_family": "<auditor_family>",
+      "builder_family": "<builder_family>",
+      "expected_fp": "<expected_fp>",
+      "receipt_file": "<stage>_<scope_id>.json",
+      "scope": "<report.scope>",
+      "scope_id": "<scope_id>",
+      "stage": "<stage>",
+      "target_fingerprints": [["<k>", "<v>"], ...]
+    }
+    ```
+  - Atomically writes `json.dumps(index, indent=2, sort_keys=True) + "\n"` to `<base_dir>/metadata/receipts/index.json` via `write_atomic_text`.
+  - Returns `(FactEnvelope, format_cli_receipt("record-audit", True, ...))` with details `(stage, scope_id, receipt_path, index_path, expected_fp, builder_family, auditor_family)`.
 
-**Purpose**: Deterministically assemble the read-only artifact packet for a zero-history Host-Agent role (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp3`, `kp4`) while strictly enforcing the blindness wall and legacy-root path confinement.
-
-**Bounded-Read Constants (Module-Level Literals)**:
-- `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024` (4 MiB) — upper bound for reading `structure_map.md` via `repo_io.read_repo_file_bounded`.
-- `_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024` (4 MiB) — upper bound for bounded denylist/readability verification of legacy unit files via `repo_io.read_repo_file_bounded`.
-
-**Supported Options**:
-- `run-dir`: Optional explicit run directory override (containing `structure_map.md`, `surface_baseline.json`, `decisions.json`, `metadata/kp4.diff`, and `units/<unit_id>/`).
-- `map`: Optional explicit path to `structure_map.md` (overrides layout/run-dir map path).
-- `unit`: Required for unit-scoped roles (`kp2a`, `kp2b`, `kp3`); forbidden for repo-level roles (`kp1a`, `kp1c`, `kp4`).
-- `json`: Boolean flag (`"true"` / `"false"`).
-
-**Behavior**:
-1. **`unit_id` Validation (Both `--run-dir` and Canonical Modes)**:
-   - If `unit` option is provided, validate that it is non-empty, contains no `"/"`, `"\\"`, `".."`, or `"\x00"`, and does not start with `"."`.
-   - On invalid `unit_id`, fail closed with:
-     `Finding(code="PACKET_INVALID_UNIT_ID", severity="BLOCKING", unit_id="host_ops", pointer=raw_unit_id, message="invalid unit_id path component", suggestion="pass a plain unit identifier without path separators or '..'")`
-2. **Workspace Resolution**:
-   - **Explicit `--run-dir` mode**: resolve paths relative to `run_dir`:
-     - `structure_map`: `<run_dir>/structure_map.md` (overridden by `--map` if given)
-     - `surface_baseline`: `<run_dir>/metadata/surface_baseline.json` if present, else `<run_dir>/surface_baseline.json`
-     - `decisions`: `<run_dir>/decisions.json`
-     - `kp4_diff`: `<run_dir>/metadata/kp4.diff`
-     - `unit_dir`: `<run_dir>/units/<unit_id>` (when `unit_id` is set)
-   - **Canonical mode (no `--run-dir`)**:
-     - Call `trust_store_io.resolve_trust_root(legacy_root)` -> `(trust_root, repo_id)` and `pipeline_core.resolve_workspace_layout(trust_root, repo_id, unit_id)` -> `dict(layout)` containing ONLY the canonical keys:
-       `build_manifest`, `events_log`, `kp0_scratch`, `overlay_dir`, `reconstruction_map`, `repo_dir`, `structure_map` (and `design_md`, `probe_scratch`, `test_blind_py`, `unit_dir` when `unit_id` is provided).
-     - Catch `ValueError` from `resolve_trust_root` or `resolve_workspace_layout` and fail closed with:
-       `Finding(code="PACKET_LAYOUT_ERROR", severity="BLOCKING", unit_id="host_ops", pointer=legacy_root, message=str(exc), suggestion="verify legacy_root and --unit paths are valid")`
-     - Derive additional artifact paths explicitly from `repo_dir = layout["repo_dir"]`:
-       - `surface_baseline`: `<repo_dir>/metadata/surface_baseline.json` if present, else `<repo_dir>/surface_baseline.json`
-       - `decisions`: `<repo_dir>/decisions.json`
-       - `kp4_diff`: `<repo_dir>/metadata/kp4.diff`
-     - Apply `--map` override to `structure_map` if provided.
-3. **Candidate File Discovery, Bounded Reads & Path Confinement**:
-   - **Repo-level artifact selection**:
-     - For `kp3` (`code_builder`, `role_alias.strip().lower() == "kp3"`): ONLY include `("structure_map.md", os.path.realpath(paths["structure_map"]))` if present on disk. Explicitly OMIT `metadata/kp4.diff`, `surface_baseline.json`, and `decisions.json` from `kp3` candidate read-only files.
-     - For all other roles (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp4`): collect existing files from the explicit allowlist `structure_map.md`, `surface_baseline.json`, `decisions.json`, `metadata/kp4.diff` as `(artifact_key, os.path.realpath(path))` tuples (so backup files like `decisions.json.bak` are never added).
-   - **Unit legacy file confinement (`_find_unit_legacy_file`)**:
-     - When `unit_id` is set and `structure_map.md` exists:
-       - Read `structure_map.md` via `repo_io.read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)` (where `map_real = os.path.realpath(map_path)`, `map_dir = os.path.dirname(map_real)`, `map_name = os.path.basename(map_real)`), catching read/parse errors gracefully and returning `None`.
-       - Parse with `map_core.parse_structure_map(map_text)` and locate the `UnitContract` matching `unit_id`.
-       - Validate `unit.file` via `_resolve_safe_legacy_file(legacy_root, unit.file) -> str`:
-         1. Reject empty strings, `"\x00"`, leading `"/"`, `os.path.isabs(...)`, or any `".."` component in `unit.file.replace("\\", "/").split("/")` (return `""`).
-         2. Resolve `root_real = os.path.realpath(legacy_root)` and `candidate = os.path.realpath(os.path.join(root_real, norm))`.
-         3. Verify `os.path.commonpath([root_real, candidate]) == root_real`, `candidate != root_real`, and `os.path.isfile(candidate)` (rejecting any `..` traversal or symlink escape outside `legacy_root`; return `""` on violation).
-         4. Call `repo_io.read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)` inside `try ... except (ValueError, PermissionError, OSError, UnicodeDecodeError): return ""` to enforce repo denylist checks (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `.git/**`, `.reharn/**`, `**/test_blind.py`, `**/decisions.json`) on both the relative path and resolved symlink target and ensure bounded UTF-8 readability.
-         5. On success return `candidate`; if `_resolve_safe_legacy_file` returns `""`, `_find_unit_legacy_file` fails closed by returning `None` (the violating file is never added to `candidates`).
-   - **Strict `kp3` unit-dir allowlist**:
-     - When `role_alias.strip().lower() == "kp3"`, ONLY inspect `<unit_dir>/design.md` (NEVER scan arbitrary files, hidden swap files like `.test_blind.py.swp`, backup files, symlinks like `notes.txt -> test_blind.py`, or `__pycache__` in `unit_dir`).
-     - For non-`kp3` unit-scoped roles (`kp2a`, `kp2b`), inspect ONLY the explicit unit artifacts `<unit_dir>/design.md` and `<unit_dir>/test_blind.py` (when present on disk).
-   - **Mandatory `os.path.realpath` Resolution**:
-     - Every candidate file path MUST be resolved via `real_path = os.path.realpath(candidate_path)` BEFORE passing `(artifact_key, real_path)` into `role_contract_core.build_role_packet_contract`.
-4. **Contract Delegation & Physical Blindness Wall**:
-   - Delegate strictly to `role_contract_core.build_role_packet_contract(role_alias, unit_id, candidate_files)` returning `(role_spec, allowed_files, stripped_keys)`.
-   - If `build_role_packet_contract` raises `ValueError`, fail closed with:
-     `Finding(code="PACKET_CONTRACT_ERROR", severity="BLOCKING", unit_id="host_ops", pointer=role_alias, message=str(exc), suggestion="verify role alias (kp1a/kp1c/kp2a/kp2b/kp3/kp4) and --unit requirement")`
-   - Apply defense-in-depth physical filtering on `allowed_files` checking BOTH `key` basename and `os.path.basename(os.path.realpath(path))` using a loop/helper over denied token tuples (so `_is_physically_denied` stays well within `CC <= 6`):
-     - `_KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")`: when `role_spec.role == "code_builder"` (`kp3`), physically strip any entry matching any token in `_KP3_DENIED_TOKENS` (covering `test_blind.py`, `.test_blind.py.swp`, `test_blind.py.bak`, `test_blind.py~`, `test_blind.pyc`, `test_blind.cpython-*.pyc`, `kp4.diff`, `surface_baseline.json`, and symlinks targeting any of them).
-     - When `role_spec.role in ("code_builder", "cold_auditor", "overall_auditor")` (`kp1c`, `kp2b`, `kp3`, `kp4`): physically strip any entry whose key basename or realpath basename contains `"decisions.json"` (covering `decisions.json`, `decisions.json.bak`, `.decisions.json.swp`, and symlinks targeting any of them).
-   - The filesystem path of any stripped file MUST NEVER appear in `read_only_files` or anywhere in the emitted receipt.
-5. **Receipt & Envelope**:
-   - `details` tuple MUST include:
-     - `("role", role_spec.role)`
-     - `("stage", role_spec.stage)`
-     - `("read_only_files", json.dumps([p for _, p in filtered_files]))`
-     - `("denied_artifacts", ",".join(role_spec.denied_artifacts))`
-     - `("blindness_contract", blindness_summary)` (concise non-leaking contract statement)
-   - Seal envelope with `seal_envelope("host_ops.packet", "HOST_PLUMBING", checked_scope, (), findings)`.
-   - Format receipt via `pipeline_core.format_cli_receipt("packet", ok, summary, details, findings, as_json)`.
-
----
-
-### 3.2 C5: `run_host_doctor(opts)` (H6 Update)
-
-**Purpose**: Read-only pre-flight environment diagnostics for Host-Agent execution. MUST NEVER mutate `legacy_root` or any repository files.
-
-**Supported Options**:
-- `legacy-repo`: Optional path to legacy repository root.
-- `venv`: Optional path to target Python virtual environment directory.
-- `json`: Boolean flag (`"true"` / `"false"`).
-
-**Checks Performed**:
-1. **`bwrap` Availability & Smoke-Test Diagnostics (H6)**:
-   - Call `adapter_registry.get_sandbox_driver("bwrap").probe_driver("bwrap")`.
-   - If `get_sandbox_driver` or `probe_driver` raises an exception, emit:
-     `Finding(code="DOCTOR_BWRAP_UNAVAILABLE", severity="BLOCKING", unit_id="host_ops", pointer="bwrap", message=str(exc), suggestion="install bubblewrap (bwrap) and ensure it is on PATH")`
-     and return `("missing", [finding])`.
-   - Collect all `BLOCKING` findings (`f.severity.upper() in BLOCKING_SEVERITIES`) from the returned `FactEnvelope`:
-     - If no blocking findings exist, return `("ok", [])`.
-     - If any blocking finding has `code == "DRIVER_SMOKE_FAILED"`, return `("failed", findings)` (distinguishing an installed-but-blocked/failing `bwrap` smoke test from a missing binary).
-     - Otherwise (including `code == "DRIVER_UNAVAILABLE"` or any other blocking driver finding), return `("missing", findings)`.
-   - Record detail `("bwrap", bwrap_status)` (`"ok"`, `"failed"`, or `"missing"`).
-2. **`/dev/pts` Existence**:
-   - Check `os.path.isdir("/dev/pts")`.
-   - If missing, emit:
-     `Finding(code="DOCTOR_DEVPTS_MISSING", severity="WARNING", unit_id="host_ops", pointer="/dev/pts", message="/dev/pts directory not found; PTY tests may skip inside sandbox", suggestion="mount devpts on /dev/pts if PTY test coverage is required")`
-   - Record detail `("dev_pts", "ok" or "missing")`.
-3. **Target Venv Check (when `--venv` provided)**:
-   - Look for `<venv>/bin/python` (fallback `<venv>/bin/python3`).
-   - If missing, emit:
-     `Finding(code="DOCTOR_VENV_MISSING", severity="BLOCKING", unit_id="host_ops", pointer=venv_path, message="target venv python executable not found", suggestion="create a virtualenv with uv venv --python /usr/bin/python3")`
-   - Otherwise resolve `real_py = os.path.realpath(py_path)`.
-   - If `".local/share/uv/"` in `real_py.replace("\\", "/")`:
-     - Emit:
-       `Finding(code="DOCTOR_UV_STANDALONE_PYTHON", severity="WARNING", unit_id="host_ops", pointer=real_py, message="standalone uv CPython fails execvp inside bwrap", suggestion="recreate target venv with: uv venv --python /usr/bin/python3")`
-   - Record detail `("venv_python", real_py)`.
-4. **Trust-Root Writable Check**:
-   - If `--legacy-repo` is provided and `os.path.isdir(legacy_root)`: resolve `(trust_root, _repo_id) = trust_store_io.resolve_trust_root(legacy_root)` (catching `ValueError` and emitting `Finding(code="DOCTOR_TRUST_ROOT_INVALID", severity="BLOCKING", unit_id="host_ops", pointer=legacy_root, message=str(exc), suggestion="pass a valid legacy_root path and writable XDG_STATE_HOME")`) and check writability of the nearest existing ancestor directory via `os.access(ancestor, os.W_OK)`.
-   - If `--legacy-repo` is omitted: check writability of nearest existing ancestor of `os.path.expanduser("~/.local/state")`.
-   - If not writable, emit:
-     `Finding(code="DOCTOR_TRUST_ROOT_UNWRITABLE", severity="BLOCKING", unit_id="host_ops", pointer=checked_dir, message="trust root directory is not writable", suggestion="set XDG_STATE_HOME to a writable directory or fix permissions")`
-   - Record detail `("trust_root_writable", "true" or "false")`.
-5. **Clean `legacy_root` Git Status Check (when `--legacy-repo` provided)**:
-   - If not `os.path.isdir(legacy_root)`: emit:
-     `Finding(code="DOCTOR_LEGACY_MISSING", severity="BLOCKING", unit_id="host_ops", pointer=legacy_root, message="legacy_root directory does not exist", suggestion="pass an existing repository path to --legacy-repo")`
-   - Else if `os.path.exists(os.path.join(legacy_root, ".git"))`:
-     - Run `subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", legacy_root, "status", "--porcelain"], capture_output=True, text=True, check=False, timeout=15)` (using `--no-optional-locks` and `-c core.fsmonitor=false` so doctor never mutates `.git/index` or executes untrusted fsmonitor hooks).
-     - Catch `(subprocess.TimeoutExpired, FileNotFoundError, OSError)` and emit:
-       `Finding(code="DOCTOR_GIT_STATUS_FAILED", severity="BLOCKING", unit_id="host_ops", pointer=legacy_root, message=f"git status failed: {exc}", suggestion="ensure git is installed on PATH and repository is accessible")`
-     - If `returncode != 0`: emit:
-       `Finding(code="DOCTOR_GIT_STATUS_FAILED", severity="BLOCKING", unit_id="host_ops", pointer=legacy_root, message="git status exited non-zero", suggestion="inspect git repository health in legacy_root")`
-     - Else if `stdout.strip()`: emit:
-       `Finding(code="DOCTOR_LEGACY_DIRTY", severity="BLOCKING", unit_id="host_ops", pointer=legacy_root, message="legacy_root has uncommitted changes", suggestion="commit or stash changes in legacy_root before running ReHarn")`
-     - Record detail `("legacy_git_clean", "true" or "false")`.
-
-**Envelope & Receipt**:
-- `ok` is `True` iff zero `BLOCKING` findings exist (`WARNING` findings do not fail `ok`).
-- Seal via `seal_envelope("host_ops.doctor", "HOST_PLUMBING", checked_scope, (), tuple(findings))`.
-- Format via `pipeline_core.format_cli_receipt("doctor", ok, summary, details, tuple(findings), as_json)`.
-
----
-
-### 3.3 C6: `run_host_init(opts)` (H7 Alignment)
-
-**Purpose**: Emit or atomically write a clean host-only `reharn.toml` configuration template without duplicating any `TargetPolicy` keys, with complete 5-role cross-family API endpoints aligned with `model_gateway` OpenAI and Anthropic wire formats.
-
-**Supported Options**:
-- `mode`: `"host_agent"` (default) or `"api"`.
-- `output`: Optional target file path.
-- `json`: Boolean flag (`"true"` / `"false"`).
-
-**Behavior**:
-1. Validate `mode` in `("host_agent", "api")`. If invalid, emit:
-   `Finding(code="INIT_INVALID_MODE", severity="BLOCKING", unit_id="host_ops", pointer=mode, message=f"unsupported init mode: {mode}", suggestion="use --mode host_agent or --mode api")`
-   and return failed `(FactEnvelope, receipt)`.
-2. Build host-only TOML template (MUST parse cleanly with `room_core.parse_harness_config` with zero findings):
-   - MUST NOT contain `[target_policy]` or any `TargetPolicy` key or substring (`lang`, `stdlib_only`, `forbid_inline_branch`, `default_max_cc`, `default_max_nesting`, `default_max_lines`, `allowed_third_party`, `require_load_purity` — avoid even words containing `"lang"` in comments).
-   - `host_agent` template includes:
-     - `[harness]` with `mode = "host_agent"`, `room_driver = "bwrap"`, `network_mode = "offline"`, `max_audit_attempts = 3`, `max_unit_roundtrips = 3`, `max_seam_roundtrips = 2`, `max_room_steps = 20`, `http_timeout_sec = 60`
-     - `[host_agent]` with `zero_history = true`, `cross_model_audit = true`
-   - `api` template (`_API_TEMPLATE`, H7-aligned with `model_gateway`) includes:
-     - `[harness]` with `mode = "api"`, `room_driver = "bwrap"`, `network_mode = "offline"`, `max_audit_attempts = 3`, `max_unit_roundtrips = 3`, `max_seam_roundtrips = 2`, `max_room_steps = 20`, `http_timeout_sec = 60`
-     - All 5 AI role `[[harness.endpoints]]` entries with cross-family diversity, OpenAI `/v1/chat/completions` endpoints for builders, Anthropic `/v1/messages` endpoints for auditors, and allowed env names (`REHARN_BUILDER_API_KEY` / `REHARN_AUDITOR_API_KEY`):
-       1. `role = "restructure_agent"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
-       2. `role = "architect"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
-       3. `role = "code_builder"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
-       4. `role = "overall_auditor"`, `family = "anthropic"`, `endpoint = "https://api.anthropic.com/v1/messages"`, `model = "claude-sonnet-4-20250514"`, `api_key_env = "REHARN_AUDITOR_API_KEY"`
-       5. `role = "cold_auditor"`, `family = "anthropic"`, `endpoint = "https://api.anthropic.com/v1/messages"`, `model = "claude-sonnet-4-20250514"`, `api_key_env = "REHARN_AUDITOR_API_KEY"`
-3. Output handling:
-   - If `output` is provided:
-     - If `os.path.exists(output)`: fail closed with:
-       `Finding(code="INIT_TARGET_EXISTS", severity="BLOCKING", unit_id="host_ops", pointer=output, message="target file already exists; refusing to overwrite", suggestion="remove the existing file or pass a new --output path")`
-       and return `(envelope, receipt)` with `ok=False`.
-     - Otherwise call `repo_io.write_atomic_text(output, template)`.
-     - Set `details = (("mode", mode), ("output", output), ("written", "true"))`.
-   - If `output` is omitted:
-     - Do not write to disk.
-     - Set `details = (("mode", mode), ("written", "false"), ("template", template))`.
-4. Seal via `seal_envelope("host_ops.init", "HOST_PLUMBING", ("host_ops.init",), (), tuple(findings))`.
-5. Format via `pipeline_core.format_cli_receipt("init", ok, summary, details, tuple(findings), as_json)`.
-
----
-
-## 4. Decomposition Plan (Keeping Every Function `CC <= 6`, `nesting <= 3`, `lines <= 25`)
-
-- Constants: `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024`, `_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024`, `_KP3_DENIED_TOKENS = ("test_blind", "kp4.diff", "surface_baseline.json")`, `_DECISIONS_DENIED_ROLES = ("code_builder", "cold_auditor", "overall_auditor")`.
-- `_make_finding(code, severity, pointer, message, suggestion) -> Finding`: build standard `host_ops` `Finding`.
-- `_opt_get(opts, name) -> str | None`: normalize `k.lstrip("-")`, return value or `None`.
-- `_opt_bool(opts, name) -> bool`: parse boolean option value.
-- `_is_blocking(findings) -> bool`: check if any finding has severity in `BLOCKING_SEVERITIES`.
-- `_validate_unit_id(unit_id) -> Finding | None`: reject `/`, `\`, `..`, `\x00`, leading `.`, or blank strings.
-- `_derive_repo_artifacts(repo_dir) -> dict[str, str]`: derive `surface_baseline` (`metadata/surface_baseline.json` fallback `surface_baseline.json`), `decisions` (`decisions.json`), and `kp4_diff` (`metadata/kp4.diff`) from `repo_dir`.
-- `_resolve_packet_paths(legacy_root, unit_id, opts) -> dict[str, str]`: resolve `--run-dir` vs canonical `trust_store_io.resolve_trust_root` + `pipeline_core.resolve_workspace_layout` + `--map`.
-- `_is_safe_rel_file(rel_file) -> str`: normalize separators and reject empty, `\x00`, absolute paths, or `..` segments; return normalized relative path or `""`.
-- `_resolve_safe_legacy_file(legacy_root, rel_file) -> str`: enforce `os.path.realpath(legacy_root)` containment (`commonpath`), `isfile`, and `repo_io.read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)` denylist/bounded-read validation; return resolved realpath or `""`.
-- `_read_map_bounded(map_path) -> str`: read `structure_map.md` via `repo_io.read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)`; return `""` on missing/error.
-- `_find_unit_legacy_file(legacy_root, map_path, unit_id) -> tuple[str, str] | None`: read map via `_read_map_bounded`, parse via `map_core.parse_structure_map`, validate `unit.file` via `_resolve_safe_legacy_file`, and return `(unit.file, safe_real)` or `None`.
-- `_collect_unit_candidates(role_alias, unit_dir) -> list[tuple[str, str]]`: strict allowlist — ONLY `design.md` for `kp3`; `design.md` + `test_blind.py` for `kp2a`/`kp2b` — always resolved via `os.path.realpath`.
-- `_collect_repo_candidates(role_alias, paths) -> list[tuple[str, str]]`: for `kp3`, collect only `structure_map.md` (omitting `kp4.diff`, `surface_baseline.json`, and `decisions.json`); for other roles, collect existing `_REPO_ARTIFACT_KEYS`.
-- `_collect_packet_candidates(role_alias, legacy_root, unit_id, paths) -> tuple[tuple[str, str], ...]`: assemble existing `(key, real_path)` pairs.
-- `_base_has_token(key, path, token) -> bool`: check basename of `key` and `os.path.realpath(path)` for `token`.
-- `_has_any_token(key, path, tokens) -> bool`: iterate over `tokens` calling `_base_has_token` (keeps `_is_physically_denied` at `CC <= 6`).
-- `_is_physically_denied(role, key, path) -> bool`: defense-in-depth check delegating to `_has_any_token(key, path, _KP3_DENIED_TOKENS)` for `code_builder` and `_base_has_token(key, path, "decisions.json")` for `_DECISIONS_DENIED_ROLES`.
-- `_filter_physical_files(role, files) -> tuple[tuple[str, str], ...]`: strip physically denied files.
-- `_classify_bwrap_status(findings) -> str`: return `"ok"` if empty, `"failed"` if any finding has `code == "DRIVER_SMOKE_FAILED"`, else `"missing"`.
-- `_check_bwrap_driver() -> tuple[str, list[Finding]]`: probe `bwrap` via `adapter_registry.get_sandbox_driver` and delegate status classification to `_classify_bwrap_status`.
-- `_check_dev_pts() -> tuple[str, list[Finding]]`: check `/dev/pts`.
-- `_locate_venv_python(venv_path) -> str | None`: locate `<venv>/bin/python` or `<venv>/bin/python3`.
-- `_check_target_venv(venv_path) -> tuple[str, list[Finding]]`: check `<venv>/bin/python`, `realpath`, and `.local/share/uv/`.
-- `_nearest_existing_dir(path) -> str`: walk up parent dirs until existing.
-- `_check_trust_root_writable(legacy_root) -> tuple[str, list[Finding]]`: resolve trust root and check `os.access(..., os.W_OK)`.
-- `_run_git_status(legacy_root) -> tuple[str, list[Finding]]`: run read-only `git --no-optional-locks -c core.fsmonitor=false -C <legacy_root> status --porcelain`.
-- `_check_legacy_git_clean(legacy_root) -> tuple[str, list[Finding]]`: check legacy directory and delegate to `_run_git_status`.
-- `_render_init_template(mode) -> str`: return static host-only TOML template for `host_agent` or `api`.
-- `_handle_init_output(mode, output, template) -> tuple[bool, tuple[tuple[str, str], ...], tuple[Finding, ...], str]`: handle dry-run vs fail-closed atomic write.
-- Public entrypoints: `run_role_packet`, `run_host_doctor`, `run_host_init`.
+## Helper Decomposition (`max_cc <= 6`, `max_nesting <= 3`, `max_lines <= 25`, 0 `ast.IfExp`)
+- `_read_utf8_bounded(path: str, max_bytes: int) -> str | None`
+- `_fail_record_audit(as_json: bool, findings: tuple[Finding, ...], summary: str) -> tuple[FactEnvelope, str]`
+- `_resolve_audit_base_dir(legacy_root: str, unit_id: str | None, opts: tuple[tuple[str, str], ...]) -> tuple[str, str]`
+- `_load_kp1c_targets(base_dir: str, map_path: str, report: AuditReport) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]`
+- `_load_kp2b_targets(base_dir: str, map_path: str, unit_id: str) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]`
+- `_load_kp4_targets(base_dir: str, map_path: str) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]`
+- `_load_stage_targets(stage: str, base_dir: str, map_path: str, unit_id: str | None, report: AuditReport) -> tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], Finding | None]`
+- `_verify_audit_stage(stage: str, report: AuditReport, sources: tuple[tuple[str, str], ...], expected_fps: tuple[tuple[str, str], ...], builder_family: str, auditor_family: str) -> tuple[Finding, ...]`
+- `_load_receipt_index(index_path: str) -> dict[str, object]`
+- `_write_verified_receipt(base_dir: str, stage: str, scope_id: str, raw_report: str, report: AuditReport, builder_family: str, auditor_family: str) -> tuple[str, str, str]`

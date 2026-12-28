@@ -19,9 +19,10 @@ from reharn.core.ir_core import (
     SupplyMount,
     SurfaceBaseline,
     SystemFnResult,
+    TestDiscoveryPlan,
     UncheckedItem,
 )
-from reharn.core.ports_core import LanguageAdapter
+from reharn.core.ports_core import LanguageAdapter, TestSupply, ToolchainSupply
 from reharn.units import repo_io, room_runner, trust_store_io
 
 
@@ -100,30 +101,38 @@ def _compute_surface_tests_fp(
     return ir_core.compute_fingerprint(json.dumps(pairs, sort_keys=True).encode("utf-8"))
 
 
-def _build_surface_baseline(
-    snapshot: RepoSnapshot, inv: PublicSurfaceInventory, test_paths: tuple[str, ...],
-    live_files: tuple[str, ...], unchecked_scope: tuple[UncheckedItem, ...],
-) -> tuple[SurfaceBaseline, str, str]:
-    legacy_fp = ir_core.compute_fingerprint(
-        json.dumps(list(snapshot.file_hashes), sort_keys=True).encode("utf-8")
-    )
-    surface_tests_fp = _compute_surface_tests_fp(snapshot, test_paths)
-    inv_dict = {
+def _serialize_inventory(inv: PublicSurfaceInventory) -> dict[str, object]:
+    return {
         "exports": list(inv.exports),
         "signatures": [[k, v] for k, v in inv.signatures],
         "cli_scripts": [[k, v] for k, v in inv.cli_scripts],
         "env_keys": list(inv.env_keys),
     }
+
+
+def _build_surface_baseline(
+    snapshot: RepoSnapshot, inv: PublicSurfaceInventory, test_paths: tuple[str, ...],
+    live_files: tuple[str, ...], unchecked_scope: tuple[UncheckedItem, ...],
+    baseline_test_count: int,
+) -> tuple[SurfaceBaseline, str, str]:
+    legacy_fp = ir_core.compute_fingerprint(
+        json.dumps(list(snapshot.file_hashes), sort_keys=True).encode("utf-8")
+    )
+    surface_tests_fp = _compute_surface_tests_fp(snapshot, test_paths)
+    inv_dict = _serialize_inventory(inv)
     inv_json = json.dumps(inv_dict, sort_keys=True)
     unchecked_list = [{"item": u.item, "reason": u.reason} for u in unchecked_scope]
     base_dict: dict[str, object] = {
         "legacy_fp": legacy_fp, "surfaces": [], "surface_tests_fp": surface_tests_fp,
         "public_inventory": inv_dict, "live_files": list(live_files),
-        "unchecked_scope": unchecked_list,
+        "unchecked_scope": unchecked_list, "baseline_test_count": baseline_test_count,
     }
     baseline_fp = ir_core.compute_fingerprint(json.dumps(base_dict, sort_keys=True).encode("utf-8"))
     base_dict["baseline_fp"] = baseline_fp
-    baseline = SurfaceBaseline(legacy_fp, (), surface_tests_fp, inv, live_files, baseline_fp, unchecked_scope)
+    baseline = SurfaceBaseline(
+        legacy_fp, (), surface_tests_fp, inv, live_files,
+        baseline_fp, unchecked_scope, baseline_test_count,
+    )
     return (baseline, json.dumps(base_dict, sort_keys=True), inv_json)
 
 
@@ -158,23 +167,42 @@ def _resolve_probe_root(
     return legacy_root
 
 
+def _merge_mounts(
+    base: tuple[SupplyMount, ...], extra: tuple[SupplyMount, ...],
+) -> tuple[SupplyMount, ...]:
+    merged = list(base)
+    seen = set(base)
+    for mount in extra:
+        if mount not in seen:
+            merged.append(mount)
+            seen.add(mount)
+    return tuple(merged)
+
+
 def _execute_kp0_probe(
-    legacy_root: str, kp0_scratch: str, adapter: LanguageAdapter,
-    config: HarnessConfig, spot_table: SpotTable, test_paths: tuple[str, ...],
+    legacy_root: str, kp0_scratch: str, test_supply: TestSupply,
+    toolchain_supply: ToolchainSupply, config: HarnessConfig,
+    spot_table: SpotTable, test_plan: TestDiscoveryPlan,
 ) -> ProbeTrace:
     repo_io.write_atomic_text(f"{kp0_scratch}/.keep", "")
     driver = adapter_registry.get_sandbox_driver(config.room_driver)
-    mounts = driver.resolve_runtime_mounts(legacy_root, config.target_venv, config.wheelhouse_dir)
+    base_mounts = driver.resolve_runtime_mounts(
+        legacy_root, config.target_venv, config.wheelhouse_dir
+    )
+    supply_mounts = toolchain_supply.resolve_supply_mounts(
+        legacy_root, config.target_venv, config.wheelhouse_dir
+    )
+    mounts = _merge_mounts(base_mounts, supply_mounts)
     probe_root = _resolve_probe_root(legacy_root, config.room_driver, mounts)
     nonce = secrets.token_hex(16)
-    argv, stdin_bytes = adapter.build_zone_pytest_invocation(
-        probe_root, test_paths, spot_table, (), nonce, config.target_venv
+    argv, stdin_bytes = test_supply.build_zone_probe_invocation(
+        probe_root, test_plan, spot_table, (), nonce, config.target_venv
     )
     kp0_manifest = _build_kp0_manifest(kp0_scratch, config, mounts)
     exit_code, _out, _err, fd_bytes = room_runner.run_room_probe(
         kp0_manifest, argv, stdin_bytes, config.http_timeout_sec
     )
-    return adapter.parse_fd_trace(fd_bytes, nonce, exit_code)
+    return test_supply.parse_fd_trace(fd_bytes, nonce, exit_code)
 
 
 def _evaluate_kp0_trace(trace: ProbeTrace, test_paths: tuple[str, ...]) -> FactEnvelope:
@@ -212,26 +240,27 @@ def _filter_non_test_python(
 
 
 def _run_kp0_zone(
-    legacy_root: str, kp0_scratch: str, adapter: LanguageAdapter,
+    legacy_root: str, kp0_scratch: str,
+    ports: tuple[LanguageAdapter, TestSupply, ToolchainSupply],
     config: HarnessConfig, snapshot: RepoSnapshot,
 ) -> tuple[FactEnvelope, tuple[str, str, str] | None]:
+    adapter, test_supply, toolchain_supply = ports
     py_files = _filter_python_files(snapshot.files)
     spot_table, _metrics, _loads, unchecked_items = adapter.observe_legacy(py_files)
-    test_paths = adapter.discover_legacy_tests(tuple(p for p, _ in snapshot.files))
-    if not test_paths:
+    plan = test_supply.discover_test_plan(tuple(p for p, _ in snapshot.files), snapshot.files)
+    all_test_paths = tuple(dict.fromkeys(plan.test_paths + plan.doctest_paths))
+    if not all_test_paths:
         raw = _fail_envelope("zone_legacy", "KP0_NO_TESTS", legacy_root, "No legacy tests discovered")
         return (pipeline_core.evaluate_kp_transition("KP0", (raw,)), None)
-    source_files = _filter_non_test_python(py_files, test_paths)
-    inv = adapter.extract_public_surface(
-        source_files, _find_file_text(snapshot.files, "pyproject.toml")
-    )
-    trace = _execute_kp0_probe(legacy_root, kp0_scratch, adapter, config, spot_table, test_paths)
-    kp0_env = _evaluate_kp0_trace(trace, test_paths)
+    source_files = _filter_non_test_python(py_files, plan.test_paths)
+    inv = adapter.extract_public_surface(source_files, _find_file_text(snapshot.files, "pyproject.toml"))
+    trace = _execute_kp0_probe(legacy_root, kp0_scratch, test_supply, toolchain_supply, config, spot_table, plan)
+    kp0_env = _evaluate_kp0_trace(trace, all_test_paths)
     if ir_core.resolve_exit_code((kp0_env,)) != 0:
         return (kp0_env, None)
     live_files = _extract_live_files(spot_table, trace.hit_spots)
     baseline, baseline_json, inv_json = _build_surface_baseline(
-        snapshot, inv, test_paths, live_files, unchecked_items
+        snapshot, inv, all_test_paths, live_files, unchecked_items, trace.cases_passed
     )
     return (kp0_env, (baseline_json, inv_json, baseline.baseline_fp))
 
@@ -249,28 +278,32 @@ def _load_config_safe(
     return (config, None)
 
 
-def _resolve_adapter(lang: str) -> tuple[LanguageAdapter | None, FactEnvelope | None]:
+def _resolve_ports(
+    lang: str,
+) -> tuple[tuple[LanguageAdapter, TestSupply, ToolchainSupply] | None, FactEnvelope | None]:
     try:
         adapter = adapter_registry.get_language_adapter(lang)
+        test_supply = adapter_registry.get_test_supply(lang)
+        toolchain_supply = adapter_registry.get_toolchain_supply(lang)
     except (KeyError, ValueError) as exc:
         raw = _fail_envelope("zone_legacy", "KP0_UNKNOWN_LANG", lang, str(exc))
         return (None, pipeline_core.evaluate_kp_transition("KP0", (raw,)))
-    return (adapter, None)
+    return ((adapter, test_supply, toolchain_supply), None)
 
 
 def _prepare_kp0_inputs(
     legacy_root: str, lang: str,
-) -> tuple[tuple[HarnessConfig, LanguageAdapter] | None, FactEnvelope | None, str]:
+) -> tuple[tuple[HarnessConfig, tuple[LanguageAdapter, TestSupply, ToolchainSupply]] | None, FactEnvelope | None, str]:
     config, cfg_err = _load_config_safe(legacy_root, "zone_legacy")
     if cfg_err is not None:
         return (None, pipeline_core.evaluate_kp_transition("KP0", (cfg_err,)), "KP0 config error")
     if config is None:
         raw = _fail_envelope("zone_legacy", "CONFIG_LOAD_ERROR", legacy_root, "Missing config")
         return (None, pipeline_core.evaluate_kp_transition("KP0", (raw,)), "KP0 config error")
-    adapter, ad_err = _resolve_adapter(lang)
-    if adapter is None:
+    ports, ad_err = _resolve_ports(lang)
+    if ports is None:
         return (None, ad_err, "KP0 unknown language")
-    return ((config, adapter), None, "")
+    return ((config, ports), None, "")
 
 
 def _extract_map_markdown(payload_json: str | None) -> str | None:
@@ -524,9 +557,10 @@ def run_scan_and_reconstruct(legacy_root: str, lang: str) -> tuple[FactEnvelope,
     kp0_inputs, prep_err, prep_msg = _prepare_kp0_inputs(legacy_root, lang)
     if kp0_inputs is None:
         return (prep_err, prep_msg)
-    config, adapter = kp0_inputs
+    config, ports = kp0_inputs
+    adapter = ports[0]
     snapshot = repo_io.read_repo_snapshot(legacy_root, None)
-    kp0_env, kp0_out = _run_kp0_zone(legacy_root, layout["kp0_scratch"], adapter, config, snapshot)
+    kp0_env, kp0_out = _run_kp0_zone(legacy_root, layout["kp0_scratch"], ports, config, snapshot)
     if kp0_out is None:
         return (kp0_env, "KP0 failed")
     baseline_json, inv_json, baseline_fp = kp0_out

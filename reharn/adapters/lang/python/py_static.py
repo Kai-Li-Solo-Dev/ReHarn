@@ -43,18 +43,40 @@ _ENV_MAP_NAMES: frozenset[str] = frozenset({"environ", "environb"})
 _KEY_ENV_METHODS: frozenset[str] = frozenset({"get", "pop", "setdefault"})
 _TRACE_NAMES: frozenset[str] = frozenset({"settrace", "setprofile", "monitoring"})
 _OS_FD_NAMES: frozenset[str] = frozenset({"write", "fdopen"})
+_SYS_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset(
+    {"_getframe", "settrace", "setprofile", "monitoring", "_current_frames"}
+)
+_THREADING_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset({"settrace"})
+_INSPECT_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset({"currentframe", "stack"})
+_OS_PROBE_TAMPER_ATTRS: frozenset[str] = frozenset(
+    {
+        "_exit",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+    }
+)
 
 
 @dataclass
 class _ModuleAliases:
     os_aliases: set[str]
     sys_aliases: set[str]
+    threading_aliases: set[str]
+    inspect_aliases: set[str]
     io_aliases: set[str]
     builtins_aliases: set[str]
     importlib_aliases: set[str]
     direct_env_funcs: set[str]
     direct_env_maps: set[str]
     direct_sys_trace: set[str]
+    direct_probe_tamper: set[str]
+    direct_getattr_funcs: set[str]
     direct_os_fd_funcs: set[str]
     direct_open_funcs: set[str]
     direct_eval_funcs: dict[str, str]
@@ -65,12 +87,16 @@ def _new_aliases() -> _ModuleAliases:
     return _ModuleAliases(
         os_aliases=set(),
         sys_aliases=set(),
+        threading_aliases=set(),
+        inspect_aliases=set(),
         io_aliases=set(),
         builtins_aliases=set(),
         importlib_aliases=set(),
         direct_env_funcs=set(),
         direct_env_maps=set(),
         direct_sys_trace=set(),
+        direct_probe_tamper=set(),
+        direct_getattr_funcs=set(),
         direct_os_fd_funcs=set(),
         direct_open_funcs=set(),
         direct_eval_funcs={},
@@ -105,6 +131,8 @@ def _bind_module_alias(root: str, bound: str, aliases: _ModuleAliases) -> None:
     target = {
         "os": aliases.os_aliases,
         "sys": aliases.sys_aliases,
+        "threading": aliases.threading_aliases,
+        "inspect": aliases.inspect_aliases,
         "io": aliases.io_aliases,
         "builtins": aliases.builtins_aliases,
         "importlib": aliases.importlib_aliases,
@@ -124,6 +152,7 @@ def _record_import_aliases(node: ast.Import, aliases: _ModuleAliases) -> None:
         _bind_module_alias(alias.name, alias.asname, aliases)
         if alias.name == "sys.monitoring":
             aliases.direct_sys_trace.add(alias.asname)
+            aliases.direct_probe_tamper.add(alias.asname)
 
 
 def _record_from_os_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
@@ -135,14 +164,27 @@ def _record_from_os_alias(name: str, bound: str, aliases: _ModuleAliases) -> Non
         return
     if name in _OS_FD_NAMES:
         aliases.direct_os_fd_funcs.add(bound)
+        return
+    if name in _OS_PROBE_TAMPER_ATTRS:
+        aliases.direct_probe_tamper.add(bound)
 
 
 def _record_from_builtin_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
     if name == "open":
         aliases.direct_open_funcs.add(bound)
         return
+    if name == "getattr":
+        aliases.direct_getattr_funcs.add(bound)
+        return
     if name in _FORBIDDEN_EVAL_NAMES:
         aliases.direct_eval_funcs[bound] = name
+
+
+def _record_from_sys_alias(name: str, bound: str, aliases: _ModuleAliases) -> None:
+    if name in _TRACE_NAMES:
+        aliases.direct_sys_trace.add(bound)
+    if name in _SYS_PROBE_TAMPER_ATTRS:
+        aliases.direct_probe_tamper.add(bound)
 
 
 def _record_from_other_alias(
@@ -151,15 +193,19 @@ def _record_from_other_alias(
     bound: str,
     aliases: _ModuleAliases,
 ) -> None:
-    pair = (module, name)
-    if pair == ("io", "open"):
+    if (module, name) == ("io", "open"):
         aliases.direct_open_funcs.add(bound)
         return
-    if pair == ("importlib", "import_module"):
+    if (module, name) == ("importlib", "import_module"):
         aliases.direct_eval_funcs[bound] = "import_module"
         return
-    if module == "sys" and name in _TRACE_NAMES:
-        aliases.direct_sys_trace.add(bound)
+    tamper_map = {
+        "threading": _THREADING_PROBE_TAMPER_ATTRS,
+        "inspect": _INSPECT_PROBE_TAMPER_ATTRS,
+    }
+    attrs = tamper_map.get(module)
+    if attrs is not None and name in attrs:
+        aliases.direct_probe_tamper.add(bound)
 
 
 def _dispatch_from_alias(
@@ -173,6 +219,9 @@ def _dispatch_from_alias(
         return
     if module == "builtins":
         _record_from_builtin_alias(name, bound, aliases)
+        return
+    if module == "sys":
+        _record_from_sys_alias(name, bound, aliases)
         return
     _record_from_other_alias(module, name, bound, aliases)
 
@@ -337,11 +386,29 @@ def _compute_nesting(node: ast.AST, depth: int) -> int:
     return max_depth
 
 
+def _leading_docstring_lines(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    if not fn.body:
+        return 0
+    first = fn.body[0]
+    if not isinstance(first, ast.Expr):
+        return 0
+    val = first.value
+    if not isinstance(val, ast.Constant):
+        return 0
+    if not isinstance(val.value, str):
+        return 0
+    doc_end = first.end_lineno
+    if doc_end is None:
+        doc_end = first.lineno
+    return max(0, doc_end - first.lineno + 1)
+
+
 def _compute_lines(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     end_line = fn.end_lineno
     if end_line is None:
         end_line = fn.lineno
-    return max(1, end_line - fn.lineno + 1)
+    total = max(1, end_line - fn.lineno + 1)
+    return max(1, total - _leading_docstring_lines(fn))
 
 
 def _is_main_guard(stmt: ast.stmt) -> bool:
@@ -698,6 +765,99 @@ def _check_meta_builtins(
             findings.append(_make_finding("DISALLOWED_META_BUILTIN", file_path, f"{file_path}:{node.lineno}", f"Controlled builtin '{name}' not whitelisted", "Remove or whitelist."))
 
 
+def _match_module_tamper_attr(
+    mod_name: str,
+    attr_name: str,
+    aliases: _ModuleAliases,
+) -> str | None:
+    checks = (
+        (aliases.sys_aliases, _SYS_PROBE_TAMPER_ATTRS),
+        (aliases.threading_aliases, _THREADING_PROBE_TAMPER_ATTRS),
+        (aliases.inspect_aliases, _INSPECT_PROBE_TAMPER_ATTRS),
+        (aliases.os_aliases, _OS_PROBE_TAMPER_ATTRS),
+    )
+    for mod_aliases, forbidden_attrs in checks:
+        if mod_name in mod_aliases and attr_name in forbidden_attrs:
+            return f"{mod_name}.{attr_name}"
+    return None
+
+
+def _is_sensitive_module_name(mod_name: str, aliases: _ModuleAliases) -> bool:
+    return (
+        mod_name in aliases.sys_aliases
+        or mod_name in aliases.threading_aliases
+        or mod_name in aliases.inspect_aliases
+        or mod_name in aliases.os_aliases
+    )
+
+
+def _extract_static_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _is_getattr_call(node: ast.Call, aliases: _ModuleAliases) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id == "getattr" or func.id in aliases.direct_getattr_funcs
+    return _is_attr_on_aliases(func, aliases.builtins_aliases, ("getattr",))
+
+
+def _getattr_module_name(node: ast.Call, aliases: _ModuleAliases) -> str | None:
+    if not _is_getattr_call(node, aliases) or len(node.args) < 2:
+        return None
+    obj = node.args[0]
+    if isinstance(obj, ast.Name) and _is_sensitive_module_name(obj.id, aliases):
+        return obj.id
+    return None
+
+
+def _tampered_getattr_target(node: ast.Call, aliases: _ModuleAliases) -> str | None:
+    mod_name = _getattr_module_name(node, aliases)
+    if mod_name is None:
+        return None
+    attr_name = _extract_static_str(node.args[1])
+    if attr_name is None:
+        return f"{mod_name}.<dynamic>"
+    return _match_module_tamper_attr(mod_name, attr_name, aliases)
+
+
+def _probe_tamper_on_node(node: ast.expr, aliases: _ModuleAliases) -> str | None:
+    if isinstance(node, ast.Name):
+        if node.id in aliases.direct_probe_tamper:
+            return node.id
+        return None
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return _match_module_tamper_attr(node.value.id, node.attr, aliases)
+    if isinstance(node, ast.Call):
+        return _tampered_getattr_target(node, aliases)
+    return None
+
+
+def _check_probe_tamper(
+    tree: ast.Module,
+    aliases: _ModuleAliases,
+    unit_id: str,
+    pointer_prefix: str,
+    findings: list[Finding],
+) -> None:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.expr):
+            continue
+        hit = _probe_tamper_on_node(node, aliases)
+        if hit is not None:
+            findings.append(
+                _make_finding(
+                    "FORBIDDEN_PROBE_TAMPER",
+                    unit_id,
+                    f"{pointer_prefix}:{node.lineno}",
+                    f"Probe-tampering primitive '{hit}' is forbidden",
+                    "Remove probe-tampering primitive.",
+                )
+            )
+
+
 def _check_policy_on_file(
     file_path: str,
     tree: ast.Module,
@@ -709,7 +869,9 @@ def _check_policy_on_file(
     if target_policy.forbid_inline_branch:
         _check_inline_branch(file_path, tree, findings)
     _check_top_imports(file_path, tree, target_policy, whitelist, internal_roots, findings)
-    _check_meta_builtins(file_path, tree, _collect_aliases(tree), whitelist, findings)
+    aliases = _collect_aliases(tree)
+    _check_meta_builtins(file_path, tree, aliases, whitelist, findings)
+    _check_probe_tamper(tree, aliases, file_path, file_path, findings)
 
 
 def parse_and_map_python(
@@ -1028,5 +1190,6 @@ def validate_blind_test_ast(
         _check_trace_tamper(node, aliases, findings)
         if isinstance(node, ast.Call):
             _check_blind_call(node, aliases, internal_modules, findings)
+    _check_probe_tamper(tree, aliases, "test_blind.py", "line", findings)
     _check_blind_env_signals(tree, allowed_env, findings)
     return tuple(findings)

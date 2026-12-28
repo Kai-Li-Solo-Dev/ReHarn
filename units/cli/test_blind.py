@@ -63,18 +63,19 @@ class TestCliHelp(unittest.TestCase):
         self.assertIn("Usage: reharn <command> [options]", out)
         for name, _desc, _requires_llm in list_registered_commands():
             self.assertIn(f"  {name} - ", out)
+        self.assertIn("  record-audit - ", out)
         self.assertNotIn("requires --legacy-repo", out)
 
     def test_help_short_flag(self) -> None:
         code, out = cli.run_cli(("-h",))
         self.assertEqual(code, 0)
-        for cmd in ("scan", "gate", "doctor", "init"):
+        for cmd in ("scan", "gate", "doctor", "init", "record-audit"):
             self.assertIn(f"  {cmd} - ", out)
 
     def test_help_verb(self) -> None:
         code, out = cli.run_cli(("help",))
         self.assertEqual(code, 0)
-        for cmd in ("scan", "gate", "doctor", "init"):
+        for cmd in ("scan", "gate", "doctor", "init", "record-audit"):
             self.assertIn(f"  {cmd} - ", out)
 
     def test_command_specific_help_long_and_short(self) -> None:
@@ -105,6 +106,21 @@ class TestCliHelp(unittest.TestCase):
         self.assertNotIn("requires --legacy-repo", out_status)
         self.assertNotIn("doctor", out_status)
 
+    def test_record_audit_specific_help_text_and_json(self) -> None:
+        code_txt, out_txt = cli.run_cli(("record-audit", "--help"))
+        self.assertEqual(code_txt, 0)
+        self.assertIn("Usage: reharn record-audit", out_txt)
+        self.assertIn("  record-audit - ", out_txt)
+        self.assertNotIn("doctor", out_txt)
+
+        code_json, out_json = cli.run_cli(("record-audit", "--help", "--json"))
+        self.assertEqual(code_json, 0)
+        parsed = json.loads(out_json)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["command"], "help")
+        self.assertEqual(parsed["details"]["topic"], "record-audit")
+        self.assertIn("Usage: reharn record-audit", parsed["summary"])
+
     def test_help_json_receipt(self) -> None:
         code, out = cli.run_cli(("--help", "--json"))
         self.assertEqual(code, 0)
@@ -112,7 +128,8 @@ class TestCliHelp(unittest.TestCase):
         self.assertTrue(parsed["ok"])
         self.assertEqual(parsed["command"], "help")
         expected_cmds = {name for name, _desc, _llm in list_registered_commands()}
-        self.assertEqual(len(expected_cmds), 13)
+        self.assertEqual(len(expected_cmds), 14)
+        self.assertIn("record-audit", expected_cmds)
         actual_cmds = set(parsed["details"]["commands"].split(","))
         self.assertEqual(actual_cmds, expected_cmds)
 
@@ -134,6 +151,7 @@ class TestCliHelp(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Usage: reharn <command> [options]", buf.getvalue())
         self.assertIn("  scan - ", buf.getvalue())
+        self.assertIn("  record-audit - ", buf.getvalue())
 
 
 class TestCliPorcelainRouting(unittest.TestCase):
@@ -350,6 +368,111 @@ class TestCliPlumbingRouting(unittest.TestCase):
         self.assertEqual(json.loads(out)["command"], "init")
         self.assertEqual(len(calls), 1)
 
+    def test_record_audit_routing_kp1c_json(self) -> None:
+        calls: list[tuple[str, str, tuple[tuple[str, str], ...]]] = []
+
+        def fake(
+            stage: str, legacy: str, opts: tuple[tuple[str, str], ...]
+        ) -> tuple[FactEnvelope, str]:
+            calls.append((stage, legacy, opts))
+            return (_ok_envelope("record-audit"), '{"command":"record-audit","ok":true}')
+
+        with _patch_attr(host_ops, "run_record_audit", fake):
+            code, out = cli.run_cli(
+                (
+                    "record-audit",
+                    "--stage",
+                    "kp1c",
+                    "--report",
+                    "/tmp/audit.json",
+                    "--legacy-repo",
+                    "/tmp/repo",
+                    "--json",
+                )
+            )
+        self.assertEqual(code, 0)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["command"], "record-audit")
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "kp1c")
+        self.assertEqual(calls[0][1], "/tmp/repo")
+        opts_map = dict(calls[0][2])
+        self.assertEqual(opts_map["--report"], "/tmp/audit.json")
+
+    def test_record_audit_routing_kp2b_with_unit_text(self) -> None:
+        calls: list[tuple[str, str, tuple[tuple[str, str], ...]]] = []
+
+        def fake(
+            stage: str, legacy: str, opts: tuple[tuple[str, str], ...]
+        ) -> tuple[FactEnvelope, str]:
+            calls.append((stage, legacy, opts))
+            return (_ok_envelope("record-audit"), "receipt_recorded")
+
+        with _patch_attr(host_ops, "run_record_audit", fake):
+            code, out = cli.run_cli(
+                (
+                    "record-audit",
+                    "--stage",
+                    "kp2b",
+                    "--unit",
+                    "cli",
+                    "--report",
+                    "/tmp/audit.json",
+                    "--legacy-repo",
+                    "/tmp/repo",
+                    "--builder-family",
+                    "anthropic",
+                    "--auditor-family",
+                    "google",
+                )
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "receipt_recorded")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "kp2b")
+        self.assertEqual(calls[0][1], "/tmp/repo")
+        opts_map = dict(calls[0][2])
+        self.assertEqual(opts_map["--unit"], "cli")
+        self.assertEqual(opts_map["--builder-family"], "anthropic")
+        self.assertEqual(opts_map["--auditor-family"], "google")
+
+    def test_record_audit_negative_missing_or_invalid_args(self) -> None:
+        code_no_report, out_no_report = cli.run_cli(
+            ("record-audit", "--stage", "kp1c", "--legacy-repo", "/tmp/repo", "--json")
+        )
+        self.assertEqual(code_no_report, 1)
+        parsed = json.loads(out_no_report)
+        self.assertFalse(parsed["ok"])
+        self.assertTrue(len(parsed["findings"]) >= 1)
+
+        code_no_unit, out_no_unit = cli.run_cli(
+            (
+                "record-audit",
+                "--stage",
+                "kp2b",
+                "--report",
+                "/tmp/audit.json",
+                "--legacy-repo",
+                "/tmp/repo",
+            )
+        )
+        self.assertEqual(code_no_unit, 1)
+        self.assertTrue(len(out_no_unit) > 0)
+
+        code_bad_stage, _out_bad_stage = cli.run_cli(
+            (
+                "record-audit",
+                "--stage",
+                "kp99",
+                "--report",
+                "/tmp/audit.json",
+                "--legacy-repo",
+                "/tmp/repo",
+            )
+        )
+        self.assertEqual(code_bad_stage, 1)
+
 
 class TestCliSecurityAndExitCodes(unittest.TestCase):
     def test_redacts_secrets_in_summary_and_findings(self) -> None:
@@ -368,6 +491,121 @@ class TestCliSecurityAndExitCodes(unittest.TestCase):
         self.assertNotIn(secret_sk, out)
         self.assertNotIn("secret_token_value_12345", out)
         self.assertIn("REDACTED", out)
+
+    def test_record_audit_redacts_secrets_in_json_and_text(self) -> None:
+        secret_sk = "sk-1234567890abcdefghijklmnop"
+        secret_bearer = "Bearer secret_token_value_12345"
+
+        def fake_json(
+            stage: str, legacy: str, opts: tuple[tuple[str, str], ...]
+        ) -> tuple[FactEnvelope, str]:
+            del stage, legacy, opts
+            env = _error_envelope(
+                "record-audit",
+                "AUDIT_RECEIPT_INVALID",
+                "audit.json",
+                f"leaked {secret_bearer}",
+            )
+            payload = json.dumps(
+                {
+                    "command": "record-audit",
+                    "ok": False,
+                    "summary": f"key={secret_sk}",
+                }
+            )
+            return (env, payload)
+
+        with _patch_attr(host_ops, "run_record_audit", fake_json):
+            code_j, out_j = cli.run_cli(
+                (
+                    "record-audit",
+                    "--stage",
+                    "kp1c",
+                    "--report",
+                    "/tmp/audit.json",
+                    "--legacy-repo",
+                    "/tmp/repo",
+                    "--json",
+                )
+            )
+        self.assertNotEqual(code_j, 0)
+        parsed = json.loads(out_j)
+        self.assertEqual(parsed["command"], "record-audit")
+        self.assertFalse(parsed["ok"])
+        self.assertNotIn(secret_sk, out_j)
+        self.assertNotIn("secret_token_value_12345", out_j)
+        self.assertIn("REDACTED", out_j)
+
+        def fake_text(
+            stage: str, legacy: str, opts: tuple[tuple[str, str], ...]
+        ) -> tuple[FactEnvelope, str]:
+            del stage, legacy, opts
+            env = _error_envelope(
+                "record-audit",
+                "AUDIT_RECEIPT_INVALID",
+                "audit.json",
+                f"auth={secret_bearer}",
+            )
+            return (env, f"failed key={secret_sk}")
+
+        with _patch_attr(host_ops, "run_record_audit", fake_text):
+            code_t, out_t = cli.run_cli(
+                (
+                    "record-audit",
+                    "--stage",
+                    "kp1c",
+                    "--report",
+                    "/tmp/audit.json",
+                    "--legacy-repo",
+                    "/tmp/repo",
+                )
+            )
+        self.assertNotEqual(code_t, 0)
+        self.assertNotIn(secret_sk, out_t)
+        self.assertNotIn("secret_token_value_12345", out_t)
+        self.assertIn("REDACTED", out_t)
+
+    def test_record_audit_unchecked_scope_and_parse_error_sanitization(self) -> None:
+        def fake_unchecked(
+            stage: str, legacy: str, opts: tuple[tuple[str, str], ...]
+        ) -> tuple[FactEnvelope, str]:
+            del stage, legacy, opts
+            return (_unchecked_envelope("record-audit"), "partial_audit")
+
+        with _patch_attr(host_ops, "run_record_audit", fake_unchecked):
+            code_u, out_u = cli.run_cli(
+                (
+                    "record-audit",
+                    "--stage",
+                    "kp1c",
+                    "--report",
+                    "/tmp/audit.json",
+                    "--legacy-repo",
+                    "/tmp/repo",
+                )
+            )
+        self.assertNotEqual(code_u, 0)
+        self.assertIn("partial_audit", out_u)
+
+        secret_sk = "sk-secret1234567890abcdef"
+        code_p, out_p = cli.run_cli(
+            (
+                "record-audit",
+                "--stage",
+                "kp1c",
+                "--report",
+                "/tmp/audit.json",
+                "--legacy-repo",
+                "/tmp/repo",
+                secret_sk,
+                "--json",
+            )
+        )
+        self.assertEqual(code_p, 1)
+        parsed = json.loads(out_p)
+        self.assertFalse(parsed["ok"])
+        self.assertNotIn(secret_sk, out_p)
+        self.assertIn("REDACTED", out_p)
 
     def test_json_redaction_preserves_valid_json_for_unquoted_and_quoted_tokens(
         self,
@@ -509,6 +747,28 @@ class TestCliRealPlumbingSmoke(unittest.TestCase):
             self.assertIsInstance(code_pkt, int)
             parsed_pkt = json.loads(out_pkt)
             self.assertEqual(parsed_pkt["command"], "packet")
+
+    def test_real_record_audit_missing_report_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as run_dir:
+            missing_report = os.path.join(tmp, "missing_audit.json")
+            code, out = cli.run_cli(
+                (
+                    "record-audit",
+                    "--stage",
+                    "kp1c",
+                    "--report",
+                    missing_report,
+                    "--legacy-repo",
+                    tmp,
+                    "--run-dir",
+                    run_dir,
+                    "--json",
+                )
+            )
+            self.assertNotEqual(code, 0)
+            parsed = json.loads(out)
+            self.assertEqual(parsed["command"], "record-audit")
+            self.assertFalse(parsed["ok"])
 
 
 if __name__ == "__main__":

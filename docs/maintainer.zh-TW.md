@@ -1,11 +1,11 @@
-# ReHarn Maintainer 操作手冊（Host-Agent Zero-API 模式，v0.4.2）
+# ReHarn Maintainer 操作手冊（Host-Agent Zero-API 模式，v0.5.0）
 
 > [English](maintainer.md) | **繁體中文**
 
 本手冊是 **Maintainer** 在宿主 AI 編碼代理（Antigravity、Claude Code、Cursor）內以零外部 API 端點方式操作 ReHarn 的逐步作業 SOP。  
 請先閱讀 [`docs/agent-playbook.zh-TW.md`](agent-playbook.zh-TW.md) 以掌握不可妥協的角色規範。
 
-> **目前 CLI 狀態（v0.4.2+）**：全部 **C1–C6 Host-Agent Zero-LLM Plumbing CLI 指令**（`reharn doctor`、`reharn init`、`reharn scan`、`reharn gate kp1|kp3|kp4`、`reharn packet --role ...`、`reharn export-patch`、`reharn report`）皆已上線。加上 `--json` 可取得機器可讀收據，在自訂工作目錄（如 `benchmarks/.runs/<repo>`）下搭配 `--run-dir` / `--map` / `--overlay` 使用。第 5 節的 Python 範本保留作為等效參考。
+> **目前 CLI 狀態（v0.5.0）**：全部 **14 個 CLI 指令**（6 個 All-API Porcelain + 8 個 Host-Agent Zero-LLM Plumbing：`reharn doctor`、`reharn init`、`reharn scan`、`reharn gate kp1|kp3|kp4`、`reharn packet --role ...`、`reharn record-audit`、`reharn export-patch`、`reharn report`）皆已上線。加上 `--json` 可取得機器可讀收據，在自訂工作目錄（如 `benchmarks/.runs/<repo>`）下搭配 `--run-dir` / `--map` / `--overlay` 使用。`gate kp3`/`kp4` 預設強制驗收 KP1c/KP2b 稽核收據、單檔 `--noconftest` 盲測隔離、執行前盲測 AST 檢查、零暗點阻擋與 KP0 `legacy_root` 雜湊完整性。
 
 ---
 
@@ -18,9 +18,9 @@
    - 唯讀基準：`benchmarks/repos/<repo>`（shallow clone；全程 `git status` 必須保持乾淨）。
    - 專用 venv：`benchmarks/.venvs/<repo>`，以**系統 Python** 建立：
      ```bash
-     uv venv --python /usr/bin/python3 benchmarks/.venvs/<repo>
+     uv venv --seed --python /usr/bin/python3 benchmarks/.venvs/<repo>
      ```
-     > **踩雷 #1**：`target_venv` 絕不要用 standalone `uv` CPython（`~/.local/share/uv/...`），它在 `bwrap` 內可能 `execvp` 失敗；務必鎖定 `--python /usr/bin/python3`。
+     > **踩雷 #1**：務必加上 `--seed`（讓 KP4 `pip wheel` 發布閘門有 `pip` 可用，`reharn doctor --venv` 會以純唯讀方式檢查 `pip`），並鎖定 `--python /usr/bin/python3`（絕不要用 standalone `uv` CPython `~/.local/share/uv/...`，它在 `bwrap` 內可能 `execvp` 失敗）。
    - 執行目錄（已 gitignore）：`benchmarks/.runs/<repo>/`，結構如下：
      - `units/<unit_id>/{design.md, test_blind.py}`
      - `overlay/<relative/file.py>`（**僅放**重構後的 `.py` 檔——絕不放 `.pyc`、`__pycache__` 或 `.build_manifest.json`！）

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from reharn.adapters.lang.python import py_static, py_zone_probe
+from reharn.adapters.lang.python import py_static, py_toolchain, py_zone_probe
 from reharn.adapters.sandbox import mount_builder, room_driver
 from reharn.core.ports_core import (
     LanguageAdapter,
     SandboxDriver,
+    TestSupply,
+    ToolchainSupply,
     resolve_plugin_id,
     validate_language_adapter,
     validate_sandbox_driver,
+    validate_test_supply,
+    validate_toolchain_supply,
 )
 
 _LANG_OPS: tuple[str, ...] = (
@@ -19,9 +23,19 @@ _LANG_OPS: tuple[str, ...] = (
     "validate_signatures",
     "extract_static_env",
     "validate_blind_test_ast",
-    "discover_legacy_tests",
-    "build_zone_pytest_invocation",
+)
+
+_TEST_SUPPLY_OPS: tuple[str, ...] = (
+    "discover_test_plan",
+    "stage_blind_test_path",
+    "build_zone_probe_invocation",
     "parse_fd_trace",
+)
+
+_TOOLCHAIN_SUPPLY_OPS: tuple[str, ...] = (
+    "check_toolchain",
+    "resolve_supply_mounts",
+    "build_check_steps",
     "build_publish_steps",
 )
 
@@ -35,6 +49,7 @@ _SANDBOX_OPS: tuple[str, ...] = (
 
 
 def list_installed_languages() -> tuple[str, ...]:
+    """Return installed language adapter identifiers."""
     return ("python",)
 
 
@@ -48,14 +63,11 @@ def _build_python_adapter() -> LanguageAdapter:
         validate_signatures=py_static.validate_python_signatures,
         extract_static_env=py_static.extract_static_env_signals,
         validate_blind_test_ast=py_static.validate_blind_test_ast,
-        discover_legacy_tests=py_zone_probe.discover_legacy_tests,
-        build_zone_pytest_invocation=py_zone_probe.build_zone_pytest_invocation,
-        parse_fd_trace=py_zone_probe.parse_verified_fd_trace,
-        build_publish_steps=py_zone_probe.build_publish_gate_steps,
     )
 
 
 def get_language_adapter(lang: str) -> LanguageAdapter:
+    """Resolve and validate the language adapter for the given language."""
     ok, resolved = resolve_plugin_id(lang, list_installed_languages(), "language")
     if not ok:
         raise ValueError(f"unsupported language adapter: {lang}")
@@ -65,7 +77,50 @@ def get_language_adapter(lang: str) -> LanguageAdapter:
     return _build_python_adapter()
 
 
+def _build_python_test_supply() -> TestSupply:
+    return TestSupply(
+        discover_test_plan=py_zone_probe.discover_test_plan,
+        stage_blind_test_path=py_zone_probe.stage_blind_test_path,
+        build_zone_probe_invocation=py_zone_probe.build_zone_probe_invocation,
+        parse_fd_trace=py_zone_probe.parse_verified_fd_trace,
+    )
+
+
+def get_test_supply(lang: str) -> TestSupply:
+    """Resolve and validate the test supply port for the given language."""
+    ok, resolved = resolve_plugin_id(lang, list_installed_languages(), "language")
+    if not ok:
+        raise ValueError(f"unsupported test supply: {lang}")
+    findings = validate_test_supply(resolved, _TEST_SUPPLY_OPS)
+    if findings:
+        raise ValueError(f"invalid test supply {resolved}: {findings[0].message}")
+    return _build_python_test_supply()
+
+
+def _build_python_toolchain_supply() -> ToolchainSupply:
+    return ToolchainSupply(
+        check_toolchain=py_toolchain.check_python_toolchain,
+        resolve_supply_mounts=py_toolchain.resolve_python_supply_mounts,
+        build_check_steps=py_toolchain.build_python_check_steps,
+        build_publish_steps=py_toolchain.build_publish_gate_steps,
+    )
+
+
+def get_toolchain_supply(lang: str) -> ToolchainSupply:
+    """Resolve and validate the toolchain supply port for the given language."""
+    ok, resolved = resolve_plugin_id(lang, list_installed_languages(), "language")
+    if not ok:
+        raise ValueError(f"unsupported toolchain supply: {lang}")
+    findings = validate_toolchain_supply(resolved, _TOOLCHAIN_SUPPLY_OPS)
+    if findings:
+        raise ValueError(
+            f"invalid toolchain supply {resolved}: {findings[0].message}"
+        )
+    return _build_python_toolchain_supply()
+
+
 def list_installed_room_drivers() -> tuple[str, ...]:
+    """Return installed sandbox room driver identifiers."""
     return ("bwrap", "seatbelt", "clean_dir")
 
 
@@ -80,6 +135,7 @@ def _build_sandbox_driver() -> SandboxDriver:
 
 
 def get_sandbox_driver(driver_name: str) -> SandboxDriver:
+    """Resolve and validate the sandbox driver for the given driver name."""
     ok, resolved = resolve_plugin_id(
         driver_name,
         list_installed_room_drivers(),

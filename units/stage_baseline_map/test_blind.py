@@ -15,27 +15,18 @@ from reharn.units import room_runner, stage_baseline_map, trust_store_io
 
 
 @contextlib.contextmanager
-def _isolated_env(xdg_dir: str) -> Iterator[None]:
-    old_xdg = os.environ.get("XDG_STATE_HOME")
-    old_cfg = os.environ.pop("REHARN_CONFIG", None)
-    os.environ["XDG_STATE_HOME"] = xdg_dir
-    try:
+def _patch_dep(mod_path: str, attr: str, replacement: object) -> Iterator[None]:
+    with mock.patch(f"{mod_path}.{attr}", replacement):
         yield
-    finally:
-        if old_xdg is None:
-            os.environ.pop("XDG_STATE_HOME", None)
-        else:
-            os.environ["XDG_STATE_HOME"] = old_xdg
-        if old_cfg is not None:
-            os.environ["REHARN_CONFIG"] = old_cfg
 
 
 @contextlib.contextmanager
-def _patch_dep(mod_path: str, attr: str, replacement: object) -> Iterator[None]:
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(mock.patch(f"{mod_path}.{attr}", replacement))
-        if hasattr(stage_baseline_map, attr):
-            stack.enter_context(mock.patch.object(stage_baseline_map, attr, replacement))
+def _isolated_trust_root(xdg_dir: str) -> Iterator[None]:
+    def _resolve(legacy_root: str) -> tuple[str, str]:
+        repo_id = ir_core.compute_fingerprint(os.path.realpath(legacy_root).encode("utf-8"))[:16]
+        return (xdg_dir, repo_id)
+
+    with _patch_dep("reharn.units.trust_store_io", "resolve_trust_root", _resolve):
         yield
 
 
@@ -81,7 +72,11 @@ def _write_text(path: str, content: str) -> None:
         fh.write(content)
 
 
-def _seed_legacy_repo(legacy: str, include_broken: bool = False) -> None:
+def _seed_legacy_repo(
+    legacy: str,
+    include_broken: bool = False,
+    include_doctest_cfg: bool = False,
+) -> None:
     _write_text(os.path.join(legacy, "reharn.toml"), 'room_driver = "clean_dir"\nnetwork_mode = "online"\n')
     _write_text(os.path.join(legacy, "app.py"), "def hello(name: str) -> str:\n    return name\n")
     _write_text(
@@ -90,10 +85,11 @@ def _seed_legacy_repo(legacy: str, include_broken: bool = False) -> None:
     )
     if include_broken:
         _write_text(os.path.join(legacy, "broken_legacy.py"), "def oops(:\n    pass\n")
+    if include_doctest_cfg:
+        _write_text(os.path.join(legacy, "pytest.ini"), "[pytest]\naddopts = --doctest-modules\n")
 
 
 def _make_stub_lang_adapter(
-    passing: bool = True,
     override_unchecked: tuple[ir_core.UncheckedItem, ...] | None = None,
 ) -> object:
     real_adapter = adapter_registry.get_language_adapter("python")
@@ -104,14 +100,41 @@ def _make_stub_lang_adapter(
             return (spot_table, metrics, loads, override_unchecked)
         return (spot_table, metrics, loads, unchecked)
 
+    return dataclasses.replace(real_adapter, observe_legacy=_observe)
+
+
+def _make_stub_test_supply(
+    passing: bool = True,
+    cases_passed: int = 1,
+    override_plan: ir_core.TestDiscoveryPlan | None = None,
+    plan_capture: list[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] | None = None,
+    inv_capture: list[ir_core.TestDiscoveryPlan] | None = None,
+    root_capture: list[str] | None = None,
+) -> object:
+    real_supply = adapter_registry.get_test_supply("python")
+
+    def _discover(
+        repo_files: tuple[str, ...],
+        config_texts: tuple[tuple[str, str], ...] = (),
+    ) -> ir_core.TestDiscoveryPlan:
+        if plan_capture is not None:
+            plan_capture.append((repo_files, config_texts))
+        if override_plan is not None:
+            return override_plan
+        return real_supply.discover_test_plan(repo_files, config_texts)
+
     def _build_inv(
         repo_root: str,
-        test_paths: tuple[str, ...],
+        test_plan: ir_core.TestDiscoveryPlan,
         spot_table: ir_core.SpotTable,
         cut_modules: tuple[str, ...],
         probe_nonce: str,
         target_venv: str | None,
     ) -> tuple[tuple[str, ...], bytes]:
+        if root_capture is not None:
+            root_capture.append(repo_root)
+        if inv_capture is not None:
+            inv_capture.append(test_plan)
         return (("python3", "-c", "pass"), probe_nonce.encode("utf-8"))
 
     def _parse_trace(fd_bytes: bytes, expected_nonce: str, exit_code: int) -> ir_core.ProbeTrace:
@@ -143,7 +166,7 @@ def _make_stub_lang_adapter(
         return ir_core.ProbeTrace(
             nonce=expected_nonce,
             exit_code=0,
-            cases_passed=1,
+            cases_passed=cases_passed,
             cases_failed=0,
             failure_categories=(),
             fault_origin="none",
@@ -153,11 +176,60 @@ def _make_stub_lang_adapter(
         )
 
     return dataclasses.replace(
-        real_adapter,
-        observe_legacy=_observe,
-        build_zone_pytest_invocation=_build_inv,
+        real_supply,
+        discover_test_plan=_discover,
+        build_zone_probe_invocation=_build_inv,
         parse_fd_trace=_parse_trace,
     )
+
+
+def _make_stub_toolchain_supply(
+    mounts: tuple[ir_core.SupplyMount, ...] = (),
+    mount_calls: list[tuple[str, str | None, str | None]] | None = None,
+) -> object:
+    real_tc = adapter_registry.get_toolchain_supply("python")
+
+    def _resolve_mounts(
+        legacy_root: str,
+        target_venv: str | None,
+        wheelhouse_dir: str | None,
+    ) -> tuple[ir_core.SupplyMount, ...]:
+        if mount_calls is not None:
+            mount_calls.append((legacy_root, target_venv, wheelhouse_dir))
+        return mounts
+
+    return dataclasses.replace(real_tc, resolve_supply_mounts=_resolve_mounts)
+
+
+def _make_stub_driver(
+    mounts: tuple[ir_core.SupplyMount, ...] = (),
+    mount_calls: list[tuple[str, str | None, str | None]] | None = None,
+) -> object:
+    real_driver = adapter_registry.get_sandbox_driver("clean_dir")
+
+    def _resolve_runtime_mounts(
+        legacy_root: str,
+        target_venv: str | None,
+        wheelhouse_dir: str | None,
+    ) -> tuple[ir_core.SupplyMount, ...]:
+        if mount_calls is not None:
+            mount_calls.append((legacy_root, target_venv, wheelhouse_dir))
+        return mounts
+
+    return dataclasses.replace(real_driver, resolve_runtime_mounts=_resolve_runtime_mounts)
+
+
+def _fake_kp1a_session(
+    *_a: object, **_kw: object,
+) -> tuple[ir_core.FactEnvelope, tuple[ir_core.SystemFnResult, ...], None, str]:
+    res = ir_core.SystemFnResult(
+        call_id="c1",
+        fn_name="submit_reconstruction_map",
+        ok=True,
+        payload_json=json.dumps({"markdown": "# Map\n"}),
+        findings=(),
+    )
+    return (ir_core.seal_envelope("room_runner", "system", ("KP1a",), (), ()), (res,), None, "")
 
 
 class TestStageBaselineMap(unittest.TestCase):
@@ -168,7 +240,7 @@ class TestStageBaselineMap(unittest.TestCase):
             os.makedirs(xdg)
             os.makedirs(legacy)
             _write_text(os.path.join(legacy, "app.py"), "def hello() -> str:\n    return 'hi'\n")
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 try:
                     env, msg = stage_baseline_map.run_scan_and_reconstruct(legacy, "python")
                     self.assertTrue(len(env.findings) > 0 or len(env.unchecked_scope) > 0)
@@ -183,7 +255,7 @@ class TestStageBaselineMap(unittest.TestCase):
             os.makedirs(xdg)
             os.makedirs(legacy)
             _write_text(os.path.join(legacy, "reharn.toml"), 'room_driver = "clean_dir"\nnetwork_mode = "online"\n')
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 try:
                     env, _ = stage_baseline_map.run_scan_and_reconstruct(legacy, "cobol")
                     self.assertTrue(len(env.findings) > 0 or len(env.unchecked_scope) > 0)
@@ -197,7 +269,7 @@ class TestStageBaselineMap(unittest.TestCase):
             os.makedirs(xdg)
             os.makedirs(legacy)
             _write_text(os.path.join(legacy, "reharn.toml"), 'room_driver = "clean_dir"\nnetwork_mode = "online"\n')
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 try:
                     env, msg = stage_baseline_map.run_approve_and_audit_map(legacy)
                     self.assertTrue(len(env.findings) > 0 or len(env.unchecked_scope) > 0)
@@ -212,7 +284,7 @@ class TestStageBaselineMap(unittest.TestCase):
             os.makedirs(xdg)
             os.makedirs(legacy)
             _write_text(os.path.join(legacy, "reharn.toml"), 'room_driver = "clean_dir"\nnetwork_mode = "online"\n')
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 try:
                     env, _ = stage_baseline_map.run_approve_and_audit_map(legacy)
                     self.assertTrue(len(env.findings) > 0)
@@ -220,7 +292,7 @@ class TestStageBaselineMap(unittest.TestCase):
                     pass
                 self.assertFalse(os.path.exists(os.path.join(legacy, "structure_map.md")))
 
-    def test_kp0_uses_workspace_layout_creates_kp0_scratch_attaches_mounts_and_evaluates_transitions(self) -> None:
+    def test_kp0_wires_test_and_toolchain_supply_records_baseline_test_count_and_evaluates_transitions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             xdg = os.path.join(tmp, "state")
             legacy = os.path.join(tmp, "legacy")
@@ -229,30 +301,53 @@ class TestStageBaselineMap(unittest.TestCase):
             os.makedirs(xdg)
             os.makedirs(venv)
             os.makedirs(wh)
-            _seed_legacy_repo(legacy, include_broken=True)
+            _seed_legacy_repo(legacy, include_broken=True, include_doctest_cfg=True)
             cfg = _make_config(target_venv=venv, wheelhouse_dir=wh)
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
-                sentinel_mounts = (
-                    ir_core.SupplyMount("legacy_ro", legacy, legacy, True),
+                driver_mounts = (
+                    ir_core.SupplyMount("legacy_ro", legacy, "/room/legacy", True),
+                )
+                supply_mounts = (
                     ir_core.SupplyMount("runtime", venv, venv, True),
                     ir_core.SupplyMount("wheelhouse", wh, wh, True),
                 )
+                driver_mount_calls: list[tuple[str, str | None, str | None]] = []
                 mount_calls: list[tuple[str, str | None, str | None]] = []
+                plan_capture: list[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = []
+                inv_capture: list[ir_core.TestDiscoveryPlan] = []
+                root_capture: list[str] = []
                 probe_seen: dict[str, object] = {}
                 kp1a_artifacts: dict[str, str] = {}
                 transitions: list[tuple[str, tuple[ir_core.FactEnvelope, ...]]] = []
                 real_eval = pipeline_core.evaluate_kp_transition
-                real_driver = adapter_registry.get_sandbox_driver("clean_dir")
-                stub_adapter = _make_stub_lang_adapter(passing=True)
 
-                def _resolve_mounts(lr: str, tv: str | None, wd: str | None) -> tuple[ir_core.SupplyMount, ...]:
-                    mount_calls.append((lr, tv, wd))
-                    return sentinel_mounts
-
-                stub_driver = dataclasses.replace(real_driver, resolve_runtime_mounts=_resolve_mounts)
+                custom_plan = ir_core.TestDiscoveryPlan(
+                    test_paths=("test_app.py",),
+                    doctest_paths=("app.py",),
+                    runner_hint="pytest",
+                    config_files=("pytest.ini",),
+                    extra_args=("--doctest-modules",),
+                )
+                stub_adapter = _make_stub_lang_adapter()
+                stub_test_supply = _make_stub_test_supply(
+                    passing=True,
+                    cases_passed=7,
+                    override_plan=custom_plan,
+                    plan_capture=plan_capture,
+                    inv_capture=inv_capture,
+                    root_capture=root_capture,
+                )
+                stub_toolchain = _make_stub_toolchain_supply(
+                    mounts=supply_mounts,
+                    mount_calls=mount_calls,
+                )
+                stub_driver = _make_stub_driver(
+                    mounts=driver_mounts,
+                    mount_calls=driver_mount_calls,
+                )
 
                 def _fake_probe(
                     manifest: ir_core.RoomManifest,
@@ -301,6 +396,8 @@ class TestStageBaselineMap(unittest.TestCase):
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (cfg, ())))
                     stack.enter_context(_patch_dep("reharn.adapters.registry", "get_language_adapter", lambda _l: stub_adapter))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_test_supply", lambda _l: stub_test_supply))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_toolchain_supply", lambda _l: stub_toolchain))
                     stack.enter_context(_patch_dep("reharn.adapters.registry", "get_sandbox_driver", lambda _d: stub_driver))
                     stack.enter_context(_patch_dep("reharn.units.room_runner", "run_room_probe", _fake_probe))
                     stack.enter_context(_patch_dep("reharn.units.room_runner", "run_clean_room_session", _fake_session))
@@ -309,16 +406,23 @@ class TestStageBaselineMap(unittest.TestCase):
                     env, _msg = stage_baseline_map.run_scan_and_reconstruct(legacy, "python")
 
                 self.assertEqual(ir_core.resolve_exit_code((env,)), 0)
+                self.assertEqual(driver_mount_calls, [(legacy, venv, wh)])
                 self.assertEqual(mount_calls, [(legacy, venv, wh)])
+                self.assertEqual(len(plan_capture), 1)
+                cfg_names = {p for p, _ in plan_capture[0][1]}
+                self.assertIn("pytest.ini", cfg_names)
+                self.assertEqual(inv_capture, [custom_plan])
+                self.assertEqual(root_capture, ["/room/legacy"])
                 self.assertEqual(probe_seen["work_dir"], layout["kp0_scratch"])
                 self.assertTrue(probe_seen["work_dir_exists"])
-                self.assertEqual(probe_seen["mounts"], sentinel_mounts)
+                self.assertEqual(probe_seen["mounts"], driver_mounts + supply_mounts)
                 self.assertIn("public_inventory.json", kp1a_artifacts)
                 self.assertIn("surface_baseline.json", kp1a_artifacts)
 
                 baseline_raw = trust_store_io.read_surface_baseline(trust_root, repo_id)
                 self.assertIsNotNone(baseline_raw)
                 baseline_data = json.loads(baseline_raw or "{}")
+                self.assertEqual(baseline_data.get("baseline_test_count"), 7)
                 unchecked_items = [entry["item"] for entry in baseline_data.get("unchecked_scope", [])]
                 self.assertIn("broken_legacy.py", unchecked_items)
 
@@ -327,6 +431,8 @@ class TestStageBaselineMap(unittest.TestCase):
                 self.assertEqual(len(kp0_calls), 1)
                 self.assertEqual(kp0_calls[0][0].source, "zone_legacy")
                 self.assertEqual(kp0_calls[0][0].unchecked_scope, ())
+                self.assertIn("test_app.py", kp0_calls[0][0].checked_scope)
+                self.assertIn("app.py", kp0_calls[0][0].checked_scope)
                 self.assertEqual(len(kp1a_calls), 1)
                 self.assertEqual(kp1a_calls[0][0].source, "kp1a_map")
 
@@ -349,24 +455,17 @@ class TestStageBaselineMap(unittest.TestCase):
                 os.makedirs(xdg)
                 _seed_legacy_repo(legacy, include_broken=False)
                 cfg = _make_config()
-                real_driver = adapter_registry.get_sandbox_driver("clean_dir")
-                stub_driver = dataclasses.replace(real_driver, resolve_runtime_mounts=lambda _l, _v, _w: ())
-                stub_adapter = _make_stub_lang_adapter(passing=True, override_unchecked=unchecked)
+                stub_adapter = _make_stub_lang_adapter(override_unchecked=unchecked)
+                stub_test_supply = _make_stub_test_supply(passing=True, cases_passed=2)
+                stub_toolchain = _make_stub_toolchain_supply()
+                stub_driver = _make_stub_driver()
 
-                def _fake_session(*_a: object, **_kw: object) -> tuple[ir_core.FactEnvelope, tuple[ir_core.SystemFnResult, ...], None, str]:
-                    res = ir_core.SystemFnResult(
-                        call_id="c1",
-                        fn_name="submit_reconstruction_map",
-                        ok=True,
-                        payload_json=json.dumps({"markdown": "# Map\n"}),
-                        findings=(),
-                    )
-                    return (ir_core.seal_envelope("room_runner", "system", ("KP1a",), (), ()), (res,), None, "")
-
-                with _isolated_env(xdg):
+                with _isolated_trust_root(xdg):
                     with contextlib.ExitStack() as stack:
                         stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (cfg, ())))
                         stack.enter_context(_patch_dep("reharn.adapters.registry", "get_language_adapter", lambda _l: stub_adapter))
+                        stack.enter_context(_patch_dep("reharn.adapters.registry", "get_test_supply", lambda _l: stub_test_supply))
+                        stack.enter_context(_patch_dep("reharn.adapters.registry", "get_toolchain_supply", lambda _l: stub_toolchain))
                         stack.enter_context(_patch_dep("reharn.adapters.registry", "get_sandbox_driver", lambda _d: stub_driver))
                         stack.enter_context(
                             _patch_dep(
@@ -375,13 +474,105 @@ class TestStageBaselineMap(unittest.TestCase):
                                 lambda _m, _a, s, _t: (0, b"", b"", s),
                             )
                         )
-                        stack.enter_context(_patch_dep("reharn.units.room_runner", "run_clean_room_session", _fake_session))
+                        stack.enter_context(_patch_dep("reharn.units.room_runner", "run_clean_room_session", _fake_kp1a_session))
                         env, _ = stage_baseline_map.run_scan_and_reconstruct(legacy, "python")
                     self.assertEqual(ir_core.resolve_exit_code((env,)), 0)
                     trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                     raw = trust_store_io.read_surface_baseline(trust_root, repo_id)
                     fps.append(json.loads(raw or "{}")["baseline_fp"])
             self.assertNotEqual(fps[0], fps[1])
+
+    def test_kp0_baseline_fp_hashes_baseline_test_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fps: list[str] = []
+            counts: list[int] = []
+            for idx, passed_count in enumerate((3, 5)):
+                xdg = os.path.join(tmp, f"state_{idx}")
+                legacy = os.path.join(tmp, f"legacy_{idx}")
+                os.makedirs(xdg)
+                _seed_legacy_repo(legacy, include_broken=False)
+                cfg = _make_config()
+                stub_adapter = _make_stub_lang_adapter(override_unchecked=())
+                stub_test_supply = _make_stub_test_supply(passing=True, cases_passed=passed_count)
+                stub_toolchain = _make_stub_toolchain_supply()
+                stub_driver = _make_stub_driver()
+
+                with _isolated_trust_root(xdg):
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (cfg, ())))
+                        stack.enter_context(_patch_dep("reharn.adapters.registry", "get_language_adapter", lambda _l: stub_adapter))
+                        stack.enter_context(_patch_dep("reharn.adapters.registry", "get_test_supply", lambda _l: stub_test_supply))
+                        stack.enter_context(_patch_dep("reharn.adapters.registry", "get_toolchain_supply", lambda _l: stub_toolchain))
+                        stack.enter_context(_patch_dep("reharn.adapters.registry", "get_sandbox_driver", lambda _d: stub_driver))
+                        stack.enter_context(
+                            _patch_dep(
+                                "reharn.units.room_runner",
+                                "run_room_probe",
+                                lambda _m, _a, s, _t: (0, b"", b"", s),
+                            )
+                        )
+                        stack.enter_context(_patch_dep("reharn.units.room_runner", "run_clean_room_session", _fake_kp1a_session))
+                        env, _ = stage_baseline_map.run_scan_and_reconstruct(legacy, "python")
+                    self.assertEqual(ir_core.resolve_exit_code((env,)), 0)
+                    trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
+                    raw = trust_store_io.read_surface_baseline(trust_root, repo_id)
+                    parsed = json.loads(raw or "{}")
+                    counts.append(parsed["baseline_test_count"])
+                    fps.append(parsed["baseline_fp"])
+            self.assertEqual(counts, [3, 5])
+            self.assertNotEqual(fps[0], fps[1])
+
+    def test_kp0_accepts_doctest_only_plan_and_preserves_public_surface(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = os.path.join(tmp, "state")
+            legacy = os.path.join(tmp, "legacy")
+            os.makedirs(xdg)
+            _write_text(os.path.join(legacy, "reharn.toml"), 'room_driver = "clean_dir"\nnetwork_mode = "online"\n')
+            _write_text(os.path.join(legacy, "app.py"), "def hello(name: str) -> str:\n    return name\n")
+            _write_text(os.path.join(legacy, "pytest.ini"), "[pytest]\naddopts = --doctest-modules\n")
+            cfg = _make_config()
+            doctest_plan = ir_core.TestDiscoveryPlan(
+                test_paths=(),
+                doctest_paths=("app.py",),
+                runner_hint="pytest",
+                config_files=("pytest.ini",),
+                extra_args=("--doctest-modules",),
+            )
+            inv_capture: list[ir_core.TestDiscoveryPlan] = []
+            stub_adapter = _make_stub_lang_adapter()
+            stub_test_supply = _make_stub_test_supply(
+                passing=True,
+                cases_passed=4,
+                override_plan=doctest_plan,
+                inv_capture=inv_capture,
+            )
+            stub_toolchain = _make_stub_toolchain_supply()
+            stub_driver = _make_stub_driver()
+
+            with _isolated_trust_root(xdg):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (cfg, ())))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_language_adapter", lambda _l: stub_adapter))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_test_supply", lambda _l: stub_test_supply))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_toolchain_supply", lambda _l: stub_toolchain))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_sandbox_driver", lambda _d: stub_driver))
+                    stack.enter_context(
+                        _patch_dep(
+                            "reharn.units.room_runner",
+                            "run_room_probe",
+                            lambda _m, _a, s, _t: (0, b"", b"", s),
+                        )
+                    )
+                    stack.enter_context(_patch_dep("reharn.units.room_runner", "run_clean_room_session", _fake_kp1a_session))
+                    env, _ = stage_baseline_map.run_scan_and_reconstruct(legacy, "python")
+
+                self.assertEqual(ir_core.resolve_exit_code((env,)), 0)
+                self.assertEqual(inv_capture, [doctest_plan])
+                trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
+                raw = trust_store_io.read_surface_baseline(trust_root, repo_id)
+                data = json.loads(raw or "{}")
+                self.assertEqual(data["baseline_test_count"], 4)
+                self.assertTrue(len(data["public_inventory"]["signatures"]) > 0)
 
     def test_kp0_fails_closed_when_legacy_tests_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,21 +581,24 @@ class TestStageBaselineMap(unittest.TestCase):
             os.makedirs(xdg)
             _seed_legacy_repo(legacy)
             cfg = _make_config()
-            real_driver = adapter_registry.get_sandbox_driver("clean_dir")
-            stub_driver = dataclasses.replace(real_driver, resolve_runtime_mounts=lambda _l, _v, _w: ())
-            stub_adapter = _make_stub_lang_adapter(passing=False)
+            stub_adapter = _make_stub_lang_adapter()
+            stub_test_supply = _make_stub_test_supply(passing=False)
+            stub_toolchain = _make_stub_toolchain_supply()
+            stub_driver = _make_stub_driver()
             session_called = False
 
             def _should_not_run(*_a: object, **_kw: object) -> None:
                 nonlocal session_called
                 session_called = True
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (cfg, ())))
                     stack.enter_context(_patch_dep("reharn.adapters.registry", "get_language_adapter", lambda _l: stub_adapter))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_test_supply", lambda _l: stub_test_supply))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_toolchain_supply", lambda _l: stub_toolchain))
                     stack.enter_context(_patch_dep("reharn.adapters.registry", "get_sandbox_driver", lambda _d: stub_driver))
                     stack.enter_context(
                         _patch_dep(
@@ -420,6 +614,45 @@ class TestStageBaselineMap(unittest.TestCase):
                 self.assertFalse(session_called)
                 self.assertFalse(os.path.exists(layout["reconstruction_map"]))
 
+    def test_kp0_fails_closed_when_zero_tests_passed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = os.path.join(tmp, "state")
+            legacy = os.path.join(tmp, "legacy")
+            os.makedirs(xdg)
+            _seed_legacy_repo(legacy)
+            cfg = _make_config()
+            stub_adapter = _make_stub_lang_adapter()
+            stub_test_supply = _make_stub_test_supply(passing=True, cases_passed=0)
+            stub_toolchain = _make_stub_toolchain_supply()
+            stub_driver = _make_stub_driver()
+            session_called = False
+
+            def _should_not_run(*_a: object, **_kw: object) -> None:
+                nonlocal session_called
+                session_called = True
+
+            with _isolated_trust_root(xdg):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (cfg, ())))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_language_adapter", lambda _l: stub_adapter))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_test_supply", lambda _l: stub_test_supply))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_toolchain_supply", lambda _l: stub_toolchain))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_sandbox_driver", lambda _d: stub_driver))
+                    stack.enter_context(
+                        _patch_dep(
+                            "reharn.units.room_runner",
+                            "run_room_probe",
+                            lambda _m, _a, s, _t: (0, b"", b"", s),
+                        )
+                    )
+                    stack.enter_context(_patch_dep("reharn.units.room_runner", "run_clean_room_session", _should_not_run))
+                    env, _ = stage_baseline_map.run_scan_and_reconstruct(legacy, "python")
+
+                self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
+                self.assertFalse(session_called)
+                codes = {f.code for f in env.findings}
+                self.assertIn("KP0_NO_TESTS_PASSED", codes)
+
     def test_kp1a_fails_closed_without_submit_payload_never_uses_last_text(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             xdg = os.path.join(tmp, "state")
@@ -427,9 +660,10 @@ class TestStageBaselineMap(unittest.TestCase):
             os.makedirs(xdg)
             _seed_legacy_repo(legacy)
             cfg = _make_config()
-            real_driver = adapter_registry.get_sandbox_driver("clean_dir")
-            stub_driver = dataclasses.replace(real_driver, resolve_runtime_mounts=lambda _l, _v, _w: ())
-            stub_adapter = _make_stub_lang_adapter(passing=True)
+            stub_adapter = _make_stub_lang_adapter()
+            stub_test_supply = _make_stub_test_supply(passing=True, cases_passed=1)
+            stub_toolchain = _make_stub_toolchain_supply()
+            stub_driver = _make_stub_driver()
 
             def _raw_text_only(*_a: object, **_kw: object) -> tuple[ir_core.FactEnvelope, tuple[ir_core.SystemFnResult, ...], None, str]:
                 return (
@@ -439,12 +673,14 @@ class TestStageBaselineMap(unittest.TestCase):
                     "# Fake Map In Raw Text",
                 )
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(_patch_dep("reharn.core.room_core", "parse_harness_config", lambda _t: (cfg, ())))
                     stack.enter_context(_patch_dep("reharn.adapters.registry", "get_language_adapter", lambda _l: stub_adapter))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_test_supply", lambda _l: stub_test_supply))
+                    stack.enter_context(_patch_dep("reharn.adapters.registry", "get_toolchain_supply", lambda _l: stub_toolchain))
                     stack.enter_context(_patch_dep("reharn.adapters.registry", "get_sandbox_driver", lambda _d: stub_driver))
                     stack.enter_context(
                         _patch_dep(
@@ -475,12 +711,13 @@ class TestStageBaselineMap(unittest.TestCase):
                     "public_inventory": {"exports": [], "signatures": [], "cli_scripts": [], "env_keys": []},
                     "live_files": [],
                     "unchecked_scope": [{"item": "legacy/unparseable.py", "reason": "SyntaxError"}],
+                    "baseline_test_count": 2,
                     "baseline_fp": "base123",
                 },
                 sort_keys=True,
             )
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
                 _write_text(layout["reconstruction_map"], map_text)
@@ -570,7 +807,7 @@ class TestStageBaselineMap(unittest.TestCase):
                 sort_keys=True,
             )
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
                 _write_text(layout["reconstruction_map"], "# Map\n")
@@ -607,7 +844,7 @@ class TestStageBaselineMap(unittest.TestCase):
             _seed_legacy_repo(legacy)
             cfg = _make_config()
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
                 _write_text(layout["reconstruction_map"], "# Map\n")
@@ -636,7 +873,7 @@ class TestStageBaselineMap(unittest.TestCase):
             cfg = _make_config()
             baseline_json = json.dumps({"unchecked_scope": []}, sort_keys=True)
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
                 _write_text(layout["reconstruction_map"], "# Map\n")
@@ -676,7 +913,7 @@ class TestStageBaselineMap(unittest.TestCase):
             map_text = "# Map\ncut_scope = 'reconstruct'\n"
             baseline_json = json.dumps({"unchecked_scope": []}, sort_keys=True)
 
-            with _isolated_env(xdg):
+            with _isolated_trust_root(xdg):
                 trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
                 layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
                 _write_text(layout["reconstruction_map"], map_text)
@@ -722,6 +959,41 @@ class TestStageBaselineMap(unittest.TestCase):
                 self.assertNotEqual(ir_core.resolve_exit_code((env,)), 0)
                 state = trust_store_io.read_pipeline_state(trust_root, repo_id)
                 self.assertIsNone(state.kp1c_receipt_fp)
+
+    def test_private_helper_run_kp1b_attestation_preserved(self) -> None:
+        self.assertTrue(hasattr(stage_baseline_map, "_run_kp1b_attestation"))
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = os.path.join(tmp, "state")
+            legacy = os.path.join(tmp, "legacy")
+            os.makedirs(xdg)
+            os.makedirs(legacy)
+            with _isolated_trust_root(xdg):
+                trust_root, repo_id = trust_store_io.resolve_trust_root(legacy)
+                layout = dict(pipeline_core.resolve_workspace_layout(trust_root, repo_id, None))
+                with _patch_dep(
+                    "reharn.units.trust_store_io",
+                    "verify_human_attestation",
+                    lambda _tr: (True, "APPROVED"),
+                ):
+                    env, reason = stage_baseline_map._run_kp1b_attestation(
+                        trust_root, layout, "# Map\n", "unchecked_scope: x.py (SyntaxError)"
+                    )
+                self.assertEqual(ir_core.resolve_exit_code((env,)), 0)
+                self.assertEqual(reason, "APPROVED")
+                self.assertTrue(os.path.isfile(layout["events_log"]))
+                with open(layout["events_log"], "r", encoding="utf-8") as fh:
+                    self.assertIn("kp1b_attestation_context", fh.read())
+
+                with _patch_dep(
+                    "reharn.units.trust_store_io",
+                    "verify_human_attestation",
+                    lambda _tr: (False, "denied"),
+                ):
+                    denied_env, denied_reason = stage_baseline_map._run_kp1b_attestation(
+                        trust_root, layout, "# Map\n", ""
+                    )
+                self.assertNotEqual(ir_core.resolve_exit_code((denied_env,)), 0)
+                self.assertEqual(denied_reason, "denied")
 
 
 if __name__ == "__main__":
