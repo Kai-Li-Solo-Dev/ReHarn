@@ -61,7 +61,7 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 
 ### 3.1 C2: `run_role_packet(role_alias, legacy_root, opts)`
 
-**Purpose**: Deterministically assemble the read-only artifact packet for a zero-history Host-Agent role (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp3`, `kp4`) while strictly enforcing the blindness wall and legacy-root path confinement (M5).
+**Purpose**: Deterministically assemble the read-only artifact packet for a zero-history Host-Agent role (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp3`, `kp4`) while strictly enforcing the blindness wall and legacy-root path confinement.
 
 **Bounded-Read Constants (Module-Level Literals)**:
 - `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024` (4 MiB) — upper bound for reading `structure_map.md` via `repo_io.read_repo_file_bounded`.
@@ -95,19 +95,19 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
        - `decisions`: `<repo_dir>/decisions.json`
        - `kp4_diff`: `<repo_dir>/metadata/kp4.diff`
      - Apply `--map` override to `structure_map` if provided.
-3. **Candidate File Discovery, Bounded Reads & Path Confinement (M5)**:
+3. **Candidate File Discovery, Bounded Reads & Path Confinement**:
    - **Repo-level artifact selection**:
      - For `kp3` (`code_builder`, `role_alias.strip().lower() == "kp3"`): ONLY include `("structure_map.md", os.path.realpath(paths["structure_map"]))` if present on disk. Explicitly OMIT `metadata/kp4.diff`, `surface_baseline.json`, and `decisions.json` from `kp3` candidate read-only files.
      - For all other roles (`kp1a`, `kp1c`, `kp2a`, `kp2b`, `kp4`): collect existing files from the explicit allowlist `structure_map.md`, `surface_baseline.json`, `decisions.json`, `metadata/kp4.diff` as `(artifact_key, os.path.realpath(path))` tuples (so backup files like `decisions.json.bak` are never added).
-   - **Unit legacy file confinement (`_find_unit_legacy_file`, M5)**:
+   - **Unit legacy file confinement (`_find_unit_legacy_file`)**:
      - When `unit_id` is set and `structure_map.md` exists:
-       - Read `structure_map.md` via `repo_io.read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)` (with `_MAX_MAP_READ_BYTES = 4 * 1024 * 1024`, where `map_real = os.path.realpath(map_path)`, `map_dir = os.path.dirname(map_real)`, `map_name = os.path.basename(map_real)`), catching read/parse errors gracefully and returning `None`.
+       - Read `structure_map.md` via `repo_io.read_repo_file_bounded(map_dir, map_name, _MAX_MAP_READ_BYTES)` (where `map_real = os.path.realpath(map_path)`, `map_dir = os.path.dirname(map_real)`, `map_name = os.path.basename(map_real)`), catching read/parse errors gracefully and returning `None`.
        - Parse with `map_core.parse_structure_map(map_text)` and locate the `UnitContract` matching `unit_id`.
        - Validate `unit.file` via `_resolve_safe_legacy_file(legacy_root, unit.file) -> str`:
          1. Reject empty strings, `"\x00"`, leading `"/"`, `os.path.isabs(...)`, or any `".."` component in `unit.file.replace("\\", "/").split("/")` (return `""`).
          2. Resolve `root_real = os.path.realpath(legacy_root)` and `candidate = os.path.realpath(os.path.join(root_real, norm))`.
          3. Verify `os.path.commonpath([root_real, candidate]) == root_real`, `candidate != root_real`, and `os.path.isfile(candidate)` (rejecting any `..` traversal or symlink escape outside `legacy_root`; return `""` on violation).
-         4. Call `repo_io.read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)` (with `_MAX_LEGACY_READ_BYTES = 4 * 1024 * 1024`) inside `try ... except (ValueError, PermissionError, OSError, UnicodeDecodeError): return ""` to enforce repo denylist checks (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `.git/**`, `.reharn/**`, `**/test_blind.py`, `**/decisions.json`) on both the relative path and resolved symlink target and ensure bounded UTF-8 readability.
+         4. Call `repo_io.read_repo_file_bounded(legacy_root, norm, _MAX_LEGACY_READ_BYTES)` inside `try ... except (ValueError, PermissionError, OSError, UnicodeDecodeError): return ""` to enforce repo denylist checks (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `.git/**`, `.reharn/**`, `**/test_blind.py`, `**/decisions.json`) on both the relative path and resolved symlink target and ensure bounded UTF-8 readability.
          5. On success return `candidate`; if `_resolve_safe_legacy_file` returns `""`, `_find_unit_legacy_file` fails closed by returning `None` (the violating file is never added to `candidates`).
    - **Strict `kp3` unit-dir allowlist**:
      - When `role_alias.strip().lower() == "kp3"`, ONLY inspect `<unit_dir>/design.md` (NEVER scan arbitrary files, hidden swap files like `.test_blind.py.swp`, backup files, symlinks like `notes.txt -> test_blind.py`, or `__pycache__` in `unit_dir`).
@@ -134,7 +134,7 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 
 ---
 
-### 3.2 C5: `run_host_doctor(opts)`
+### 3.2 C5: `run_host_doctor(opts)` (H6 Update)
 
 **Purpose**: Read-only pre-flight environment diagnostics for Host-Agent execution. MUST NEVER mutate `legacy_root` or any repository files.
 
@@ -144,11 +144,16 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 - `json`: Boolean flag (`"true"` / `"false"`).
 
 **Checks Performed**:
-1. **`bwrap` Availability**:
+1. **`bwrap` Availability & Smoke-Test Diagnostics (H6)**:
    - Call `adapter_registry.get_sandbox_driver("bwrap").probe_driver("bwrap")`.
-   - Collect any `BLOCKING` findings from the returned `FactEnvelope`; if `get_sandbox_driver` or `probe_driver` raises an exception, emit:
+   - If `get_sandbox_driver` or `probe_driver` raises an exception, emit:
      `Finding(code="DOCTOR_BWRAP_UNAVAILABLE", severity="BLOCKING", unit_id="host_ops", pointer="bwrap", message=str(exc), suggestion="install bubblewrap (bwrap) and ensure it is on PATH")`
-   - Record detail `("bwrap", "ok" or "missing")`.
+     and return `("missing", [finding])`.
+   - Collect all `BLOCKING` findings (`f.severity.upper() in BLOCKING_SEVERITIES`) from the returned `FactEnvelope`:
+     - If no blocking findings exist, return `("ok", [])`.
+     - If any blocking finding has `code == "DRIVER_SMOKE_FAILED"`, return `("failed", findings)` (distinguishing an installed-but-blocked/failing `bwrap` smoke test from a missing binary).
+     - Otherwise (including `code == "DRIVER_UNAVAILABLE"` or any other blocking driver finding), return `("missing", findings)`.
+   - Record detail `("bwrap", bwrap_status)` (`"ok"`, `"failed"`, or `"missing"`).
 2. **`/dev/pts` Existence**:
    - Check `os.path.isdir("/dev/pts")`.
    - If missing, emit:
@@ -189,9 +194,9 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 
 ---
 
-### 3.3 C6: `run_host_init(opts)`
+### 3.3 C6: `run_host_init(opts)` (H7 Alignment)
 
-**Purpose**: Emit or atomically write a clean host-only `reharn.toml` configuration template without duplicating any `TargetPolicy` keys, with complete 5-role cross-family API endpoints (M5).
+**Purpose**: Emit or atomically write a clean host-only `reharn.toml` configuration template without duplicating any `TargetPolicy` keys, with complete 5-role cross-family API endpoints aligned with `model_gateway` OpenAI and Anthropic wire formats.
 
 **Supported Options**:
 - `mode`: `"host_agent"` (default) or `"api"`.
@@ -207,9 +212,9 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
    - `host_agent` template includes:
      - `[harness]` with `mode = "host_agent"`, `room_driver = "bwrap"`, `network_mode = "offline"`, `max_audit_attempts = 3`, `max_unit_roundtrips = 3`, `max_seam_roundtrips = 2`, `max_room_steps = 20`, `http_timeout_sec = 60`
      - `[host_agent]` with `zero_history = true`, `cross_model_audit = true`
-   - `api` template (`_API_TEMPLATE`, M5) includes:
+   - `api` template (`_API_TEMPLATE`, H7-aligned with `model_gateway`) includes:
      - `[harness]` with `mode = "api"`, `room_driver = "bwrap"`, `network_mode = "offline"`, `max_audit_attempts = 3`, `max_unit_roundtrips = 3`, `max_seam_roundtrips = 2`, `max_room_steps = 20`, `http_timeout_sec = 60`
-     - All 5 AI role `[[harness.endpoints]]` entries with cross-family diversity and allowed env names (`REHARN_BUILDER_API_KEY` / `REHARN_AUDITOR_API_KEY`):
+     - All 5 AI role `[[harness.endpoints]]` entries with cross-family diversity, OpenAI `/v1/chat/completions` endpoints for builders, Anthropic `/v1/messages` endpoints for auditors, and allowed env names (`REHARN_BUILDER_API_KEY` / `REHARN_AUDITOR_API_KEY`):
        1. `role = "restructure_agent"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
        2. `role = "architect"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
        3. `role = "code_builder"`, `family = "openai"`, `endpoint = "https://api.openai.com/v1/chat/completions"`, `model = "gpt-4.1"`, `api_key_env = "REHARN_BUILDER_API_KEY"`
@@ -251,7 +256,8 @@ All three functions accept `opts: tuple[tuple[str, str], ...]` and MUST normaliz
 - `_has_any_token(key, path, tokens) -> bool`: iterate over `tokens` calling `_base_has_token` (keeps `_is_physically_denied` at `CC <= 6`).
 - `_is_physically_denied(role, key, path) -> bool`: defense-in-depth check delegating to `_has_any_token(key, path, _KP3_DENIED_TOKENS)` for `code_builder` and `_base_has_token(key, path, "decisions.json")` for `_DECISIONS_DENIED_ROLES`.
 - `_filter_physical_files(role, files) -> tuple[tuple[str, str], ...]`: strip physically denied files.
-- `_check_bwrap_driver() -> tuple[str, list[Finding]]`: probe `bwrap` via `adapter_registry.get_sandbox_driver`.
+- `_classify_bwrap_status(findings) -> str`: return `"ok"` if empty, `"failed"` if any finding has `code == "DRIVER_SMOKE_FAILED"`, else `"missing"`.
+- `_check_bwrap_driver() -> tuple[str, list[Finding]]`: probe `bwrap` via `adapter_registry.get_sandbox_driver` and delegate status classification to `_classify_bwrap_status`.
 - `_check_dev_pts() -> tuple[str, list[Finding]]`: check `/dev/pts`.
 - `_locate_venv_python(venv_path) -> str | None`: locate `<venv>/bin/python` or `<venv>/bin/python3`.
 - `_check_target_venv(venv_path) -> tuple[str, list[Finding]]`: check `<venv>/bin/python`, `realpath`, and `.local/share/uv/`.

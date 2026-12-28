@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -38,6 +40,13 @@ def _has_ro_bind(argv: list[str], path: str) -> bool:
     return False
 
 
+def _has_flag_pair(argv: list[str], flag: str, value: str) -> bool:
+    for idx in range(len(argv) - 1):
+        if argv[idx] == flag and argv[idx + 1] == value:
+            return True
+    return False
+
+
 class _FakePopen:
     def __init__(self, captured: list[list[str]]) -> None:
         self._captured = captured
@@ -67,6 +76,92 @@ class TestRoomDriver(unittest.TestCase):
     def test_probe_room_driver_unknown_fails_closed(self) -> None:
         env = room_driver.probe_room_driver("no_such_driver")
         self.assertTrue(len(env.findings) >= 1)
+
+    def test_probe_room_driver_bwrap_missing_returns_driver_unavailable(self) -> None:
+        with mock.patch("shutil.which", return_value=None):
+            env = room_driver.probe_room_driver("bwrap")
+        self.assertEqual(len(env.findings), 1)
+        finding = env.findings[0]
+        self.assertEqual(finding.code, "DRIVER_UNAVAILABLE")
+        self.assertEqual(finding.severity, "BLOCKING")
+        self.assertEqual(finding.unit_id, "room_driver")
+        self.assertEqual(finding.pointer, "bwrap")
+
+    def test_probe_room_driver_bwrap_fake_script_failing_returns_smoke_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bwrap = os.path.join(tmp, "bwrap")
+            with open(fake_bwrap, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "#!/bin/sh\n"
+                    "echo 'Creating new namespace failed' >&2\n"
+                    "exit 1\n"
+                )
+            os.chmod(fake_bwrap, 0o755)
+            with mock.patch.dict("os.environ", {"PATH": tmp}, clear=False):
+                env = room_driver.probe_room_driver("bwrap")
+        self.assertEqual(len(env.findings), 1)
+        finding = env.findings[0]
+        self.assertEqual(finding.code, "DRIVER_SMOKE_FAILED")
+        self.assertEqual(finding.severity, "BLOCKING")
+        self.assertEqual(finding.unit_id, "room_driver")
+        self.assertEqual(finding.pointer, "bwrap")
+        self.assertIn("Creating new namespace failed", finding.message)
+
+    def test_probe_room_driver_bwrap_timeout_returns_smoke_failed(self) -> None:
+        timeout_err = subprocess.TimeoutExpired(cmd=["/usr/bin/bwrap"], timeout=5)
+        with mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            with mock.patch("subprocess.run", side_effect=timeout_err):
+                env = room_driver.probe_room_driver("bwrap")
+        self.assertEqual(len(env.findings), 1)
+        finding = env.findings[0]
+        self.assertEqual(finding.code, "DRIVER_SMOKE_FAILED")
+        self.assertEqual(finding.severity, "BLOCKING")
+        self.assertEqual(finding.unit_id, "room_driver")
+        self.assertEqual(finding.pointer, "bwrap")
+
+    def test_probe_room_driver_bwrap_oserror_returns_smoke_failed(self) -> None:
+        with mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            with mock.patch("subprocess.run", side_effect=OSError("permission denied")):
+                env = room_driver.probe_room_driver("bwrap")
+        self.assertEqual(len(env.findings), 1)
+        finding = env.findings[0]
+        self.assertEqual(finding.code, "DRIVER_SMOKE_FAILED")
+        self.assertEqual(finding.severity, "BLOCKING")
+        self.assertEqual(finding.unit_id, "room_driver")
+        self.assertEqual(finding.pointer, "bwrap")
+        self.assertIn("permission denied", finding.message)
+
+    def test_probe_room_driver_bwrap_smoke_success_and_argv_contract(self) -> None:
+        ok_proc = subprocess.CompletedProcess(
+            args=["/usr/bin/bwrap"],
+            returncode=0,
+            stdout=b"",
+            stderr=b"",
+        )
+        with mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+            with mock.patch("subprocess.run", return_value=ok_proc) as run_mock:
+                env = room_driver.probe_room_driver("bwrap")
+        self.assertEqual(env.findings, ())
+        self.assertEqual(env.unchecked_scope, ())
+        self.assertEqual(env.trust_tier, "os_sandbox")
+        self.assertEqual(env.checked_scope, ("bwrap",))
+        self.assertEqual(run_mock.call_count, 1)
+        argv = list(run_mock.call_args.args[0])
+        kwargs = run_mock.call_args.kwargs
+        self.assertEqual(argv[0], "/usr/bin/bwrap")
+        self.assertIn("--unshare-all", argv)
+        self.assertIn("--die-with-parent", argv)
+        self.assertTrue(_has_flag_pair(argv, "--proc", "/proc"))
+        self.assertTrue(_has_flag_pair(argv, "--dev", "/dev"))
+        self.assertTrue(_has_flag_pair(argv, "--tmpfs", "/tmp"))
+        self.assertTrue(_has_flag_pair(argv, "--tmpfs", "/home"))
+        self.assertEqual(argv[-2:], ["--", "/bin/true"])
+        self.assertTrue(kwargs.get("capture_output"))
+        self.assertEqual(kwargs.get("env"), {"PATH": "/usr/bin:/bin"})
+        timeout = kwargs.get("timeout")
+        self.assertIsNotNone(timeout)
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 15)
 
     def test_run_room_process_positive_clean_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

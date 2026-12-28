@@ -569,6 +569,99 @@ class TestRepoIo(unittest.TestCase):
             with self.assertRaises(ValueError):
                 repo_io.read_repo_snapshot(tmp, None)
 
+    def test_apply_overlay_as_patch_preserve_entry_with_empty_preserve_hashes_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            legacy = os.path.join(base, "legacy")
+            overlay = os.path.join(base, "overlay")
+            target = os.path.join(base, "target")
+            os.makedirs(legacy)
+            os.makedirs(overlay)
+            _write_text(legacy, "keep.py", "keep = 1\n")
+            _write_text(legacy, "core.py", "v = 1\n")
+            _write_text(overlay, "core.py", "v = 2\n")
+            plan = RepoCutPlan(
+                entries=(
+                    RepoCutEntry("keep.py", "preserve", "s1", "KEEP_COMPAT", "keep"),
+                    RepoCutEntry("core.py", "adapt", "s1", "KEEP_COMPAT", "adapt"),
+                ),
+                preserve_hashes=(),
+            )
+            result = repo_io.apply_overlay_as_patch(legacy, overlay, target, plan)
+            self.assertFalse(result.preserve_verified)
+
+    def test_apply_overlay_as_patch_partial_preserve_hashes_omission_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            legacy = os.path.join(base, "legacy")
+            overlay = os.path.join(base, "overlay")
+            target = os.path.join(base, "target")
+            os.makedirs(legacy)
+            os.makedirs(overlay)
+            keep_a_bytes = b"a = 1\n"
+            _write_bytes(legacy, "keep_a.py", keep_a_bytes)
+            _write_bytes(legacy, "keep_b.py", b"b = 2\n")
+            _write_text(legacy, "core.py", "v = 1\n")
+            _write_text(overlay, "core.py", "v = 2\n")
+            plan = RepoCutPlan(
+                entries=(
+                    RepoCutEntry("keep_a.py", "preserve", "s1", "KEEP_COMPAT", "keep a"),
+                    RepoCutEntry("keep_b.py", "preserve", "s1", "KEEP_COMPAT", "keep b"),
+                    RepoCutEntry("core.py", "adapt", "s1", "KEEP_COMPAT", "adapt"),
+                ),
+                preserve_hashes=(("keep_a.py", _sha256_bytes(keep_a_bytes)),),
+            )
+            result = repo_io.apply_overlay_as_patch(legacy, overlay, target, plan)
+            self.assertFalse(result.preserve_verified)
+
+    def test_apply_overlay_as_patch_empty_or_whitespace_preserve_hash_fails_closed(self) -> None:
+        for bad_hash in ("", "   ", "\t\n"):
+            with self.subTest(bad_hash=bad_hash):
+                with tempfile.TemporaryDirectory() as base:
+                    legacy = os.path.join(base, "legacy")
+                    overlay = os.path.join(base, "overlay")
+                    target = os.path.join(base, "target")
+                    os.makedirs(legacy)
+                    os.makedirs(overlay)
+                    _write_text(legacy, "keep.py", "keep = 1\n")
+                    _write_text(legacy, "core.py", "v = 1\n")
+                    _write_text(overlay, "core.py", "v = 2\n")
+                    plan = RepoCutPlan(
+                        entries=(
+                            RepoCutEntry("keep.py", "preserve", "s1", "KEEP_COMPAT", "keep"),
+                            RepoCutEntry("core.py", "adapt", "s1", "KEEP_COMPAT", "adapt"),
+                        ),
+                        preserve_hashes=(("keep.py", bad_hash),),
+                    )
+                    result = repo_io.apply_overlay_as_patch(legacy, overlay, target, plan)
+                    self.assertFalse(result.preserve_verified)
+
+    def test_apply_overlay_as_patch_all_preserve_entries_hashed_and_intact_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            legacy = os.path.join(base, "legacy")
+            overlay = os.path.join(base, "overlay")
+            target = os.path.join(base, "target")
+            os.makedirs(legacy)
+            os.makedirs(overlay)
+            keep_a_bytes = b"a = 1\n"
+            keep_b_bytes = b"b = 2\n"
+            _write_bytes(legacy, "keep_a.py", keep_a_bytes)
+            _write_bytes(legacy, "pkg/keep_b.py", keep_b_bytes)
+            _write_text(legacy, "core.py", "v = 1\n")
+            _write_text(overlay, "core.py", "v = 2\n")
+            plan = RepoCutPlan(
+                entries=(
+                    RepoCutEntry("./keep_a.py", "preserve", "s1", "KEEP_COMPAT", "keep a"),
+                    RepoCutEntry("pkg/keep_b.py", "preserve", "s1", "KEEP_COMPAT", "keep b"),
+                    RepoCutEntry("core.py", "adapt", "s1", "KEEP_COMPAT", "adapt"),
+                ),
+                preserve_hashes=(
+                    ("keep_a.py", _sha256_bytes(keep_a_bytes)),
+                    ("./pkg/keep_b.py", _sha256_bytes(keep_b_bytes)),
+                ),
+            )
+            result = repo_io.apply_overlay_as_patch(legacy, overlay, target, plan)
+            self.assertTrue(result.preserve_verified)
+            self.assertEqual(result.applied_files, ("core.py",))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,8 @@ from reharn.core.ir_core import (
 
 MINIMAL_PATH = "/usr/bin:/bin"
 
+_BWRAP_SMOKE_TIMEOUT_SEC = 5
+
 _BWRAP_SYS_DIRS: tuple[str, ...] = (
     "/usr",
     "/lib",
@@ -283,11 +285,80 @@ def _missing_driver_envelope(driver_name: str, binary: str) -> FactEnvelope:
     return seal_envelope("room_driver", "os_sandbox", (driver_name,), (), (finding,))
 
 
+def _smoke_failed_envelope(driver_name: str, detail: str) -> FactEnvelope:
+    finding = Finding(
+        code="DRIVER_SMOKE_FAILED",
+        severity="BLOCKING",
+        unit_id="room_driver",
+        pointer=driver_name,
+        message=f"Sandbox smoke probe failed for {driver_name}: {detail}",
+        suggestion=(
+            f"Check OS user namespace or AppArmor permissions for {driver_name}, "
+            "or choose an available room_driver."
+        ),
+    )
+    return seal_envelope("room_driver", "os_sandbox", (driver_name,), (), (finding,))
+
+
+def _bwrap_smoke_argv(bwrap_bin: str) -> list[str]:
+    return [
+        bwrap_bin,
+        "--unshare-all",
+        "--die-with-parent",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/home",
+        *_bwrap_sys_binds(),
+        "--",
+        "/bin/true",
+    ]
+
+
+def _format_smoke_error(proc: subprocess.CompletedProcess[bytes]) -> str:
+    raw = proc.stderr
+    if isinstance(raw, bytes):
+        detail = raw.decode("utf-8", errors="replace").strip()
+    elif raw is None:
+        detail = ""
+    else:
+        detail = str(raw).strip()
+    if detail:
+        return detail
+    return f"exit code {proc.returncode}"
+
+
+def _probe_bwrap_driver() -> FactEnvelope:
+    bwrap_bin = shutil.which("bwrap")
+    if bwrap_bin is None:
+        return _missing_driver_envelope("bwrap", "bwrap")
+    argv = _bwrap_smoke_argv(bwrap_bin)
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            timeout=_BWRAP_SMOKE_TIMEOUT_SEC,
+            env={"PATH": MINIMAL_PATH},
+        )
+    except subprocess.TimeoutExpired:
+        return _smoke_failed_envelope(
+            "bwrap",
+            f"timed out after {_BWRAP_SMOKE_TIMEOUT_SEC}s",
+        )
+    except OSError as exc:
+        return _smoke_failed_envelope("bwrap", str(exc))
+    if proc.returncode != 0:
+        return _smoke_failed_envelope("bwrap", _format_smoke_error(proc))
+    return seal_envelope("room_driver", "os_sandbox", ("bwrap",), (), ())
+
+
 def probe_room_driver(driver_name: str) -> FactEnvelope:
     if driver_name == "bwrap":
-        if shutil.which("bwrap") is not None:
-            return seal_envelope("room_driver", "os_sandbox", ("bwrap",), (), ())
-        return _missing_driver_envelope("bwrap", "bwrap")
+        return _probe_bwrap_driver()
     if driver_name == "seatbelt":
         if shutil.which("sandbox-exec") is not None:
             return seal_envelope("room_driver", "os_sandbox", ("seatbelt",), (), ())

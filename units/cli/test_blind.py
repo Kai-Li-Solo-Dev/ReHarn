@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from reharn.core.ir_core import FactEnvelope, Finding, UncheckedItem, seal_envelope
+from reharn.core.pipeline_core import list_registered_commands
 from reharn.units import (
     cli,
     host_ops,
@@ -53,6 +54,86 @@ def _patch_attr(target: Any, attr: str, replacement: Any) -> Iterator[None]:
         yield
     finally:
         setattr(target, attr, original)
+
+
+class TestCliHelp(unittest.TestCase):
+    def test_help_long_flag_lists_registered_commands(self) -> None:
+        code, out = cli.run_cli(("--help",))
+        self.assertEqual(code, 0)
+        self.assertIn("Usage: reharn <command> [options]", out)
+        for name, _desc, _requires_llm in list_registered_commands():
+            self.assertIn(f"  {name} - ", out)
+        self.assertNotIn("requires --legacy-repo", out)
+
+    def test_help_short_flag(self) -> None:
+        code, out = cli.run_cli(("-h",))
+        self.assertEqual(code, 0)
+        for cmd in ("scan", "gate", "doctor", "init"):
+            self.assertIn(f"  {cmd} - ", out)
+
+    def test_help_verb(self) -> None:
+        code, out = cli.run_cli(("help",))
+        self.assertEqual(code, 0)
+        for cmd in ("scan", "gate", "doctor", "init"):
+            self.assertIn(f"  {cmd} - ", out)
+
+    def test_command_specific_help_long_and_short(self) -> None:
+        code_long, out_long = cli.run_cli(("scan", "--help"))
+        self.assertEqual(code_long, 0)
+        self.assertIn("Usage: reharn scan", out_long)
+        self.assertIn("  scan - ", out_long)
+        self.assertNotIn("doctor", out_long)
+        self.assertNotIn("scan-reconstruct", out_long)
+
+        code_short, out_short = cli.run_cli(("gate", "-h"))
+        self.assertEqual(code_short, 0)
+        self.assertIn("Usage: reharn gate", out_short)
+        self.assertIn("  gate - ", out_short)
+        self.assertNotIn("doctor", out_short)
+
+    def test_help_verb_with_topic_and_status_no_bogus_suffix(self) -> None:
+        code_help, out_help = cli.run_cli(("help", "scan"))
+        self.assertEqual(code_help, 0)
+        self.assertIn("Usage: reharn scan", out_help)
+        self.assertIn("  scan - ", out_help)
+        self.assertNotIn("doctor", out_help)
+
+        code_status, out_status = cli.run_cli(("status", "--help"))
+        self.assertEqual(code_status, 0)
+        self.assertIn("Usage: reharn status", out_status)
+        self.assertIn("  status - ", out_status)
+        self.assertNotIn("requires --legacy-repo", out_status)
+        self.assertNotIn("doctor", out_status)
+
+    def test_help_json_receipt(self) -> None:
+        code, out = cli.run_cli(("--help", "--json"))
+        self.assertEqual(code, 0)
+        parsed = json.loads(out)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["command"], "help")
+        expected_cmds = {name for name, _desc, _llm in list_registered_commands()}
+        self.assertEqual(len(expected_cmds), 13)
+        actual_cmds = set(parsed["details"]["commands"].split(","))
+        self.assertEqual(actual_cmds, expected_cmds)
+
+    def test_command_specific_help_json_receipt(self) -> None:
+        code, out = cli.run_cli(("scan", "--help", "--json"))
+        self.assertEqual(code, 0)
+        parsed = json.loads(out)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["command"], "help")
+        self.assertEqual(parsed["details"]["topic"], "scan")
+        self.assertIn("Usage: reharn scan", parsed["summary"])
+        self.assertNotIn("doctor", parsed["summary"])
+
+    def test_main_help_writes_usage_and_exits_zero(self) -> None:
+        buf = io.StringIO()
+        with _patch_attr(sys, "argv", ["reharn", "--help"]):
+            with _patch_attr(sys, "stdout", buf):
+                rc = cli.main()
+        self.assertEqual(rc, 0)
+        self.assertIn("Usage: reharn <command> [options]", buf.getvalue())
+        self.assertIn("  scan - ", buf.getvalue())
 
 
 class TestCliPorcelainRouting(unittest.TestCase):

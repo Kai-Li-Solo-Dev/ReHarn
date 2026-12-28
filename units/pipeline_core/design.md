@@ -8,9 +8,11 @@
   - Pure stdlib, zero I/O, `allowed_env = []`, `allowed_meta_imports = []`.
   - `0` load events (only immutable module-level constants and function definitions).
   - Every function satisfies `CC <= 6`, `nesting <= 3`, `lines <= 25`, and `0 ast.IfExp` (no inline conditional expressions).
-- **Backward Compatibility**:
-  - Retain all 8 existing public function signatures unchanged and preserve 100% behavior for the original 6 Porcelain verbs, `resolve_workspace_layout`, `evaluate_kp_transition`, `route_cold_audit_outcome`, `route_unit_loop_outcome`, `verify_kp3_audit_seal`, and `plan_seam_roundtrip`.
-  - Add 7 Plumbing Host-Agent CLI verbs, extended CLI flag grammar (including boolean `--json` and optional positional stage for `gate`), and the pure `format_cli_receipt` function.
+- **Backward Compatibility & 0.4.4 Adaptations (`M1`, `H1`, `H3`)**:
+  - Retain all 9 public function signatures unchanged and preserve 100% behavior for all 13 registered commands, `resolve_workspace_layout`, `evaluate_kp_transition`, `route_cold_audit_outcome`, `route_unit_loop_outcome`, `verify_kp3_audit_seal`, `plan_seam_roundtrip`, and `format_cli_receipt`.
+  - **`M1` (`--help` / `-h` / `help`)**: Recognize top-level `--help`, `-h`, and `help` (preserving `("--json", "true")` when `--json` is passed and optional `("--topic", <registered_cmd>)` when a registered command follows `help`), as well as `<registered_cmd> --help` / `<registered_cmd> -h`, returning verb `"help"` with `0` findings (never `CLI_UNKNOWN_COMMAND` or `CLI_MISSING_REQUIRED_FLAG`).
+  - **`H1` (`--allow-unsandboxed`)**: Support boolean flag `--allow-unsandboxed` strictly scoped to `scan` and `gate`; reject with `CLI_INVALID_FLAG` on all other commands.
+  - **`H3` (`--test-runner`)**: Support value flag `--test-runner` with allowed values `("auto", "pytest", "unittest")` strictly scoped to `scan` and `gate`; reject with `CLI_INVALID_FLAG` on all other commands and `CLI_INVALID_FLAG_VALUE` on invalid values.
 
 ## 2. Public Signatures (9 Functions)
 
@@ -28,7 +30,7 @@ def format_cli_receipt(command: str, ok: bool, summary: str, details: tuple[tupl
 
 ## 3. Declarative Tables & Constants
 
-### 3.1 `REGISTERED_COMMANDS` (13 Commands)
+### 3.1 `REGISTERED_COMMANDS` (13 Commands, Unchanged)
 
 Each entry is `(command_name, description, requires_llm_porcelain)`:
 
@@ -46,19 +48,25 @@ Each entry is `(command_name, description, requires_llm_porcelain)`:
 12. `("doctor", "Run pre-flight host, sandbox, venv, and git checks", False)`
 13. `("init", "Generate host-only reharn.toml template", False)`
 
-### 3.2 CLI Flag Registry
+### 3.2 CLI Help & Flag Registry
 
+- `_HELP_TOKENS: tuple[str, ...] = ("--help", "-h", "help")`
 - `BOOLEAN_FLAGS: tuple[str, ...] = ("--json",)`
-  - Consumes no following argument; stored as `("--json", "true")`. Allowed on all 13 commands (both Porcelain and Plumbing).
+  - Consumes no following argument; stored as `("--json", "true")`. Allowed on all 13 commands.
+- `_SCAN_GATE_COMMANDS: tuple[str, ...] = ("scan", "gate")`
+- `_SCAN_GATE_BOOLEAN_FLAGS: tuple[str, ...] = ("--allow-unsandboxed",)`
+  - Consumes no following argument; stored as `("--allow-unsandboxed", "true")`. Strictly allowed ONLY on `scan` and `gate`.
+- `_SCAN_GATE_VALUE_FLAGS: tuple[str, ...] = ("--test-runner",)`
+  - Strictly allowed ONLY on `scan` and `gate`.
 - `_PORCELAIN_COMMANDS: tuple[str, ...] = ("scan-reconstruct", "approve-audit-map", "prepare-unit", "build-unit", "verify", "status")`
 - `_PORCELAIN_VALUE_FLAGS: tuple[str, ...] = ("--legacy-repo", "--target-repo", "--unit", "--lang")`
 - `_PLUMBING_VALUE_FLAGS: tuple[str, ...] = ("--stage", "--role", "--run-dir", "--map", "--overlay", "--venv", "--test-cmd", "--test-paths", "--exclude-tests", "--output", "--mode")`
 - `VALID_FLAGS: tuple[str, ...] = _PORCELAIN_VALUE_FLAGS + _PLUMBING_VALUE_FLAGS`
-- **Porcelain Backward Compatibility Rule**:
-  - The 6 original Porcelain verbs ONLY accept `_PORCELAIN_VALUE_FLAGS` (`--legacy-repo`, `--target-repo`, `--unit`, `--lang`) plus `BOOLEAN_FLAGS` (`--json`).
-  - Any Plumbing-only flag (`--stage`, `--role`, `--run-dir`, `--map`, `--overlay`, `--venv`, `--test-cmd`, `--test-paths`, `--exclude-tests`, `--output`, `--mode`) passed to a Porcelain verb MUST be rejected with `CLI_INVALID_FLAG`.
-  - The 7 Plumbing verbs accept all `VALID_FLAGS` plus `BOOLEAN_FLAGS`.
-- `_REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]]`:
+- **Command-Scoped Flag Rules**:
+  - The 6 Porcelain verbs ONLY accept `_PORCELAIN_VALUE_FLAGS` plus `BOOLEAN_FLAGS` (`--json`).
+  - Plumbing verbs other than `scan` and `gate` (`packet`, `export-patch`, `report`, `doctor`, `init`) ONLY accept `VALID_FLAGS` plus `BOOLEAN_FLAGS` (`--json`). Passing `--allow-unsandboxed` or `--test-runner` to any command outside `("scan", "gate")` MUST be rejected with `CLI_INVALID_FLAG`.
+  - `scan` and `gate` accept `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS` as value flags and `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS` as boolean flags.
+- `_REQUIRED_FLAGS_BY_CMD: dict[str, tuple[str, ...]]` (unchanged):
   - `"scan-reconstruct"`: `("--legacy-repo",)`
   - `"approve-audit-map"`: `("--legacy-repo",)`
   - `"prepare-unit"`: `("--legacy-repo", "--unit")`
@@ -75,12 +83,14 @@ Each entry is `(command_name, description, requires_llm_porcelain)`:
 - `_PACKET_UNIT_ROLES: tuple[str, ...] = ("kp2a", "kp2b", "kp3")`
 - `_ALLOWED_FLAG_VALUES: dict[tuple[str, str], tuple[str, ...]]`:
   - `("gate", "--stage")`: `("kp1", "kp3", "kp4")`
+  - `("gate", "--test-runner")`: `("auto", "pytest", "unittest")`
+  - `("scan", "--test-runner")`: `("auto", "pytest", "unittest")`
   - `("packet", "--role")`: `("kp1a", "kp1c", "kp2a", "kp2b", "kp3", "kp4")`
   - `("init", "--mode")`: `("api", "host_agent")`
 
 ### 3.3 `REQUIRED_STAGE_GATES` & `_FORBIDDEN_SEGMENT_TOKENS`
 
-Preserved unchanged from 0.4.1:
+Preserved unchanged from 0.4.3:
 - `KP0`: `("zone_legacy",)`
 - `KP1a`: `("kp1a_map",)`
 - `KP1b`: `("human_attestation",)`
@@ -98,29 +108,42 @@ All findings emitted by `pipeline_core` use `_make_finding(code, pointer, messag
 ### 4.1 CLI Parsing (`parse_cli_args`)
 
 1. Empty `argv` -> `("", (), (Finding(code="CLI_MISSING_COMMAND", ...),))`.
-2. `argv[0]` not in `REGISTERED_COMMANDS` -> `(cmd, (), (Finding(code="CLI_UNKNOWN_COMMAND", ...),))`.
-3. `_extract_gate_positional(cmd, rest)`:
-   - If `cmd == "gate"` and `rest` and `not rest[0].startswith("-")`:
-     returns `({"--stage": rest[0]}, rest[1:])`.
+2. Compute `valid_cmds = {entry[0] for entry in REGISTERED_COMMANDS}`.
+3. `_is_help_request(argv, valid_cmds)`:
+   - Returns `True` if `argv[0] in _HELP_TOKENS`.
+   - Returns `"--help" in argv[1:] or "-h" in argv[1:]` if `argv[0] in valid_cmds`.
+   - Returns `False` otherwise (so unregistered commands like `("bogus-cmd", "--help")` fall through and fail closed with `CLI_UNKNOWN_COMMAND`).
+4. `_parse_help_args(argv, valid_cmds)`:
+   - Initializes `flags: dict[str, str] = {}`.
+   - If `argv[0] in valid_cmds`: sets `flags["--topic"] = argv[0]`.
+   - Else if `len(argv) > 1 and argv[1] in valid_cmds`: sets `flags["--topic"] = argv[1]`.
+   - If `"--json" in argv[1:]`: sets `flags["--json"] = "true"`.
+   - Returns `("help", tuple(sorted(flags.items())), ())` with `0` findings.
+5. `argv[0]` not in `valid_cmds` -> `(cmd, (), (Finding(code="CLI_UNKNOWN_COMMAND", ...),))`.
+6. `_extract_gate_positional(cmd, rest)`:
+   - If `cmd == "gate"` and `rest` and `not rest[0].startswith("-")`: returns `({"--stage": rest[0]}, rest[1:])`.
    - Otherwise returns `({}, rest)`.
-4. `_check_gate_stage_conflict(initial_flags, tokens)`:
-   - Fail-closed guard against duplicate/conflicting stage specification: if `"--stage" in initial_flags and "--stage" in tokens`, returns `(Finding(code="CLI_CONFLICTING_FLAG", pointer="--stage", message="Conflicting positional stage and --stage flag"),)`.
+7. `_check_gate_stage_conflict(initial_flags, tokens)`:
+   - If `"--stage" in initial_flags and "--stage" in tokens`, returns `(Finding(code="CLI_CONFLICTING_FLAG", pointer="--stage", message="Conflicting positional stage and --stage flag"),)`.
    - Otherwise returns `()`.
-5. `_allowed_value_flags(cmd)`:
-   - Returns `_PORCELAIN_VALUE_FLAGS` if `cmd in _PORCELAIN_COMMANDS`, else `VALID_FLAGS`.
-6. `_parse_flag_pairs(tokens, initial_flags, allowed_flags)`:
-   - Copies `initial_flags` into `flags: dict[str, str]`.
-   - Iterates with `idx`:
-     - If `flag in BOOLEAN_FLAGS`: sets `flags[flag] = "true"`, `idx += 1`, `continue`.
-     - If `flag not in allowed_flags`: appends `CLI_INVALID_FLAG`, `idx += 1`, `continue`.
-     - If `idx + 1 >= len(tokens)`: appends `CLI_MISSING_FLAG_VALUE`, `break`.
-     - Sets `flags[flag] = tokens[idx + 1]`, `idx += 2`.
-7. `_check_required_flags(cmd, flags)`:
-   - Iterates `_REQUIRED_FLAGS_BY_CMD.get(cmd, ())`; missing flag appends `CLI_MISSING_REQUIRED_FLAG`.
-   - Uses helper `_needs_packet_unit(cmd, flags)` (`cmd == "packet"` and `flags.get("--role") in _PACKET_UNIT_ROLES`): if True and `"--unit" not in flags`, appends `CLI_MISSING_REQUIRED_FLAG` for `"--unit"`.
-8. `_check_flag_values(cmd, flags)`:
-   - Iterates `_ALLOWED_FLAG_VALUES.items()`; if `rule_cmd == cmd` and `flag in flags` and `flags[flag] not in allowed`, appends `CLI_INVALID_FLAG_VALUE`.
-9. Returns `(cmd, tuple(sorted(flags.items())), conflict_findings + flag_findings + req_findings + val_findings)`.
+8. `_allowed_boolean_flags(cmd)`:
+   - Returns `BOOLEAN_FLAGS + _SCAN_GATE_BOOLEAN_FLAGS` if `cmd in _SCAN_GATE_COMMANDS`, else `BOOLEAN_FLAGS`.
+9. `_allowed_value_flags(cmd)`:
+   - Returns `_PORCELAIN_VALUE_FLAGS` if `cmd in _PORCELAIN_COMMANDS`.
+   - Returns `VALID_FLAGS + _SCAN_GATE_VALUE_FLAGS` if `cmd in _SCAN_GATE_COMMANDS`.
+   - Returns `VALID_FLAGS` otherwise.
+10. `_parse_flag_pairs(tokens, initial_flags, allowed_flags, allowed_bool_flags)`:
+    - Copies `initial_flags` into `flags: dict[str, str]`.
+    - Iterates with `idx`:
+      - If `flag in allowed_bool_flags`: sets `flags[flag] = "true"`, `idx += 1`, `continue`.
+      - If `flag not in allowed_flags`: appends `CLI_INVALID_FLAG`, `idx += 1`, `continue`.
+      - If `idx + 1 >= len(tokens)`: appends `CLI_MISSING_FLAG_VALUE`, `break`.
+      - Sets `flags[flag] = tokens[idx + 1]`, `idx += 2`.
+11. `_check_required_flags(cmd, flags)`:
+    - Checks `_REQUIRED_FLAGS_BY_CMD.get(cmd, ())` and `_needs_packet_unit(cmd, flags)` (`--unit` required for `packet` roles `kp2a`, `kp2b`, `kp3`).
+12. `_check_flag_values(cmd, flags)`:
+    - Checks `_ALLOWED_FLAG_VALUES.items()`; if `rule_cmd == cmd` and `flag in flags` and `flags[flag] not in allowed`, appends `CLI_INVALID_FLAG_VALUE`.
+13. Returns `(cmd, tuple(sorted(flags.items())), conflict_findings + flag_findings + req_findings + val_findings)`.
 
 ### 4.2 Preserved Core Functions (Unchanged Semantics)
 
@@ -131,41 +154,17 @@ All findings emitted by `pipeline_core` use `_make_finding(code, pointer, messag
 - `route_unit_loop_outcome(probe_passed, fault_origin, roundtrip, max_roundtrips)`: halts on `"environment_error"` or unknown `fault_origin`, seals on `probe_passed and fault_origin == "none"`, otherwise bounces architect or emits `"human_card"`.
 - `verify_kp3_audit_seal(slice_fp, design_fp, test_fp, audit_receipt)`: checks `scope == "KP2b_unit"`, `verdict.upper() == "PASS"`, non-empty fingerprints, and exact match in `target_fingerprints`.
 - `plan_seam_roundtrip(impacted_units, roundtrip_count, max_roundtrips)`: seals when empty; otherwise returns sorted unique `impacted_units` with `"rebuild_units"` (`False`) or `"human_card"` (`True`).
-
-### 4.3 Receipt Formatting (`format_cli_receipt`)
-
-- Helper `_finding_to_dict(finding: Finding) -> dict[str, str]`:
-  returns `{"code": finding.code, "severity": finding.severity, "pointer": finding.pointer, "message": finding.message}`.
-- Helper `_escape_text_line(value: str) -> str`:
-  escapes carriage returns and newlines (`value.replace("\r", "\\r").replace("\n", "\\n")`) so untrusted values/summaries/messages cannot inject forged lines such as `status=PASS` in text mode.
-- Helper `_format_receipt_text(command, ok, summary, details, findings) -> str`:
-  - Sets `status = "PASS"`, and `if not ok: status = "FAIL"` (avoiding `ast.IfExp`).
-  - Builds lines (escaping every interpolated string with `_escape_text_line`):
-    - `f"command={_escape_text_line(command)}"`
-    - `f"status={status}"`
-    - `f"summary={_escape_text_line(summary)}"`
-    - For each `(key, value)` in `details`: `f"{_escape_text_line(key)}={_escape_text_line(value)}"`
-    - For each `item` in `findings`: `f"[{_escape_text_line(item.severity)}] {_escape_text_line(item.code)} ({_escape_text_line(item.pointer)}): {_escape_text_line(item.message)}"`
-  - Returns `"\n".join(lines)`.
-- `format_cli_receipt(command, ok, summary, details, findings, as_json)`:
-  - When `as_json` is True: builds `payload = {"command": command, "ok": bool(ok), "summary": summary, "details": dict(details), "findings": [_finding_to_dict(item) for item in findings]}` and returns `json.dumps(payload, sort_keys=True)`.
-  - When `as_json` is False: returns `_format_receipt_text(command, ok, summary, details, findings)`.
+- `format_cli_receipt(command, ok, summary, details, findings, as_json)`: formats deterministic JSON (`sort_keys=True`) or newline-escaped text receipts.
 
 ## 5. Complexity & Constraint Verification
 
 | Function | Est. CC | Est. Nesting | Est. Lines | `ast.IfExp` |
 |---|---|---|---|---|
-| `_extract_gate_positional` | 3 | 1 | 5 | 0 |
-| `_check_gate_stage_conflict` | 3 | 1 | 10 | 0 |
-| `_allowed_value_flags` | 2 | 1 | 4 | 0 |
-| `_parse_flag_pairs` | 5 | 2 | 17 | 0 |
-| `_needs_packet_unit` | 2 | 1 | 4 | 0 |
-| `_check_required_flags` | 5 | 2 | 10 | 0 |
-| `_check_flag_values` | 5 | 3 | 11 | 0 |
-| `parse_cli_args` | 4 | 1 | 16 | 0 |
-| `_finding_to_dict` | 1 | 0 | 7 | 0 |
-| `_escape_text_line` | 1 | 0 | 2 | 0 |
-| `_format_receipt_text` | 4 | 1 | 15 | 0 |
-| `format_cli_receipt` | 3 | 1 | 17 | 0 |
+| `_is_help_request` | 4 | 1 | 6 | 0 |
+| `_parse_help_args` | 5 | 1 | 11 | 0 |
+| `_allowed_boolean_flags` | 2 | 1 | 4 | 0 |
+| `_allowed_value_flags` | 3 | 1 | 6 | 0 |
+| `_parse_flag_pairs` | 5 | 2 | 18 | 0 |
+| `parse_cli_args` | 5 | 1 | 20 | 0 |
 
-All preserved functions already satisfy `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0 ast.IfExp`.
+All other functions are preserved unchanged and satisfy `CC <= 6`, `nesting <= 3`, `lines <= 25`, `0 ast.IfExp`.

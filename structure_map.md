@@ -1,8 +1,8 @@
-# ReHarn `0.4.2` Structure Map — Surgical Reconstruction Architecture (23 Units)
+# ReHarn `0.4.4` Structure Map — Surgical Reconstruction Architecture (23 Units)
 
 ## Architecture Synthesis (FCIS + Sans-I/O Gate Contracts + Single Layout)
 
-- **Primary Pattern**: Functional Core, Imperative Shell (FCIS) + Ports & Adapters (3-Layer / 5-Tier Strict DAG, 21 units).
+- **Primary Pattern**: Functional Core, Imperative Shell (FCIS) + Ports & Adapters (3-Layer / 5-Tier Strict DAG, 23 units).
 - **Borrowed Minor Patterns**:
   1. **Sans-I/O Required Gate Set (`pipeline_core`)**: Core owns `REQUIRED_STAGE_GATES` (matched against `FactEnvelope.source`) for every canonical KP stage:
      - `KP0`: `("zone_legacy",)`

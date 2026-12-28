@@ -9,7 +9,11 @@ from reharn.core.ir_core import (
     resolve_exit_code,
     seal_envelope,
 )
-from reharn.core.pipeline_core import format_cli_receipt, parse_cli_args
+from reharn.core.pipeline_core import (
+    format_cli_receipt,
+    list_registered_commands,
+    parse_cli_args,
+)
 from reharn.core.role_contract_core import sanitize_display_output
 from reharn.units import (
     host_ops,
@@ -33,6 +37,58 @@ def _is_json_mode(argv: tuple[str, ...], raw_opts: tuple[tuple[str, str], ...]) 
     if "--json" in argv or dict(raw_opts).get("--json", "") == "true":
         return True
     return False
+
+
+def _format_command_entry(name: str, description: str, requires_llm: bool) -> str:
+    del requires_llm
+    return f"  {name} - {description}"
+
+
+def _find_command_entry(
+    commands: tuple[tuple[str, str, bool], ...],
+    topic: str,
+) -> tuple[str, str, bool] | None:
+    for entry in commands:
+        if entry[0] == topic:
+            return entry
+    return None
+
+
+def _render_help_text(
+    commands: tuple[tuple[str, str, bool], ...],
+    topic: str,
+) -> str:
+    entry = _find_command_entry(commands, topic)
+    if entry is not None:
+        detail = _format_command_entry(entry[0], entry[1], entry[2])
+        return f"Usage: reharn {entry[0]} [options]\n{detail}"
+    lines = ["Usage: reharn <command> [options]", "Commands:"]
+    for name, description, requires_llm in commands:
+        lines.append(_format_command_entry(name, description, requires_llm))
+    lines.append("Run 'reharn <command> --help' for command details.")
+    return "\n".join(lines)
+
+
+def _build_help_details(
+    commands: tuple[tuple[str, str, bool], ...],
+    topic: str,
+) -> tuple[tuple[str, str], ...]:
+    names = [entry[0] for entry in commands]
+    details: list[tuple[str, str]] = [("commands", ",".join(names))]
+    if topic:
+        details.append(("topic", topic))
+    return tuple(details)
+
+
+def _dispatch_help(opts: dict[str, str], as_json: bool) -> tuple[FactEnvelope, str]:
+    commands = list_registered_commands()
+    topic = _opt_either(opts, "--topic", "topic")
+    text = _render_help_text(commands, topic)
+    envelope = seal_envelope("cli", "deterministic", ("help",), (), ())
+    if as_json:
+        details = _build_help_details(commands, topic)
+        return (envelope, format_cli_receipt("help", True, text, details, (), True))
+    return (envelope, text)
 
 
 def _dispatch_porcelain_map(
@@ -118,8 +174,10 @@ def _dispatch_plumbing(
     return _dispatch_host_ops(verb, legacy, opts, raw_opts)
 
 
-def _dispatch_verb(verb: str, raw_opts: tuple[tuple[str, str], ...]) -> tuple[FactEnvelope, str]:
+def _dispatch_verb(verb: str, raw_opts: tuple[tuple[str, str], ...], as_json: bool) -> tuple[FactEnvelope, str]:
     opts = dict(raw_opts)
+    if verb == "help":
+        return _dispatch_help(opts, as_json)
     legacy = _opt(opts, "--legacy-repo", "")
     result = _dispatch_porcelain(verb, legacy, opts)
     if result is not None:
@@ -264,7 +322,7 @@ def run_cli(argv: tuple[str, ...]) -> tuple[int, str]:
     as_json = _is_json_mode(argv, raw_opts)
     if findings:
         return (1, _format_parse_error(verb, findings, as_json))
-    envelope, summary = _dispatch_verb(verb, raw_opts)
+    envelope, summary = _dispatch_verb(verb, raw_opts, as_json)
     exit_code = resolve_exit_code((envelope,))
     output = _format_dispatch_output(verb, exit_code, envelope, summary, as_json)
     return (exit_code, output)

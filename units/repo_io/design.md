@@ -99,7 +99,7 @@ Keep each helper small (`<= 25` lines, `cc <= 6`, `nesting <= 3`, `0 ast.IfExp`)
    - Return `(True, rel)`.
 13. `_collect_bounded_entries(root_real: str, start_dir: str, max_entries: int) -> tuple[str, ...]`:
    - Walk `start_dir` with `os.walk(start_dir, followlinks=False)`.
-   - Prune directories in-place via `dirnames[:] = sorted(d for d in dirnames if not _is_denied_dir(d))`.
+   - Prune directories in-place via `dirnames[:] = _filter_listed_dirs(dirnames)` (excluding any `_is_denied_dir(d)`).
    - Filter every file via `_is_safe_listed_entry(root_real, os.path.join(cur_root, fname))`.
    - Sort collected POSIX relative paths and return `tuple(found[:max_entries])`.
 14. `_write_atomic_bytes(target_path: str, data: bytes, mode_src: str | None = None) -> None`:
@@ -125,6 +125,23 @@ Keep each helper small (`<= 25` lines, `cc <= 6`, `nesting <= 3`, `0 ast.IfExp`)
 19. `_apply_overlay_files(legacy_real: str, overlay_real: str, target_real: str, overlay_files: tuple[str, ...]) -> str`:
    - For each `rel` in `overlay_files`, read raw bytes from `overlay_real/<rel>`, atomically write into `target_real/<rel>` via `_write_atomic_bytes(dst, data, mode_src=src)`, and append `_unified_diff_for_file(legacy_real, target_real, rel)` to `diff_parts`.
    - Return `"".join(diff_parts)`.
+20. `_build_preserve_hash_map(cut_plan: RepoCutPlan) -> dict[str, str]` (H5):
+   - Build a normalized `dict[str, str]` mapping `_normalize_rel(rel_path)` -> `expected_hash` from `cut_plan.preserve_hashes`.
+21. `_all_preserve_entries_hashed(cut_plan: RepoCutPlan, hash_map: dict[str, str]) -> bool` (H5):
+   - Iterate over `entry` in `cut_plan.entries`; skip entries whose `entry.cut_scope != "preserve"`.
+   - Look up `expected = hash_map.get(_normalize_rel(entry.path), "")`.
+   - If `not expected.strip()` (missing from `preserve_hashes`, empty string, or whitespace-only), fail closed and return `False`.
+   - Return `True` if every `preserve` entry has a non-empty expected hash.
+22. `_verify_single_preserve_hash(target_real: str, rel_path: str, expected_hash: str) -> bool` (H5):
+   - If `not expected_hash.strip()`, return `False`.
+   - Build `full = os.path.join(target_real, _normalize_rel(rel_path))`.
+   - If `not os.path.isfile(full)`, return `False`.
+   - Read raw bytes from `full`, compute `actual = compute_fingerprint(raw)`, and return `actual == expected_hash`.
+23. `_verify_preserve_entries(target_real: str, cut_plan: RepoCutPlan) -> bool` (H5):
+   - Build `hash_map = _build_preserve_hash_map(cut_plan)`.
+   - If `not _all_preserve_entries_hashed(cut_plan, hash_map)`, return `False` (fail-closed completeness check).
+   - For every `(rel_path, expected_hash)` in `cut_plan.preserve_hashes`, call `_verify_single_preserve_hash(target_real, rel_path, expected_hash)`; if any returns `False`, return `False`.
+   - Return `True` iff all `preserve` entries have non-empty hashes AND all `preserve_hashes` match the files on disk under `target_real`.
 
 ## Function Specifications
 
@@ -173,8 +190,11 @@ Keep each helper small (`<= 25` lines, `cc <= 6`, `nesting <= 3`, `0 ast.IfExp`)
 - If `target_real` already exists and is non-empty, fail closed by raising `FileExistsError` (never mutate `legacy_real`).
 - Copy `legacy_real` files into `target_real` via `_copy_legacy_tree` (using `_write_atomic_bytes` for every file).
 - Apply overlay files and collect unified diffs via `diff_text = _apply_overlay_files(legacy_real, overlay_real, target_real, overlay_files)` (using `_write_atomic_bytes` for every file).
-- Verify every `(path, expected_hash)` in `cut_plan.preserve_hashes` matches SHA-256 of `target_real/<path>`. Set `preserve_verified = True` iff all match (else `False`).
-- Return `PatchApplyResult(target_root=target_real, applied_files=overlay_files, preserve_verified=preserve_verified, diff_text=diff_text)`.
+- Verify preserve integrity via `preserve_ok = _verify_preserve_entries(target_real, cut_plan)`:
+  - Fail closed (`preserve_verified = False`) if any `entry` in `cut_plan.entries` with `entry.cut_scope == "preserve"` has its normalized `entry.path` absent from `cut_plan.preserve_hashes` or mapped to an empty/whitespace hash string.
+  - Also verify every `(rel_path, expected_hash)` in `cut_plan.preserve_hashes` has a non-empty `expected_hash`, exists as a file on disk under `target_real`, and matches its SHA-256 digest (else `preserve_verified = False`).
+  - Set `preserve_verified = True` iff all completeness and hash checks pass.
+- Return `PatchApplyResult(target_root=target_real, applied_files=overlay_files, preserve_verified=preserve_ok, diff_text=diff_text)`.
 
 ### `write_build_manifest(manifest_path: str, file_hashes: tuple[tuple[str, str], ...], baseline_fp: str) -> None`
 - Build canonical dict `{"baseline_fp": baseline_fp, "files": dict(sorted(file_hashes))}`.

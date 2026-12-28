@@ -7,7 +7,9 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from reharn.core.ir_core import FactEnvelope, Finding, seal_envelope
 from reharn.core.room_core import parse_harness_config
 from reharn.units.host_ops import (
     run_host_doctor,
@@ -49,6 +51,14 @@ _EXPECTED_API_ROLES = frozenset({
     "overall_auditor",
     "cold_auditor",
 })
+
+
+class _FakeSandboxDriver:
+    def __init__(self, probe_envelope: FactEnvelope) -> None:
+        self._probe_envelope = probe_envelope
+
+    def probe_driver(self, driver_name: str) -> FactEnvelope:
+        return self._probe_envelope
 
 
 def _write_text(path: pathlib.Path, content: str) -> None:
@@ -567,6 +577,126 @@ class TestRunHostDoctor(unittest.TestCase):
             parsed = json.loads(receipt)
             self.assertEqual(parsed.get("command"), "doctor")
 
+    def test_bwrap_smoke_failed_reports_failed_status_and_ok_false(self) -> None:
+        smoke_finding = Finding(
+            code="DRIVER_SMOKE_FAILED",
+            severity="BLOCKING",
+            unit_id="room_driver",
+            pointer="bwrap",
+            message="bwrap smoke test failed: userns denied",
+            suggestion="enable unprivileged user namespaces or adjust AppArmor profile",
+        )
+        probe_env = seal_envelope(
+            "room_driver.probe",
+            "SANDBOX_PROBE",
+            ("bwrap",),
+            (),
+            (smoke_finding,),
+        )
+        fake_driver = _FakeSandboxDriver(probe_env)
+        with patch("reharn.units.host_ops.get_sandbox_driver", return_value=fake_driver):
+            env, receipt = run_host_doctor((("json", "true"),))
+        parsed = json.loads(receipt)
+        details = _extract_details_map(receipt)
+        self.assertEqual(details.get("bwrap"), "failed")
+        self.assertFalse(parsed.get("ok"))
+        self.assertIn("DRIVER_SMOKE_FAILED", {f.code for f in env.findings})
+
+    def test_bwrap_unavailable_reports_missing_status_and_ok_false(self) -> None:
+        unavail_finding = Finding(
+            code="DRIVER_UNAVAILABLE",
+            severity="BLOCKING",
+            unit_id="room_driver",
+            pointer="bwrap",
+            message="bwrap executable not found on PATH",
+            suggestion="install bubblewrap (bwrap)",
+        )
+        probe_env = seal_envelope(
+            "room_driver.probe",
+            "SANDBOX_PROBE",
+            ("bwrap",),
+            (),
+            (unavail_finding,),
+        )
+        fake_driver = _FakeSandboxDriver(probe_env)
+        with patch("reharn.units.host_ops.get_sandbox_driver", return_value=fake_driver):
+            env, receipt = run_host_doctor((("json", "true"),))
+        parsed = json.loads(receipt)
+        details = _extract_details_map(receipt)
+        self.assertEqual(details.get("bwrap"), "missing")
+        self.assertFalse(parsed.get("ok"))
+        self.assertIn("DRIVER_UNAVAILABLE", {f.code for f in env.findings})
+
+    def test_bwrap_ok_when_probe_returns_no_blocking_findings(self) -> None:
+        probe_env = seal_envelope(
+            "room_driver.probe",
+            "SANDBOX_PROBE",
+            ("bwrap",),
+            (),
+            (),
+        )
+        fake_driver = _FakeSandboxDriver(probe_env)
+        with patch("reharn.units.host_ops.get_sandbox_driver", return_value=fake_driver):
+            env, receipt = run_host_doctor((("json", "true"),))
+        parsed = json.loads(receipt)
+        details = _extract_details_map(receipt)
+        self.assertEqual(details.get("bwrap"), "ok")
+        bwrap_blocking = [
+            f
+            for f in env.findings
+            if f.severity == "BLOCKING"
+            and f.code in ("DRIVER_SMOKE_FAILED", "DRIVER_UNAVAILABLE", "DOCTOR_BWRAP_UNAVAILABLE")
+        ]
+        self.assertEqual(bwrap_blocking, [])
+        if details.get("trust_root_writable") == "true":
+            self.assertTrue(parsed.get("ok"))
+
+    def test_bwrap_smoke_failed_takes_precedence_over_other_blocking_findings(self) -> None:
+        findings = (
+            Finding(
+                code="DRIVER_UNAVAILABLE",
+                severity="BLOCKING",
+                unit_id="room_driver",
+                pointer="bwrap",
+                message="other error",
+                suggestion="check bwrap",
+            ),
+            Finding(
+                code="DRIVER_SMOKE_FAILED",
+                severity="BLOCKING",
+                unit_id="room_driver",
+                pointer="bwrap",
+                message="smoke failed",
+                suggestion="enable userns",
+            ),
+        )
+        probe_env = seal_envelope(
+            "room_driver.probe",
+            "SANDBOX_PROBE",
+            ("bwrap",),
+            (),
+            findings,
+        )
+        fake_driver = _FakeSandboxDriver(probe_env)
+        with patch("reharn.units.host_ops.get_sandbox_driver", return_value=fake_driver):
+            _env, receipt = run_host_doctor((("json", "true"),))
+        parsed = json.loads(receipt)
+        details = _extract_details_map(receipt)
+        self.assertEqual(details.get("bwrap"), "failed")
+        self.assertFalse(parsed.get("ok"))
+
+    def test_bwrap_probe_exception_reports_missing_and_ok_false(self) -> None:
+        with patch(
+            "reharn.units.host_ops.get_sandbox_driver",
+            side_effect=RuntimeError("driver registry error"),
+        ):
+            env, receipt = run_host_doctor((("json", "true"),))
+        parsed = json.loads(receipt)
+        details = _extract_details_map(receipt)
+        self.assertEqual(details.get("bwrap"), "missing")
+        self.assertFalse(parsed.get("ok"))
+        self.assertIn("DOCTOR_BWRAP_UNAVAILABLE", {f.code for f in env.findings})
+
 
 class TestRunHostInit(unittest.TestCase):
     def test_host_agent_mode_no_target_policy_keys(self) -> None:
@@ -614,6 +744,17 @@ class TestRunHostInit(unittest.TestCase):
                 by_role[author_role].family,
                 auditor_families,
                 f"{author_role} must use a distinct model family from auditors",
+            )
+            self.assertEqual(by_role[author_role].family, "openai")
+            self.assertTrue(
+                by_role[author_role].endpoint.endswith("/v1/chat/completions"),
+                f"{author_role} must target OpenAI /v1/chat/completions",
+            )
+        for auditor_role in ("overall_auditor", "cold_auditor"):
+            self.assertEqual(by_role[auditor_role].family, "anthropic")
+            self.assertTrue(
+                by_role[auditor_role].endpoint.endswith("/v1/messages"),
+                f"{auditor_role} must target Anthropic /v1/messages",
             )
 
     def test_atomic_write_and_existing_file_fails_closed(self) -> None:

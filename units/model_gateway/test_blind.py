@@ -15,25 +15,126 @@ from reharn.units import model_gateway
 class _GatewayHandler(http.server.BaseHTTPRequestHandler):
     captured_body: dict[str, object] = {}
     captured_auth: str = ""
+    captured_api_key: str = ""
+    captured_anthropic_version: str = ""
+    captured_path: str = ""
     mode: str = "tool_call"
+    custom_payload: object = None
+
+    def _send_json(self, status: int, payload: object) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_raw(self, status: int, content_type: str, raw_bytes: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw_bytes)))
+        self.end_headers()
+        self.wfile.write(raw_bytes)
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8")
         _GatewayHandler.captured_body = json.loads(raw)
         _GatewayHandler.captured_auth = self.headers.get("Authorization", "")
+        _GatewayHandler.captured_api_key = self.headers.get("x-api-key", "")
+        _GatewayHandler.captured_anthropic_version = self.headers.get(
+            "anthropic-version", ""
+        )
+        _GatewayHandler.captured_path = self.path
         if _GatewayHandler.mode == "redirect":
             self.send_response(302)
             self.send_header("Location", "http://127.0.0.1:9/evil")
             self.end_headers()
             return
         if _GatewayHandler.mode == "http_error":
-            err_body = b"bad request schema"
-            self.send_response(400)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(err_body)))
-            self.end_headers()
-            self.wfile.write(err_body)
+            self._send_raw(400, "text/plain", b"bad request schema")
+            return
+        if _GatewayHandler.mode == "custom_json":
+            self._send_json(200, _GatewayHandler.custom_payload)
+            return
+        if _GatewayHandler.mode == "anthropic_tool_call":
+            self._send_json(
+                200,
+                {
+                    "id": "msg_01",
+                    "type": "message",
+                    "role": "assistant",
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {"type": "thinking", "thinking": "internal trace"},
+                        {"type": "text", "text": "checking repo"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_01",
+                            "name": "read_repo_file",
+                            "input": {"rel_path": "pkg/mod.py"},
+                        },
+                    ],
+                },
+            )
+            return
+        if _GatewayHandler.mode == "anthropic_multi_text":
+            self._send_json(
+                200,
+                {
+                    "id": "msg_02",
+                    "type": "message",
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [
+                        {"type": "text", "text": "line one"},
+                        {"type": "text", "text": "line two"},
+                    ],
+                },
+            )
+            return
+        if _GatewayHandler.mode == "anthropic_max_tokens":
+            self._send_json(
+                200,
+                {
+                    "id": "msg_03",
+                    "type": "message",
+                    "role": "assistant",
+                    "stop_reason": "max_tokens",
+                    "content": [{"type": "text", "text": "partial output"}],
+                },
+            )
+            return
+        if _GatewayHandler.mode == "anthropic_max_tokens_with_tool_use":
+            self._send_json(
+                200,
+                {
+                    "id": "msg_04",
+                    "type": "message",
+                    "role": "assistant",
+                    "stop_reason": "max_tokens",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_trunc",
+                            "name": "read_repo_file",
+                            "input": {"rel_path": "truncated.py"},
+                        }
+                    ],
+                },
+            )
+            return
+        if _GatewayHandler.mode == "empty_json":
+            self._send_json(200, {})
+            return
+        if _GatewayHandler.mode == "malformed_json":
+            self._send_raw(200, "application/json", b"{not-json")
+            return
+        if _GatewayHandler.mode == "anthropic_bad_content":
+            self._send_json(
+                200,
+                {"id": "msg_bad", "stop_reason": "end_turn", "content": "not-a-list"},
+            )
             return
         fn_args: object = '{"rel_path": "a.py"}'
         if _GatewayHandler.mode == "dict_args":
@@ -58,12 +159,7 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 }
             ]
         }
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json(200, payload)
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -124,12 +220,14 @@ class TestModelGateway(unittest.TestCase):
         role: str = "code_builder",
         family: str = "family_a",
         api_key_env: str = "REHARN_BUILDER_API_KEY",
+        path: str = "/v1/chat/completions",
+        model: str = "model-a",
     ) -> ModelEndpoint:
         return ModelEndpoint(
             role=role,
             family=family,
-            endpoint=f"http://127.0.0.1:{self.port}/v1/chat/completions",
-            model="model-a",
+            endpoint=f"http://127.0.0.1:{self.port}{path}",
+            model=model,
             api_key_env=api_key_env,
         )
 
@@ -666,6 +764,410 @@ class TestModelGateway(unittest.TestCase):
         status_empty, _, _ = model_gateway.dispatch_room_turn(ep_auditor, "family_a", "[]", (), 5)
         self.assertEqual(status_empty, 200)
         self.assertEqual(_GatewayHandler.captured_auth, "")
+
+    def test_anthropic_messages_request_headers_payload_and_translation(self) -> None:
+        _GatewayHandler.mode = "anthropic_tool_call"
+        xdg_dir = os.environ["XDG_STATE_HOME"]
+        self._create_key_file(
+            xdg_dir,
+            "REHARN_AUDITOR_API_KEY",
+            "anthropic-custody-key\n",
+            dir_mode=0o700,
+            file_mode=0o600,
+        )
+        endpoint = self._local_endpoint(
+            role="cold_auditor",
+            family="anthropic",
+            api_key_env="REHARN_AUDITOR_API_KEY",
+            path="/v1/messages",
+            model="claude-sonnet-4-20250514",
+        )
+        messages = [
+            {"role": "system", "content": "Rule one."},
+            {"role": "system", "content": "Rule two."},
+            {"role": "user", "content": "inspect unit"},
+            {
+                "role": "assistant",
+                "content": "   ",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "list_repo_tree",
+                            "arguments": '{"rel_dir": "reharn"}',
+                        },
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "read_repo_file",
+                            "arguments": {"rel_path": "a.py"},
+                        },
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": '["a.py"]'},
+            {"role": "tool", "tool_call_id": "call_2", "content": "print(1)"},
+            {
+                "role": "assistant",
+                "content": "Next step",
+                "tool_calls": [
+                    {
+                        "id": "call_3",
+                        "type": "function",
+                        "function": {"name": "read_repo_file", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_3", "content": "done"},
+        ]
+        role_spec = role_contract_core.get_role_spec("cold_auditor", "KP2b", "sample_unit")
+        fn_schemas = role_contract_core.render_role_fn_schemas(role_spec)
+
+        status, text, calls = model_gateway.dispatch_room_turn(
+            endpoint,
+            "openai",
+            json.dumps(messages),
+            fn_schemas,
+            5,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(text, "checking repo")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call_id, "toolu_01")
+        self.assertEqual(calls[0].fn_name, "read_repo_file")
+        self.assertEqual(json.loads(calls[0].args_json), {"rel_path": "pkg/mod.py"})
+
+        self.assertEqual(_GatewayHandler.captured_api_key, "anthropic-custody-key")
+        self.assertEqual(_GatewayHandler.captured_anthropic_version, "2023-06-01")
+        self.assertEqual(_GatewayHandler.captured_auth, "")
+
+        body = _GatewayHandler.captured_body
+        self.assertEqual(body["model"], "claude-sonnet-4-20250514")
+        self.assertEqual(body["max_tokens"], 4096)
+        self.assertEqual(body["system"], "Rule one.\n\nRule two.")
+
+        sent_tools = body["tools"]
+        self.assertIsInstance(sent_tools, list)
+        self.assertEqual(len(sent_tools), len(fn_schemas))
+        for tool, (expected_name, _) in zip(sent_tools, fn_schemas):
+            self.assertEqual(tool["name"], expected_name)
+            self.assertIn("description", tool)
+            self.assertIn("input_schema", tool)
+            self.assertNotIn("function", tool)
+            self.assertEqual(tool["input_schema"].get("type"), "object")
+            self.assertNotIn("parameters", tool["input_schema"])
+
+        sent_msgs = body["messages"]
+        self.assertEqual(len(sent_msgs), 5)
+        self.assertEqual(sent_msgs[0], {"role": "user", "content": "inspect unit"})
+
+        self.assertEqual(sent_msgs[1]["role"], "assistant")
+        asst1_blocks = sent_msgs[1]["content"]
+        self.assertEqual(len(asst1_blocks), 2)
+        self.assertEqual(
+            asst1_blocks[0],
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "list_repo_tree",
+                "input": {"rel_dir": "reharn"},
+            },
+        )
+        self.assertEqual(
+            asst1_blocks[1],
+            {
+                "type": "tool_use",
+                "id": "call_2",
+                "name": "read_repo_file",
+                "input": {"rel_path": "a.py"},
+            },
+        )
+
+        self.assertEqual(sent_msgs[2]["role"], "user")
+        self.assertEqual(
+            sent_msgs[2]["content"],
+            [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": '["a.py"]'},
+                {"type": "tool_result", "tool_use_id": "call_2", "content": "print(1)"},
+            ],
+        )
+
+        self.assertEqual(sent_msgs[3]["role"], "assistant")
+        self.assertEqual(
+            sent_msgs[3]["content"],
+            [
+                {"type": "text", "text": "Next step"},
+                {"type": "tool_use", "id": "call_3", "name": "read_repo_file", "input": {}},
+            ],
+        )
+        self.assertEqual(
+            sent_msgs[4],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_3", "content": "done"}
+                ],
+            },
+        )
+
+    def test_anthropic_messages_trailing_slash_multi_text_and_empty_key(self) -> None:
+        _GatewayHandler.mode = "anthropic_multi_text"
+        endpoint = self._local_endpoint(
+            role="overall_auditor",
+            family="anthropic",
+            api_key_env="REHARN_AUDITOR_API_KEY",
+            path="/v1/messages/",
+            model="claude-sonnet-4-20250514",
+        )
+        status, text, calls = model_gateway.dispatch_room_turn(
+            endpoint,
+            "openai",
+            json.dumps([{"role": "user", "content": "hello"}]),
+            (),
+            5,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(text, "line one\nline two")
+        self.assertEqual(calls, ())
+        self.assertEqual(_GatewayHandler.captured_anthropic_version, "2023-06-01")
+        self.assertEqual(_GatewayHandler.captured_api_key, "")
+        self.assertEqual(_GatewayHandler.captured_auth, "")
+        self.assertNotIn("system", _GatewayHandler.captured_body)
+        self.assertNotIn("tools", _GatewayHandler.captured_body)
+
+    def test_b1_regression_anthropic_family_with_openai_path_uses_openai_format(self) -> None:
+        _GatewayHandler.mode = "tool_call"
+        os.environ["REHARN_AUDITOR_API_KEY"] = "compat-gateway-key"
+        endpoint = self._local_endpoint(
+            role="cold_auditor",
+            family="anthropic",
+            api_key_env="REHARN_AUDITOR_API_KEY",
+            path="/v1/chat/completions",
+            model="claude-via-proxy",
+        )
+        messages = [
+            {"role": "system", "content": "Stay OpenAI wire format."},
+            {"role": "user", "content": "audit"},
+        ]
+        schemas = (("read_repo_file", '{"type": "object", "properties": {}}'),)
+        status, text, calls = model_gateway.dispatch_room_turn(
+            endpoint,
+            "openai",
+            json.dumps(messages),
+            schemas,
+            5,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(text, "thinking")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call_id, "call_abc123")
+        self.assertEqual(_GatewayHandler.captured_auth, "Bearer compat-gateway-key")
+        self.assertEqual(_GatewayHandler.captured_api_key, "")
+        self.assertEqual(_GatewayHandler.captured_anthropic_version, "")
+        self.assertNotIn("system", _GatewayHandler.captured_body)
+        self.assertNotIn("max_tokens", _GatewayHandler.captured_body)
+        self.assertEqual(
+            _GatewayHandler.captured_body["messages"][0]["role"],
+            "system",
+        )
+        self.assertEqual(
+            _GatewayHandler.captured_body["tools"][0]["type"],
+            "function",
+        )
+
+    def test_fail_closed_anthropic_response_on_openai_endpoint_raises(self) -> None:
+        _GatewayHandler.mode = "anthropic_tool_call"
+        endpoint = self._local_endpoint(path="/v1/chat/completions")
+        with self.assertRaises(ValueError):
+            model_gateway.dispatch_room_turn(
+                endpoint,
+                "family_b",
+                json.dumps([{"role": "user", "content": "mismatch"}]),
+                (),
+                5,
+            )
+
+        _GatewayHandler.mode = "empty_json"
+        with self.assertRaises(ValueError):
+            model_gateway.dispatch_room_turn(
+                endpoint,
+                "family_b",
+                json.dumps([{"role": "user", "content": "empty"}]),
+                (),
+                5,
+            )
+
+    def test_fail_closed_openai_or_malformed_response_on_anthropic_endpoint_raises(self) -> None:
+        endpoint = self._local_endpoint(
+            role="cold_auditor",
+            family="anthropic",
+            api_key_env="REHARN_AUDITOR_API_KEY",
+            path="/v1/messages",
+        )
+        for bad_mode in (
+            "tool_call",
+            "empty_json",
+            "malformed_json",
+            "anthropic_bad_content",
+        ):
+            _GatewayHandler.mode = bad_mode
+            with self.assertRaises(ValueError):
+                model_gateway.dispatch_room_turn(
+                    endpoint,
+                    "openai",
+                    json.dumps([{"role": "user", "content": "mismatch"}]),
+                    (),
+                    5,
+                )
+
+    def test_anthropic_stop_reason_max_tokens_always_raises(self) -> None:
+        endpoint = self._local_endpoint(
+            role="cold_auditor",
+            family="anthropic",
+            api_key_env="REHARN_AUDITOR_API_KEY",
+            path="/v1/messages",
+        )
+        for trunc_mode in (
+            "anthropic_max_tokens",
+            "anthropic_max_tokens_with_tool_use",
+        ):
+            _GatewayHandler.mode = trunc_mode
+            with self.assertRaises(ValueError):
+                model_gateway.dispatch_room_turn(
+                    endpoint,
+                    "openai",
+                    json.dumps([{"role": "user", "content": "long output"}]),
+                    (),
+                    5,
+                )
+
+    def test_fail_closed_malformed_anthropic_blocks_and_tool_use_input(self) -> None:
+        endpoint = self._local_endpoint(
+            role="cold_auditor",
+            family="anthropic",
+            api_key_env="REHARN_AUDITOR_API_KEY",
+            path="/v1/messages",
+        )
+        bad_payloads = (
+            # tool_use missing input
+            {
+                "id": "msg_missing_input",
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "t1", "name": "read_repo_file"}],
+            },
+            # tool_use input not a dict
+            {
+                "id": "msg_bad_input",
+                "stop_reason": "tool_use",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t2",
+                        "name": "read_repo_file",
+                        "input": ["not", "a", "dict"],
+                    }
+                ],
+            },
+            # content block missing type
+            {
+                "id": "msg_no_type",
+                "stop_reason": "end_turn",
+                "content": [{"text": "missing type"}],
+            },
+            # content block unrecognized type
+            {
+                "id": "msg_unknown_type",
+                "stop_reason": "end_turn",
+                "content": [{"type": "server_tool_unknown", "data": 123}],
+            },
+        )
+        _GatewayHandler.mode = "custom_json"
+        for payload in bad_payloads:
+            _GatewayHandler.custom_payload = payload
+            with self.assertRaises(ValueError):
+                model_gateway.dispatch_room_turn(
+                    endpoint,
+                    "openai",
+                    json.dumps([{"role": "user", "content": "check"}]),
+                    (),
+                    5,
+                )
+
+    def test_fail_closed_malformed_openai_tool_calls_and_history_non_dict_args(self) -> None:
+        openai_ep = self._local_endpoint(path="/v1/chat/completions")
+        bad_openai_payloads = (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "ok",
+                            "tool_calls": ["not-a-dict"],
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "ok",
+                            "tool_calls": [{"id": "c1", "function": "not-a-dict"}],
+                        }
+                    }
+                ]
+            },
+        )
+        _GatewayHandler.mode = "custom_json"
+        for payload in bad_openai_payloads:
+            _GatewayHandler.custom_payload = payload
+            with self.assertRaises(ValueError):
+                model_gateway.dispatch_room_turn(
+                    openai_ep,
+                    "family_b",
+                    json.dumps([{"role": "user", "content": "check"}]),
+                    (),
+                    5,
+                )
+
+        # History assistant tool_calls with non-dict JSON arguments on Anthropic endpoint
+        anthropic_ep = self._local_endpoint(
+            role="cold_auditor",
+            family="anthropic",
+            api_key_env="REHARN_AUDITOR_API_KEY",
+            path="/v1/messages",
+        )
+        _GatewayHandler.mode = "anthropic_tool_call"
+        for bad_args in ("[1, 2, 3]", "42", '"just-a-string"'):
+            bad_history = [
+                {"role": "user", "content": "start"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_bad",
+                            "type": "function",
+                            "function": {
+                                "name": "read_repo_file",
+                                "arguments": bad_args,
+                            },
+                        }
+                    ],
+                },
+            ]
+            with self.assertRaises(ValueError):
+                model_gateway.dispatch_room_turn(
+                    anthropic_ep,
+                    "openai",
+                    json.dumps(bad_history),
+                    (),
+                    5,
+                )
 
 
 if __name__ == "__main__":

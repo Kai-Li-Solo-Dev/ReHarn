@@ -1,4 +1,4 @@
-# ReHarn 0.4.3
+# ReHarn 0.4.4
 
 > **English** | [繁體中文](README.zh-TW.md)
 
@@ -12,6 +12,9 @@ ReHarn scans real open-source Python repositories (`legacy_root` stays 100% read
 ---
 
 ## What It Has Produced
+
+- **ReHarn `0.4.4` Host-Agent Sandbox Custody & Dual-Level Scan Self-Upgrade** — Dogfooded ReHarn on itself (`d3bb949` → `0.4.4`, 23 units: 14 `preserve` units / 21 files SHA-256 identical, 9 `adapt` units: `map_to_env_core`, `pipeline_core`, `py_zone_probe`, `room_driver`, `repo_io`, `model_gateway`, `local_gates`, `host_ops`, `cli`), routing Host-Agent `scan`/`gate kp3`/`gate kp4` through OS `bwrap`/`seatbelt` + Zone FD-3 (fail-closed by default, opt-in `--allow-unsandboxed` with `UncheckedItem` + post-run `legacy_root` SHA-256 verification), adding full Map-to-Env hotspots + targeted `scan --unit <id>` + explicit `--test-runner` (fixing Python 3.12 `setUpClass` exit-code-5 masking), fail-closed `preserve_hashes` completeness, real `bwrap` smoke probe in `doctor`, native Anthropic `/v1/messages` support in `model_gateway`, and `reharn --help`. **`426` blind tests + `89` subtests PASS**, **`3/3` real `bwrap` E2E tests PASS**, and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
+  - Signed-off self-upgrade patch: [`benchmarks/patches/reharn_self_d3bb949_kp4.diff`](benchmarks/patches/reharn_self_d3bb949_kp4.diff)
 
 - **`lexiforest/curl_cffi` (`0.18.0b1` @ `2002eb0`, Scale 2)** — Surgical 3-unit security reconstruction (`cookies.py`, `cache.py`, `utils.py`; reducing monolithic `set_curl_options()` from `CC=115`, 480 lines to `CC <= 6`, `lines <= 25`) with **25/28 `preserve` files (89.3%) byte-for-byte identical**, `0` PublicSurface breaks, **`129` blind tests PASS**, **`462` upstream pytest PASS** (`296` core + `166` async/impersonate/upload, zero community regressions), and **Claude Opus KP1c & KP4 `VERDICT: PASS`**.
   - Signed-off patch: [`benchmarks/patches/curl_cffi_2002eb0_kp4.diff`](benchmarks/patches/curl_cffi_2002eb0_kp4.diff)
@@ -54,11 +57,18 @@ ReHarn scans real open-source Python repositories (`legacy_root` stays 100% read
 ## Quickstart
 
 ```bash
-# 1. Verify ReHarn itself
-PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py"
+# 1. Install from PyPI (or editable from source: pip install -e ".[dev]")
+pip install reharn
 
-# 2. Configure host-only runtime (API mode) or follow docs/maintainer.md (Host-Agent mode)
-cp reharn.toml.example /tmp/reharn.toml
+# 2. Verify installation and sandbox readiness
+reharn --help
+reharn doctor --json
+
+# 3. Verify ReHarn itself (from source checkout)
+pytest -q --import-mode=importlib units/*/test_blind.py
+
+# 4. Configure host-only runtime (API mode) or follow docs/maintainer.md (Host-Agent mode)
+reharn init --mode api --output /tmp/reharn.toml
 ```
 
 ---
