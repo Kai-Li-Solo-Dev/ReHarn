@@ -7,9 +7,32 @@ name = "reharn"
 version = "0.4.3"
 description = "Fail-closed surgical Clean-Room reconstruction harness powered by Map-to-Env and Zone"
 readme = "README.md"
-license = "Apache-2.0"
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Kai" }]
+keywords = ["ai", "coding-agent", "harness", "security", "reconstruction", "clean-room", "sandbox"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Kai-Li-Solo-Dev/ReHarn"
+Repository = "https://github.com/Kai-Li-Solo-Dev/ReHarn"
+Issues = "https://github.com/Kai-Li-Solo-Dev/ReHarn/issues"
 
 [project.scripts]
 reharn = "reharn.units.cli:main"
