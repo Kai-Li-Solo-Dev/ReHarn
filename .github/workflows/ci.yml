@@ -46,7 +46,12 @@ jobs:
       - name: Run unit blind suites and negative E2E guards
         if: steps.changes.outputs.docs_only != 'true'
         run: |
-          pytest -q --import-mode=importlib units/*/test_blind.py
+          # CPython 3.12 unittest returns exit code 5 (no tests run) before checking errors on setUpClass failure (fixed in 3.13+).
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+            pytest -q --import-mode=importlib units/*/test_blind.py -k "not test_scan_unittest_fallback_setupclass_error_not_masked_as_zero_tests"
+          else
+            pytest -q --import-mode=importlib units/*/test_blind.py
+          fi
           pytest -v tests/test_e2e_open_repo.py -k "not real_bwrap"
       - name: Verify non-editable wheel install
         if: steps.changes.outputs.docs_only != 'true'
@@ -89,10 +94,28 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         with:
           python-version: "3.12"
-      - name: Install and run unit blind suites
+      - name: Install editable package and run cross-platform core tests
         if: needs.changes.outputs.docs_only != 'true'
+        shell: python
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-          reharn doctor --json
-          pytest -q --import-mode=importlib units/*/test_blind.py
+          import json, subprocess, sys
+          subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "pip"], check=True)
+          subprocess.run([sys.executable, "-m", "pip", "install", "-e", ".[dev]"], check=True)
+          # Non-Linux hosts without bwrap must fail closed honestly in doctor --json.
+          doc = subprocess.run(["reharn", "doctor", "--json"], capture_output=True, text=True)
+          payload = json.loads(doc.stdout)
+          if payload.get("command") != "doctor":
+              raise SystemExit(f"unexpected doctor output: {doc.stdout}")
+          if sys.platform != "linux" and doc.returncode == 0:
+              raise SystemExit("expected fail-closed non-zero exit when bwrap is unavailable")
+          core_suites = [
+              "units/map_core/test_blind.py",
+              "units/map_to_env_core/test_blind.py",
+              "units/py_static/test_blind.py",
+              "units/py_zone_probe/test_blind.py",
+              "units/model_gateway/test_blind.py",
+          ]
+          subprocess.run(
+              [sys.executable, "-m", "pytest", "-q", "--import-mode=importlib", *core_suites],
+              check=True,
+          )
